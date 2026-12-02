@@ -183,10 +183,16 @@ impl OpenAiLlm {
         let idle = self.timeout;
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
-            if stream_mode {
-                parse_sse(resp, tx, idle).await;
-            } else {
-                parse_full(resp, tx, idle).await;
+            let receiver = tx.clone();
+            tokio::select! {
+                _ = receiver.closed() => {}
+                _ = async move {
+                    if stream_mode {
+                        parse_sse(resp, tx, idle).await;
+                    } else {
+                        parse_full(resp, tx, idle).await;
+                    }
+                } => {}
             }
         });
         Ok(rx)

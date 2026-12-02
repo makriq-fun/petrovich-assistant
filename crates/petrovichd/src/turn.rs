@@ -9,7 +9,6 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use petrovich_core::chat::{ChatMessage, FunctionCall, LlmEvent, Role, ToolCall, ToolDefinition};
-use petrovich_core::config::TtsFormat;
 use petrovich_core::events::UiEvent;
 use petrovich_core::text::SentenceChunker;
 use petrovich_core::wav;
@@ -43,8 +42,7 @@ pub struct TurnOutcome {
     pub messages: Vec<ChatMessage>,
     pub spoken: String,
     pub control: Option<ControlAction>,
-    /// STT не расслышал речь. Это не ошибка: демон тихо возвращается к
-    /// прослушиванию вместо красной индикации и звука ошибки.
+    /// STT не расслышал речь. Демон может предложить повторить фразу.
     pub not_heard: bool,
 }
 
@@ -78,12 +76,11 @@ pub async fn run_turn(
             not_heard: true,
         });
     }
-    tracing::info!("запрос: {text}");
-    let mut new_messages = vec![ChatMessage::user(text.clone())];
+    tracing::debug!("запрос: {text}");
     if is_stop_phrase(&text) {
         tracing::info!("локальная команда остановки");
         return Ok(TurnOutcome {
-            messages: new_messages,
+            messages: Vec::new(),
             spoken: String::new(),
             control: Some(ControlAction::StopSpeaking),
             not_heard: false,
@@ -101,27 +98,16 @@ pub async fn run_turn(
     if ctx.cancelled.load(Ordering::Acquire) {
         bail!("поручение отменено");
     }
+    let mut new_messages = vec![ChatMessage::user(text)];
     let mut messages = system_and_history;
     messages.extend(new_messages.clone());
     let tools = ctx.tools.definitions();
-    let mut spoken = String::new();
+    let mut answer = AnswerText::default();
+    let mut speech = Speech::new(ctx);
     let mut control = None;
     let mut final_text: Option<String> = None;
-    let mut audio_total = Duration::ZERO;
-    let mut audio_started: Option<tokio::time::Instant> = None;
-    // Одинаковые вызовы в одном ходе не выполняем повторно: модель этим
-    // забивает лимит раундов и обрывает ответ.
     let mut seen_calls = std::collections::HashSet::new();
-    // Дословно повторённую фразу не озвучиваем второй раз: модель любит
-    // пересказать уже сказанное, и пользователь слышит ответ дважды.
-    let mut spoken_keys = std::collections::HashSet::new();
-    // Последний отброшенный хвост-приглашение. Если весь ответ — только он,
-    // лучше озвучить его, чем сказать «не понял».
-    let mut dropped_tail: Option<String> = None;
-    // Музыка приглушается только когда ассистент действительно начинает
-    // говорить, и возвращается после ответа, ошибки или отмены.
-    let mut duck: Option<petrovich_tools::MusicDuck> = None;
-    let final_round = ctx.max_tool_rounds.saturating_add(1);
+    let final_round = ctx.max_tool_rounds;
     for round in 0..=final_round {
         if ctx.cancelled.load(Ordering::Acquire) {
             bail!("поручение отменено");
@@ -147,110 +133,17 @@ pub async fn run_turn(
                 snapshot
             }
         };
-        let mut chunker = SentenceChunker::default();
-        let mut round_spoken = String::new();
-        let mut calls: Option<Vec<ToolCall>> = None;
-        match ctx
-            .llm
-            .chat_stream(round_messages, round_tools.clone())
-            .await
-        {
-            Ok(mut rx) => {
-                while let Some(ev) = rx.recv().await {
-                    match ev {
-                        LlmEvent::TextDelta(t) => {
-                            let mut sentences = Vec::new();
-                            chunker.push(&t, &mut sentences);
-                            for s in sentences {
-                                if is_filler_tail(&s) {
-                                    tracing::debug!("хвост отброшен: {s}");
-                                    dropped_tail = Some(s);
-                                    continue;
-                                }
-                                if !spoken_keys.insert(dedup_key(&s)) {
-                                    tracing::debug!("повтор фразы пропущен: {s}");
-                                    continue;
-                                }
-                                if duck.is_none() {
-                                    duck = Some(ctx.tools.duck_music());
-                                }
-                                let d = speak_sentence(ctx, &s).await?;
-                                audio_total += d;
-                                if !d.is_zero() {
-                                    audio_started.get_or_insert_with(tokio::time::Instant::now);
-                                }
-                                spoken.push_str(&s);
-                                spoken.push(' ');
-                                round_spoken.push_str(&s);
-                                round_spoken.push(' ');
-                            }
-                        }
-                        LlmEvent::ToolCalls(c) => {
-                            calls = Some(c);
-                        }
-                        LlmEvent::Error(e) => {
-                            if let Some(call) = repair_failed_tool_call(&e, &round_tools) {
-                                tracing::warn!(
-                                    "LLM: исправляю вызов инструмента {} после ошибки схемы",
-                                    call.function.name
-                                );
-                                calls = Some(vec![call]);
-                                break;
-                            }
-                            bail!("{e}");
-                        }
-                        LlmEvent::Done { .. } => break,
-                    }
-                }
-            }
-            Err(e) => {
-                let text = format!("{e:#}");
-                if let Some(call) = repair_failed_tool_call(&text, &round_tools) {
-                    tracing::warn!(
-                        "LLM: исправляю вызов инструмента {} после HTTP-ошибки",
-                        call.function.name
-                    );
-                    calls = Some(vec![call]);
-                } else {
-                    return Err(e).context("LLM");
-                }
-            }
-        }
-        if let Some(s) = chunker.flush() {
-            if is_filler_tail(&s) {
-                dropped_tail = Some(s);
-            } else if spoken_keys.insert(dedup_key(&s)) {
-                if duck.is_none() {
-                    duck = Some(ctx.tools.duck_music());
-                }
-                let d = speak_sentence(ctx, &s).await?;
-                audio_total += d;
-                if !d.is_zero() {
-                    audio_started.get_or_insert_with(tokio::time::Instant::now);
-                }
-                spoken.push_str(&s);
-                spoken.push(' ');
-                round_spoken.push_str(&s);
-                round_spoken.push(' ');
-            }
-        }
-        if chunker.code_seen() && !round_spoken.contains("Код не пишу.") {
-            let refusal = "Код не пишу.";
-            if spoken_keys.insert(dedup_key(refusal)) {
-                if duck.is_none() {
-                    duck = Some(ctx.tools.duck_music());
-                }
-                let d = speak_sentence(ctx, refusal).await?;
-                audio_total += d;
-                if !d.is_zero() {
-                    audio_started.get_or_insert_with(tokio::time::Instant::now);
-                }
-                spoken.push_str(refusal);
-                spoken.push(' ');
-                round_spoken.push_str(refusal);
-                round_spoken.push(' ');
-            }
-        }
+        let (sentences, ready) = tokio::sync::mpsc::channel(2);
+        let (result, ()) = tokio::try_join!(
+            read_round(ctx, round_messages, round_tools, &mut answer, sentences),
+            speech.play(
+                futures_util::stream::unfold(ready, |mut ready| async {
+                    ready.recv().await.map(|sentence| (sentence, ready))
+                }),
+                false
+            ),
+        )?;
+        let (round_spoken, calls) = result;
         match calls {
             Some(calls) if !calls.is_empty() => {
                 if force_final {
@@ -329,10 +222,7 @@ pub async fn run_turn(
                     results.push((call.id.clone(), call.function.name.clone(), outcome));
                 }
                 for (id, name, (content, ctrl)) in results {
-                    tracing::info!(
-                        "инструмент {name}: {}",
-                        content.chars().take(300).collect::<String>()
-                    );
+                    tracing::debug!("инструмент {name}: результат получен");
                     if control.is_none() {
                         control = ctrl;
                     }
@@ -355,38 +245,109 @@ pub async fn run_turn(
             }
         }
     }
-    // Модель ответила только хвостом-приглашением. Молчать и говорить
-    // «не понял» тут хуже, чем озвучить то, что она сказала.
-    if spoken.trim().is_empty() {
-        if let Some(tail) = dropped_tail.take() {
-            let _duck = ctx.tools.duck_music();
-            let d = speak_sentence(ctx, &tail).await?;
-            audio_total += d;
-            if !d.is_zero() {
-                audio_started.get_or_insert_with(tokio::time::Instant::now);
-            }
-            spoken.push_str(&tail);
-            spoken.push(' ');
+    // Если весь ответ — короткий вопрос, пользователь должен его услышать.
+    if answer.spoken.is_empty() {
+        if let Some(tail) = answer.dropped_tail.take() {
+            speech
+                .play(futures_util::stream::iter([tail.clone()]), false)
+                .await?;
+            answer.spoken = tail.clone();
             final_text = Some(tail);
         }
     }
     if let Some(text) = final_text {
         new_messages.push(ChatMessage::assistant(text));
     }
-    if let Some(start) = audio_started {
-        let left = audio_total.saturating_sub(start.elapsed());
-        if !left.is_zero() {
-            tokio::time::sleep(left).await;
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(15), ctx.playback.wait_idle()).await;
-        let _ = ctx.ui.send(UiEvent::SpeechFinished);
+    if speech.started {
+        ctx.playback.wait_idle().await;
     }
     Ok(TurnOutcome {
         messages: new_messages,
-        spoken: spoken.trim().to_owned(),
+        spoken: answer.spoken,
         control,
         not_heard: false,
     })
+}
+
+#[derive(Default)]
+struct AnswerText {
+    spoken: String,
+    keys: std::collections::HashSet<String>,
+    dropped_tail: Option<String>,
+}
+
+impl AnswerText {
+    async fn queue(
+        &mut self,
+        sentence: String,
+        round: &mut String,
+        ready: &tokio::sync::mpsc::Sender<String>,
+    ) -> Result<()> {
+        if is_filler_tail(&sentence) {
+            self.dropped_tail = Some(sentence);
+        } else if self.keys.insert(dedup_key(&sentence)) {
+            for text in [&mut self.spoken, round] {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&sentence);
+            }
+            ready
+                .send(sentence)
+                .await
+                .context("очередь озвучки закрыта")?;
+        }
+        Ok(())
+    }
+}
+
+async fn read_round(
+    ctx: &TurnContext,
+    messages: Vec<ChatMessage>,
+    tools: Vec<ToolDefinition>,
+    answer: &mut AnswerText,
+    ready: tokio::sync::mpsc::Sender<String>,
+) -> Result<(String, Option<Vec<ToolCall>>)> {
+    let mut chunker = SentenceChunker::default();
+    let mut round = String::new();
+    let mut calls = None;
+    match ctx.llm.chat_stream(messages, tools.clone()).await {
+        Ok(mut events) => {
+            while let Some(event) = events.recv().await {
+                match event {
+                    LlmEvent::TextDelta(text) => {
+                        let mut sentences = Vec::new();
+                        chunker.push(&text, &mut sentences);
+                        for sentence in sentences {
+                            answer.queue(sentence, &mut round, &ready).await?;
+                        }
+                    }
+                    LlmEvent::ToolCalls(tool_calls) => calls = Some(tool_calls),
+                    LlmEvent::Error(error) => {
+                        calls = Some(recover_tool_error(&error, &tools)?);
+                        break;
+                    }
+                    LlmEvent::Done { .. } => break,
+                }
+            }
+        }
+        Err(error) => calls = Some(recover_tool_error(&format!("{error:#}"), &tools)?),
+    }
+    if let Some(sentence) = chunker.flush() {
+        answer.queue(sentence, &mut round, &ready).await?;
+    }
+    if chunker.code_seen() && !round.contains("Код не пишу.") {
+        answer
+            .queue("Код не пишу.".into(), &mut round, &ready)
+            .await?;
+    }
+    Ok((round, calls))
+}
+
+fn recover_tool_error(error: &str, tools: &[ToolDefinition]) -> Result<Vec<ToolCall>> {
+    let call = repair_failed_tool_call(error, tools).with_context(|| format!("LLM: {error}"))?;
+    tracing::warn!("LLM: исправлен вызов инструмента {}", call.function.name);
+    Ok(vec![call])
 }
 
 /// Достаёт из ошибки Groq сгенерированный вызов инструмента и приводит его
@@ -531,136 +492,170 @@ fn final_round_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 /// Озвучивает готовый текст (например, сработавший таймер). Следующая фраза
 /// синтезируется, пока играет текущая; готовые фразы берутся из кэша.
 pub async fn speak_text(ctx: &TurnContext, text: &str) -> Result<()> {
-    let _duck = ctx.tools.duck_music();
     let mut chunker = SentenceChunker::default();
     let mut sentences = Vec::new();
     chunker.push(text, &mut sentences);
-    if let Some(s) = chunker.flush() {
-        sentences.push(s);
-    }
-    let mut iter = sentences.into_iter();
-    let mut pending = iter.next().map(|s| (s.clone(), spawn_prepare(ctx, s)));
-    let mut total = Duration::ZERO;
-    let start = tokio::time::Instant::now();
-    while let Some((sentence, task)) = pending {
-        let prepared = task.await.context("TTS: задача")??;
-        pending = iter.next().map(|s| (s.clone(), spawn_prepare(ctx, s)));
-        total += speak_prepared(ctx, &sentence, prepared).await?;
-    }
-    let left = total.saturating_sub(start.elapsed());
-    if !left.is_zero() {
-        tokio::time::sleep(left).await;
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(15), ctx.playback.wait_idle()).await;
-    let _ = ctx.ui.send(UiEvent::SpeechFinished);
+    sentences.extend(chunker.flush());
+    let mut speech = Speech::new(ctx);
+    speech.duck = Some(ctx.tools.duck_music());
+    speech
+        .play(futures_util::stream::iter(sentences), true)
+        .await?;
+    ctx.playback.wait_idle().await;
     Ok(())
 }
 
-enum Prepared {
-    Cached(CachedAudio),
-    Live(AudioStream),
+struct Speech<'a> {
+    ctx: &'a TurnContext,
+    started: bool,
+    duck: Option<petrovich_tools::MusicDuck>,
 }
 
-fn spawn_prepare(ctx: &TurnContext, text: String) -> tokio::task::JoinHandle<Result<Prepared>> {
-    let tts = ctx.tts.clone();
-    let cache = ctx.tts_cache.clone();
-    tokio::spawn(async move {
-        let text = text.trim().to_owned();
-        if let Some(c) = cache.get(&text).await {
-            return Ok(Prepared::Cached(c));
+impl<'a> Speech<'a> {
+    fn new(ctx: &'a TurnContext) -> Self {
+        Self {
+            ctx,
+            started: false,
+            duck: None,
         }
-        let audio = tts.synthesize(&text).await.context("TTS")?;
-        Ok(Prepared::Live(audio))
-    })
-}
-
-async fn speak_prepared(ctx: &TurnContext, text: &str, prepared: Prepared) -> Result<Duration> {
-    if ctx.ui.send(UiEvent::SpeechStarted).is_err() {
-        return Ok(Duration::ZERO);
     }
-    match prepared {
-        Prepared::Cached(c) => stream_audio(c.to_stream(), &ctx.playback).await,
-        Prepared::Live(audio) => {
-            let (format, duration, bytes, sample_rate, channels) =
-                stream_audio_capture(audio, &ctx.playback).await?;
-            if !bytes.is_empty() {
-                ctx.tts_cache
-                    .put(
-                        text,
-                        CachedAudio {
-                            format,
-                            sample_rate,
-                            channels,
-                            bytes: Bytes::from(bytes),
-                        },
-                    )
-                    .await;
+
+    /// Подготавливает следующую фразу, пока текущая поступает в ALSA.
+    /// При отмене хода отменяются оба запроса синтеза.
+    async fn play(
+        &mut self,
+        sentences: impl futures_util::Stream<Item = String>,
+        cache: bool,
+    ) -> Result<()> {
+        let ctx = self.ctx;
+        tokio::pin!(sentences);
+        let mut pending = prepare_next(ctx, sentences.next(), cache).await?;
+        while let Some((sentence, audio, capture)) = pending {
+            self.duck.get_or_insert_with(|| ctx.tools.duck_music());
+            let (cached, prepared) = tokio::try_join!(
+                queue_speech(ctx, audio, capture, &mut self.started),
+                prepare_next(ctx, sentences.next(), cache),
+            )?;
+            if let Some(cached) = cached {
+                ctx.tts_cache.put(&sentence, cached).await;
             }
-            Ok(duration)
+            pending = prepared;
+        }
+        Ok(())
+    }
+}
+
+async fn prepare_next(
+    ctx: &TurnContext,
+    next: impl std::future::Future<Output = Option<String>>,
+    cache: bool,
+) -> Result<Option<(String, AudioStream, bool)>> {
+    let Some(sentence) = next.await else {
+        return Ok(None);
+    };
+    if cache {
+        if let Some(cached) = ctx.tts_cache.get(&sentence).await {
+            return Ok(Some((sentence, cached.to_stream(), false)));
         }
     }
+    let audio = ctx.tts.synthesize(&sentence).await.context("TTS")?;
+    Ok(Some((sentence, audio, cache)))
 }
 
-async fn speak_sentence(ctx: &TurnContext, text: &str) -> Result<Duration> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(Duration::ZERO);
-    }
-    if ctx.ui.send(UiEvent::SpeechStarted).is_err() {
-        return Ok(Duration::ZERO);
-    }
-    let audio = ctx.tts.synthesize(text).await.context("TTS")?;
-    stream_audio(audio, &ctx.playback).await
-}
+// Кэшируем только короткие фразы. Обычные ответы не копируют поток в память.
+const MAX_CACHED_BYTES: usize = 256 * 1024;
 
-/// Поток TTS нельзя клонировать; потребляем его по значению.
-async fn stream_audio(audio: AudioStream, playback: &PlaybackHandle) -> Result<Duration> {
-    Ok(stream_audio_capture(audio, playback).await?.1)
-}
-
-/// Проигрывает поток и заодно запоминает исходные PCM-байты для кэша.
-async fn stream_audio_capture(
+async fn queue_speech(
+    ctx: &TurnContext,
     audio: AudioStream,
-    playback: &PlaybackHandle,
-) -> Result<(TtsFormat, Duration, Vec<u8>, u32, u16)> {
+    capture: bool,
+    started: &mut bool,
+) -> Result<Option<CachedAudio>> {
     let AudioStream {
         format,
         sample_rate,
         channels,
-        stream,
+        mut stream,
     } = audio;
-    let rate = sample_rate.max(1);
-    let ch = channels.max(1) as usize;
-    let mut carry: Option<u8> = None;
-    let mut captured = Vec::new();
-    let mut total = Duration::ZERO;
-    let mut stream = stream;
+    const MAX_QUEUE_AHEAD: Duration = Duration::from_millis(1500);
+    let block = (sample_rate as usize / 10).max(1);
+    let mut frames = PcmFrames::new(channels);
+    let mut captured = capture.then(Vec::new);
+    let mut has_samples = false;
     while let Some(chunk) = stream.next().await {
-        let bytes: Bytes = chunk?;
-        captured.extend_from_slice(&bytes);
-        let mut samples = Vec::with_capacity(bytes.len() / 2 + 1);
-        let mut it = bytes.iter().copied();
-        while let Some(b0) = carry.take().or_else(|| it.next()) {
-            let Some(b1) = it.next() else {
-                carry = Some(b0);
-                break;
-            };
-            samples.push(i16::from_le_bytes([b0, b1]));
+        let bytes = chunk.context("TTS: чтение аудио")?;
+        if let Some(buffer) = &mut captured {
+            if buffer.len() + bytes.len() <= MAX_CACHED_BYTES {
+                buffer.extend_from_slice(&bytes);
+            } else {
+                captured = None;
+            }
         }
-        if ch > 1 {
-            let mono: Vec<i16> = samples
-                .chunks_exact(ch)
-                .map(|f| {
-                    let sum: i32 = f.iter().map(|v| i32::from(*v)).sum();
-                    (sum / ch as i32) as i16
-                })
-                .collect();
-            total += playback.play_pcm(mono, rate);
-        } else {
-            total += playback.play_pcm(samples, rate);
+        let mut samples = frames.push(&bytes).into_iter();
+        while !samples.as_slice().is_empty() {
+            has_samples = true;
+            // Быстрый провайдер не должен складывать весь ответ в очередь ALSA.
+            let delay = ctx
+                .playback
+                .queued_duration()
+                .saturating_sub(MAX_QUEUE_AHEAD);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let pcm = samples.by_ref().take(block).collect();
+            if !ctx.playback.play_pcm(pcm, sample_rate).is_zero() && !*started {
+                *started = true;
+                let _ = ctx.ui.send(UiEvent::SpeechStarted);
+            }
         }
     }
-    Ok((format, total, captured, rate, ch as u16))
+    if !has_samples {
+        bail!("TTS: пустой аудиоответ");
+    }
+    if !frames.pending.is_empty() {
+        bail!("TTS: неполный PCM-кадр в конце ответа");
+    }
+    Ok(captured.map(|bytes| CachedAudio {
+        format,
+        sample_rate,
+        channels,
+        bytes: Bytes::from(bytes),
+    }))
+}
+
+/// Граница сетевого чанка может приходиться на байт или канал PCM-кадра.
+struct PcmFrames {
+    frame_size: usize,
+    pending: Vec<u8>,
+}
+
+impl PcmFrames {
+    fn new(channels: u16) -> Self {
+        Self {
+            frame_size: usize::from(channels.max(1)) * 2,
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Vec<i16> {
+        self.pending.extend_from_slice(bytes);
+        let chunks = self.pending.chunks_exact(self.frame_size);
+        let left = chunks.remainder().len();
+        let mono = chunks
+            .map(|frame| {
+                let samples = frame.chunks_exact(2);
+                let channels = samples.len() as i32;
+                let sum: i32 = samples
+                    .map(|sample| i32::from(i16::from_le_bytes([sample[0], sample[1]])))
+                    .sum();
+                (sum / channels) as i16
+            })
+            .collect();
+        let consumed = self.pending.len() - left;
+        self.pending.copy_within(consumed.., 0);
+        self.pending.truncate(left);
+        mono
+    }
 }
 
 /// Ключ для отсева дословных повторов: без регистра, пунктуации и лишних
@@ -703,11 +698,14 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// Модель приклеивает его почти к каждому ответу, и это раздражает сильнее
 /// любой ошибки. Фраза не несёт смысла, поэтому выкидываем её целиком.
 fn is_filler_tail(text: &str) -> bool {
-    let key = dedup_key(text);
-    let words: Vec<&str> = key.split_whitespace().collect();
-    if words.is_empty() || words.len() > 4 {
-        return false;
-    }
+    let phrase = text
+        .split_once(',')
+        .filter(|(_, suffix)| {
+            let name = suffix.trim().trim_end_matches(['?', '!', '.']);
+            name.starts_with(char::is_uppercase) && name.chars().all(char::is_alphabetic)
+        })
+        .map_or(text, |(phrase, _)| phrase);
+    let key = dedup_key(phrase);
     const TAILS: &[&str] = &[
         "что дальше",
         "чем помочь",
@@ -718,10 +716,7 @@ fn is_filler_tail(text: &str) -> bool {
         "есть еще вопросы",
         "обращайтесь",
     ];
-    TAILS.iter().any(|tail| {
-        let tw: Vec<&str> = tail.split_whitespace().collect();
-        words.len() >= tw.len() && words[..tw.len()] == tw[..] && words.len() - tw.len() <= 1
-    })
+    TAILS.contains(&key.as_str())
 }
 
 /// Убирает обращение «Петрович» в начале распознанной фразы. STT часто
@@ -879,6 +874,8 @@ mod tests {
         for s in [
             "Уже играет.",
             "Что дальше делать с этим списком?",
+            "Что дальше делать?",
+            "Куда дальше ехать?",
             "Включил любимые треки.",
         ] {
             assert!(!is_filler_tail(s), "{s}");
@@ -954,7 +951,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod integration_tests {
+pub(crate) mod integration_tests {
     use super::*;
     use petrovich_core::chat::FunctionCall;
     use petrovich_core::chat::ToolDefinition;
@@ -985,12 +982,46 @@ mod integration_tests {
                 format: petrovich_core::config::TtsFormat::Pcm,
                 sample_rate: 24_000,
                 channels: 1,
-                stream: futures_util::stream::empty().boxed(),
+                stream: futures_util::stream::once(async { Ok(Bytes::from_static(&[0, 0])) })
+                    .boxed(),
             })
         }
         fn audio_format(&self) -> petrovich_core::config::TtsFormat {
             petrovich_core::config::TtsFormat::Pcm
         }
+        fn sample_rate(&self) -> u32 {
+            24_000
+        }
+    }
+
+    struct PrefetchTts(Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl Tts for PrefetchTts {
+        async fn synthesize(&self, text: &str) -> Result<AudioStream> {
+            let first = text.starts_with("Первое");
+            let second_started = self.0.clone();
+            if !first {
+                second_started.notify_one();
+            }
+            Ok(AudioStream {
+                format: self.audio_format(),
+                sample_rate: self.sample_rate(),
+                channels: 1,
+                stream: futures_util::stream::once(async move {
+                    if first {
+                        second_started.notified().await;
+                    }
+                    Ok(Bytes::from_static(&[0, 0]))
+                })
+                .boxed(),
+            })
+        }
+
+        fn audio_format(&self) -> petrovich_core::config::TtsFormat {
+            petrovich_core::config::TtsFormat::Pcm
+        }
+
         fn sample_rate(&self) -> u32 {
             24_000
         }
@@ -1027,7 +1058,7 @@ mod integration_tests {
         }
     }
 
-    struct FakeVolume;
+    pub(crate) struct FakeVolume;
     impl VolumeControl for FakeVolume {
         fn get(&self) -> petrovich_core::Result<VolumeStatus> {
             Ok(VolumeStatus {
@@ -1171,7 +1202,7 @@ mod integration_tests {
         (format!("http://{addr}"), rx)
     }
 
-    fn ctx(url: String) -> TurnContext {
+    pub(crate) fn ctx(url: String) -> TurnContext {
         let cfg = LlmConfig {
             base_url: url,
             stream: true,
@@ -1213,6 +1244,23 @@ mod integration_tests {
         }
     }
 
+    #[test]
+    fn stereo_pcm_survives_splits_inside_samples_and_frames() {
+        let pcm: Vec<u8> = [200i16, -100, 800, -400]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        for size in 1..=pcm.len() {
+            let mut frames = PcmFrames::new(2);
+            let mono: Vec<i16> = pcm
+                .chunks(size)
+                .flat_map(|bytes| frames.push(bytes))
+                .collect();
+            assert_eq!(mono, [50, 200], "chunk size {size}");
+            assert!(frames.pending.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn speak_text_caches_phrase() {
         let mut c = ctx("http://127.0.0.1:1".into());
@@ -1226,6 +1274,24 @@ mod integration_tests {
         speak_text(&c, "Таймер сработал.").await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(c.tts_cache.len().await, 1);
+    }
+
+    #[tokio::test]
+    async fn turn_starts_next_synthesis_while_current_audio_is_streaming() {
+        let url = serve(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Первое предложение. Второе предложение.\"}}]}\n\ndata: [DONE]\n\n",
+        ])
+        .await;
+        let mut ctx = ctx(url);
+        ctx.tts = Arc::new(PrefetchTts(Arc::default()));
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_turn(&ctx, vec![ChatMessage::system("s")], vec![0; 1600]),
+        )
+        .await
+        .expect("следующая фраза должна синтезироваться параллельно")
+        .unwrap();
+        assert_eq!(outcome.spoken, "Первое предложение. Второе предложение.");
     }
 
     #[tokio::test]
@@ -1324,8 +1390,7 @@ mod integration_tests {
         let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"time\",\"arguments\":\"{}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
         let answer =
             "data: {\"choices\":[{\"delta\":{\"content\":\"Уже поздно.\"}}]}\n\ndata: [DONE]\n\n";
-        // max_tool_rounds = 2: три раунда с инструментами и финальный без них.
-        let (url, mut seen) = serve_tool_history_check(vec![call, call, call, answer]).await;
+        let (url, mut seen) = serve_tool_history_check(vec![call, call, answer]).await;
         let c = ctx(url);
         let out = run_turn(&c, vec![ChatMessage::system("s")], vec![0; 1600])
             .await
@@ -1335,11 +1400,11 @@ mod integration_tests {
         while let Ok(body) = seen.try_recv() {
             bodies.push(body);
         }
-        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies.len(), 3);
         assert!(bodies[0].contains("\"tools\""));
-        assert!(!bodies[3].contains("\"tools\""));
-        assert!(!bodies[3].contains("\"tool_calls\""));
-        assert!(!bodies[3].contains("\"role\":\"tool\""));
-        assert!(bodies[3].contains("Результат инструмента time"));
+        assert!(!bodies[2].contains("\"tools\""));
+        assert!(!bodies[2].contains("\"tool_calls\""));
+        assert!(!bodies[2].contains("\"role\":\"tool\""));
+        assert!(bodies[2].contains("Результат инструмента time"));
     }
 }

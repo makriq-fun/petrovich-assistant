@@ -36,7 +36,7 @@ impl Chime for LocalChime {
     fn play(&self, sound: ChimeSound) -> Result<()> {
         let gain = self.gain();
         let samples = apply_gain(samples(sound), gain);
-        self.playback.play_pcm(samples, RATE);
+        self.playback.play_chime(samples, RATE);
         Ok(())
     }
 }
@@ -84,10 +84,8 @@ type Note = (f32, u32, f32, f32);
 /// Последовательность нот для звука.
 pub fn samples(sound: ChimeSound) -> Vec<i16> {
     let seq: &[Note] = match sound {
-        // Активация: короткий восходящий интервал в нижней середине.
-        // 250 мс суммарно — меньше min_speech_ms, чтобы сигнал не стал
-        // «фразой» и не съел начало команды сразу после имени.
-        ChimeSound::Listening => &[(392.0, 110, 0.58, 2.4), (523.25, 140, 0.55, 2.6)],
+        // Короткое подтверждение активации, поверх которого можно говорить.
+        ChimeSound::Listening => &[(523.25, 95, 0.40, 2.8)],
         // Перестали слушать: три нисходящие ноты, заметно медленнее
         // «готово» — по контуру понятно, что диалог закрылся.
         ChimeSound::ListeningEnd => &[

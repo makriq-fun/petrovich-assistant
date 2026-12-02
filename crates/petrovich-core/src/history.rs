@@ -44,6 +44,20 @@ impl ConversationHistory {
         self
     }
 
+    /// Сохраняет завершённый ход целиком. Если он больше бюджета, старые
+    /// ходы остаются в истории, а вызывающий код может передать краткую версию.
+    pub fn push_turn(&mut self, messages: Vec<ChatMessage>) -> bool {
+        let chars = messages.iter().map(ChatMessage::chars).sum::<usize>();
+        if chars > self.max_chars {
+            return false;
+        }
+        self.chars += chars;
+        self.messages.extend(messages);
+        self.touch();
+        self.trim();
+        true
+    }
+
     pub fn push_user(&mut self, text: impl Into<String>) -> &mut Self {
         self.push(ChatMessage::user(text))
     }
@@ -152,6 +166,26 @@ mod tests {
 
     fn hist(turns: usize, chars: usize) -> ConversationHistory {
         ConversationHistory::new("система", turns, chars, Duration::from_secs(60))
+    }
+
+    #[test]
+    fn oversized_turn_does_not_evict_past_dialog_or_leave_an_orphan() {
+        let mut history = hist(3, 256);
+        assert!(history.push_turn(vec![
+            ChatMessage::user("Первый вопрос"),
+            ChatMessage::assistant("Ответ."),
+        ]));
+        assert!(!history.push_turn(vec![
+            ChatMessage::user("Второй вопрос"),
+            ChatMessage::assistant("я".repeat(256)),
+        ]));
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.last_assistant_text(), Some("Ответ."));
+        assert!(history.push_turn(vec![
+            ChatMessage::user("Третий вопрос"),
+            ChatMessage::assistant("Короткий ответ."),
+        ]));
+        assert_eq!(history.len(), 4);
     }
 
     #[test]

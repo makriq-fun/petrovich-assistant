@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use petrovich_audio::frontend::{AudioEngine, CaptureBlock, PlaybackHandle};
 use petrovich_audio::spotter::{Command, CommandSpotter};
 use petrovich_audio::{AudioFrontend, LocalChime};
+use petrovich_core::chat::ChatMessage;
 use petrovich_core::config::{Config, DialogConfig, LoadedConfig};
 use petrovich_core::events::{UiEvent, UiNotice, VoiceState};
 use petrovich_core::history::ConversationHistory;
@@ -71,6 +72,18 @@ struct TurnEvent {
     result: std::result::Result<TurnOutcome, String>,
 }
 
+#[derive(Clone, Copy)]
+enum AfterAnnouncement {
+    Idle,
+    FollowUp,
+    Retry,
+}
+
+struct Announcement {
+    task: JoinHandle<Result<()>>,
+    after: AfterAnnouncement,
+}
+
 struct App {
     dialog: DialogConfig,
     mode: Mode,
@@ -81,7 +94,8 @@ struct App {
     hard_deadline: Option<tokio::time::Instant>,
     /// Текущее прослушивание открыто как follow-up после ответа.
     follow_up: bool,
-    ignore_until: tokio::time::Instant,
+    retry_available: bool,
+    music_ducked: bool,
     command_ignore_until: tokio::time::Instant,
     max_utterance_ms: u64,
     generation: u64,
@@ -111,7 +125,7 @@ struct App {
     /// Звучит объявление (таймер, будильник, «не понял»). Оно не является
     /// ходом диалога, но должно останавливаться кнопкой и словом «стоп»,
     /// иначе помощник невозможно заткнуть во время звонка.
-    announcement: Option<JoinHandle<()>>,
+    announcement: Option<Announcement>,
     volume_step: i32,
     /// Будильник, который сейчас звонит: «стоп» его выключает.
     ringing_alarm: Option<u64>,
@@ -226,8 +240,11 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     .with_search_api(search_key.clone());
     let mut spotify_bridge = None;
     let command_music = || {
-        CommandMusic::new(cfg.tools.music_command.clone())
-            .map(|m| Arc::new(m) as Arc<dyn MusicControl>)
+        CommandMusic::new(cfg.tools.music_command.clone()).map(|m| {
+            let backend = Arc::new(m);
+            backend.monitor_status();
+            backend as Arc<dyn MusicControl>
+        })
     };
     let music: Option<Arc<dyn MusicControl>> = if cfg.modules.spotify {
         let mut scfg = cfg.spotify.clone();
@@ -518,7 +535,8 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         follow_deadline: None,
         hard_deadline: None,
         follow_up: false,
-        ignore_until: tokio::time::Instant::now(),
+        retry_available: false,
+        music_ducked: false,
         command_ignore_until: tokio::time::Instant::now(),
         max_utterance_ms: cfg.vad.max_utterance_ms.max(1_000),
         generation: 0,
@@ -590,6 +608,8 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                     tracing::info!("ожидание речи истекло");
                     if app.dialog.state_chimes {
                         let _ = app.chime.play(ChimeSound::ListeningEnd);
+                        app.command_ignore_until =
+                            tokio::time::Instant::now() + Duration::from_millis(900);
                     }
                     app.enter_idle();
                 }
@@ -607,28 +627,32 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             }
             fired = announce_rx.recv() => {
                 if let Some(f) = fired {
-                    app.interrupt_for_announcement();
-                    let _ = app.chime.play(ChimeSound::Timer);
                     let text = if f.label.is_empty() || f.label == "таймер" {
                         "Таймер сработал.".to_owned()
                     } else {
                         format!("Таймер «{}» сработал.", f.label)
                     };
-                    app.announce_speech(text);
+                    app.announce(text, Some(ChimeSound::Timer), AfterAnnouncement::Idle);
                 }
             }
             alarm = alarm_rx.recv() => {
                 if let Some(a) = alarm {
-                    app.interrupt_for_announcement();
-                    let _ = app.chime.play(ChimeSound::Alarm);
                     app.ringing_alarm = Some(a.id);
                     let text = if a.label.is_empty() || a.label == "будильник" {
                         format!("Будильник на {:02}:{:02}.", a.hour, a.minute)
                     } else {
                         format!("Будильник «{}» сработал.", a.label)
                     };
-                    app.announce_speech(text);
+                    app.announce(text, Some(ChimeSound::Alarm), AfterAnnouncement::Idle);
                 }
+            }
+            result = async {
+                match app.announcement.as_mut() {
+                    Some(announcement) => (&mut announcement.task).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                app.on_announcement_finished(result);
             }
             ev = task_rx.recv() => {
                 if let Some(ev) = ev {
@@ -638,6 +662,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         }
     }
     app.abort_turn();
+    app.stop_announcement();
     app.playback.stop();
     if let Some(yt) = &app.youtube {
         yt.stop_playback();
@@ -698,14 +723,7 @@ impl App {
     /// не шлём: индикатор сам вернётся к часам по `indication.hold_s`.
     fn tick(&mut self) {
         write_heartbeat(&self.heartbeat);
-        if self
-            .announcement
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
-            self.announcement = None;
-        }
-        if self.playback.is_playing() {
+        if self.announcement.is_some() || self.playback.is_playing() {
             return;
         }
         if let Some(yt) = &self.youtube {
@@ -759,8 +777,10 @@ impl App {
         if let Some(yt) = &self.youtube {
             yt.unduck();
         }
-        if let Some(music) = &self.music {
-            music.unduck();
+        self.release_music_duck();
+        self.pre_roll.clear();
+        if let Some(wake) = self.wake.as_mut() {
+            wake.reset();
         }
         self.follow_deadline = None;
         self.hard_deadline = None;
@@ -769,20 +789,18 @@ impl App {
         let _ = self.ui.send(UiEvent::State(VoiceState::Idle));
     }
 
-    fn enter_listening(&mut self, follow_up: bool) {
+    fn enter_listening(&mut self, follow_up: bool, preserve_utterance: bool) {
         self.mode = Mode::Listening;
         self.follow_up = follow_up;
-        self.vad.reset_utterance();
+        if !preserve_utterance {
+            self.vad.reset_utterance();
+        }
         self.vad.arm_activation_boost();
         tracing::info!(
             "VAD: порог {:.1} dBFS (шум {:.1} dBFS)",
             self.vad.threshold_db(),
             self.vad.noise_db()
         );
-        if follow_up {
-            // Хвост озвучки уже слит; 40 мс гасят щелчок, не съедая начало фразы.
-            self.ignore_until = tokio::time::Instant::now() + Duration::from_millis(40);
-        }
         let ms = if follow_up {
             self.dialog.follow_up_ms
         } else {
@@ -816,27 +834,13 @@ impl App {
             return;
         }
         tracing::info!("активация: начинаю слушать");
-        // Приглушаем только то, что реально звучит. Иначе команда
-        // «включи музыку» запускала бы её уже на 20% громкости.
-        if let Some(yt) = &self.youtube {
-            if yt.is_playing() {
-                yt.duck();
-            }
-        }
-        // Музыка идёт мимо AEC-референса, поэтому без приглушения STT
-        // слышит её вместо пользователя и превращает в мусорный запрос.
-        if let Some(music) = &self.music {
-            if music.is_playing().unwrap_or(false) {
-                music.duck();
-            }
-        }
+        self.retry_available = true;
+        self.duck_for_listening();
         let _ = self.ui.send(UiEvent::Notice(UiNotice::Listening));
         if self.dialog.wake_chime {
             let _ = self.chime.play(ChimeSound::Listening);
-            // Сигнал короткий; не отрезаем первые слоги сразу после «Петрович».
-            self.ignore_until = tokio::time::Instant::now() + Duration::from_millis(40);
             // Свой сигнал не должен распознаваться как «громче»/«стоп».
-            self.command_ignore_until = tokio::time::Instant::now() + Duration::from_millis(700);
+            self.command_ignore_until = tokio::time::Instant::now() + Duration::from_millis(350);
         }
         let buffered: Vec<Vec<i16>> = self.pre_roll.drain(..).collect();
         let pre_db = buffered
@@ -847,7 +851,7 @@ impl App {
             "активация: пре-ролл {} блоков, максимум {pre_db:.1} dBFS",
             buffered.len()
         );
-        self.enter_listening(false);
+        self.enter_listening(false, false);
         for samples in buffered {
             let was_in_speech = self.vad.in_speech();
             let utts = self.vad.push(&samples);
@@ -865,6 +869,28 @@ impl App {
                 tracing::info!("фраза из пре-ролла: {} мс, отправляю в STT", u.speech_ms);
                 self.start_turn(u.samples);
                 return;
+            }
+        }
+    }
+
+    fn duck_for_listening(&mut self) {
+        if let Some(yt) = &self.youtube {
+            if yt.is_playing() {
+                yt.duck();
+            }
+        }
+        if let Some(music) = &self.music {
+            if !self.music_ducked && music.is_playing().unwrap_or(false) {
+                music.duck();
+                self.music_ducked = true;
+            }
+        }
+    }
+
+    fn release_music_duck(&mut self) {
+        if std::mem::take(&mut self.music_ducked) {
+            if let Some(music) = &self.music {
+                music.unduck();
             }
         }
     }
@@ -888,7 +914,7 @@ impl App {
         let frames = self.frontend.push(&block);
         let now = self.started.elapsed().as_millis() as u64;
         for frame in frames {
-            if self.muted || tokio::time::Instant::now() < self.ignore_until {
+            if self.muted {
                 continue;
             }
             let commands = if tokio::time::Instant::now() >= self.command_ignore_until {
@@ -923,14 +949,17 @@ impl App {
             // Пока звучит объявление (таймер, будильник), VAD и активация
             // молчат: иначе собственный голос принимается за запрос, а
             // «стоп» уже обработан выше.
-            if self.announcement.as_ref().is_some_and(|t| !t.is_finished()) {
+            if self.announcement.is_some() {
                 continue;
             }
             match self.mode {
                 Mode::Idle => {
-                    // Фон обновляет шумовую полку всё время ожидания, чтобы
-                    // после активации не пришлось заново оценивать комнату.
-                    if !media_playing && !self.playback.is_playing() {
+                    if self.playback.is_playing() {
+                        self.pre_roll.clear();
+                        continue;
+                    }
+                    // Фон обновляет шумовую полку до активации.
+                    if !media_playing {
                         self.vad.observe_background(&frame.samples);
                     }
                     self.remember_pre_roll(&frame.samples);
@@ -945,24 +974,9 @@ impl App {
                     }
                 }
                 Mode::Listening => {
-                    // Ответ ещё звучит из динамика: без AEC микрофон
-                    // принимает его за реплику пользователя. Не открываем
-                    // VAD, пока очередь озвучки не опустеет, и даём хвосту
-                    // 400 мс раствориться. Follow-up отсчитывается заново,
-                    // чтобы длинный ответ не съел окно ожидания.
-                    if self.playback.is_playing() {
-                        let now = tokio::time::Instant::now();
-                        self.ignore_until = now + Duration::from_millis(400);
-                        if self.follow_up {
-                            let ms = self.dialog.follow_up_ms;
-                            self.follow_deadline = Some(now + Duration::from_millis(ms));
-                            self.hard_deadline = Some(
-                                now + Duration::from_millis(
-                                    ms.saturating_add(self.max_utterance_ms)
-                                        .saturating_add(1_000),
-                                ),
-                            );
-                        }
+                    // С AEC можно продолжать фразу поверх сигнала активации.
+                    // Без AEC ждём только пока слышен сам сигнал.
+                    if self.playback.is_playing() && !self.frontend.echo_cancelled() {
                         continue;
                     }
                     // В follow-up окно открыто без слова активации, но
@@ -1030,22 +1044,8 @@ impl App {
                             tracing::info!("бардж-ин по голосу");
                             self.abort_turn();
                             self.playback.stop();
-                            self.mode = Mode::Listening;
-                            self.vad.arm_activation_boost();
-                            let now = tokio::time::Instant::now();
-                            self.follow_deadline =
-                                Some(now + Duration::from_millis(self.dialog.follow_up_ms));
-                            // VAD уже слышит речь: не сбрасываем буфер, но
-                            // ограничиваем сессию, как при обычном слушании.
-                            self.hard_deadline = Some(
-                                now + Duration::from_millis(
-                                    self.dialog
-                                        .follow_up_ms
-                                        .saturating_add(self.max_utterance_ms)
-                                        .saturating_add(1_000),
-                                ),
-                            );
-                            let _ = self.ui.send(UiEvent::State(VoiceState::Listening));
+                            self.duck_for_listening();
+                            self.enter_listening(true, true);
                             continue;
                         }
                     }
@@ -1063,7 +1063,8 @@ impl App {
                         tracing::info!("бардж-ин");
                         self.abort_turn();
                         self.playback.stop();
-                        self.enter_listening(true);
+                        self.duck_for_listening();
+                        self.enter_listening(true, false);
                     }
                 }
             }
@@ -1077,12 +1078,7 @@ impl App {
             inject_shared(memory, &mut snapshot);
         }
         tracing::info!("ход диалога: STT → LLM → TTS");
-        self.turn
-            .cancelled
-            .store(false, std::sync::atomic::Ordering::Release);
-        if let Some(yt) = &self.youtube {
-            yt.duck();
-        }
+        self.vad.reset_utterance();
         self.mode = Mode::Thinking;
         self.follow_deadline = None;
         self.hard_deadline = None;
@@ -1093,7 +1089,9 @@ impl App {
         }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let ctx = self.turn.clone();
+        self.turn.cancelled = Arc::default();
+        let mut ctx = self.turn.clone();
+        ctx.playback = self.playback.for_current_generation();
         let tx = self.task_tx.clone();
         let timeout = Duration::from_millis(self.dialog.response_timeout_ms);
         self.task = Some(tokio::spawn(async move {
@@ -1114,34 +1112,34 @@ impl App {
         match ev.result {
             Ok(outcome) => {
                 if outcome.not_heard {
-                    // Шум в комнате легко даёт «фразу» и пустой STT.
-                    // Повторное Listening здесь замыкало бесконечный цикл:
-                    // шум → пустое распознавание → снова Listening.
-                    // Но и молчать нельзя: человек слышит сигнал активации,
-                    // произносит запрос и не получает ничего. Короткая фраза
-                    // объясняет, что его не расслышали.
-                    tracing::info!("ход: речь не распознана, возвращаюсь в ожидание");
-                    self.announce_now("Не расслышал. Повтори.");
-                    self.enter_idle();
+                    if std::mem::take(&mut self.retry_available) {
+                        self.announce(
+                            "Не расслышал. Повтори, пожалуйста.",
+                            None,
+                            AfterAnnouncement::Retry,
+                        );
+                    } else {
+                        self.enter_idle();
+                    }
                     return;
                 }
-                tracing::info!(
-                    "ответ: {}",
-                    if outcome.spoken.is_empty() {
-                        "<без текста>"
-                    } else {
-                        &outcome.spoken
+                tracing::debug!("ответ: {}", outcome.spoken);
+                if outcome.control.is_none() && !outcome.spoken.is_empty() {
+                    let user = outcome.messages.first().cloned();
+                    if !self.history.push_turn(outcome.messages) {
+                        if let Some(user) = user {
+                            self.history
+                                .push_turn(vec![user, ChatMessage::assistant(&outcome.spoken)]);
+                        }
                     }
-                );
-                for m in outcome.messages {
-                    self.history.push(m);
-                }
-                if !outcome.spoken.is_empty() && outcome.control.is_none() {
                     self.last_answer = outcome.spoken.clone();
                 }
                 if outcome.spoken.is_empty() && outcome.control.is_none() {
-                    self.announce_now("Не понял. Скажите «Петрович» и повторите.");
-                    self.enter_idle();
+                    self.announce(
+                        "Не получилось ответить. Скажи «Петрович» и попробуй ещё раз.",
+                        None,
+                        AfterAnnouncement::Idle,
+                    );
                     return;
                 }
                 match outcome.control {
@@ -1157,149 +1155,120 @@ impl App {
                         } else {
                             self.last_answer.clone()
                         };
-                        // Оценка длительности: даём договорить и только
-                        // потом считаем follow-up. VAD во время объявления
-                        // всё равно молчит.
-                        let ms = (text.chars().count() as u64)
-                            .saturating_mul(80)
-                            .min(60_000)
-                            .saturating_add(self.dialog.follow_up_ms);
-                        self.announce_now(text);
-                        self.enter_listening(true);
-                        let now = tokio::time::Instant::now();
-                        self.follow_deadline = Some(now + Duration::from_millis(ms));
-                        self.hard_deadline = Some(
-                            now + Duration::from_millis(
-                                ms.saturating_add(self.max_utterance_ms)
-                                    .saturating_add(1_000),
-                            ),
-                        );
+                        self.announce(text, None, AfterAnnouncement::FollowUp);
                     }
                     Some(ControlAction::StopSpeaking) => {
-                        self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
                         self.playback.stop();
-                        self.stop_announcement();
                         self.dismiss_ringing_alarm();
-                        if let Some(yt) = &self.youtube {
-                            yt.stop_playback();
-                        }
+                        self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
                         self.enter_idle();
                     }
                     None => {
-                        if !outcome.spoken.is_empty() {
-                            let _ = self.ui.send(UiEvent::Notice(UiNotice::Done));
-                        }
-                        if let Some(yt) = &self.youtube {
-                            yt.unduck();
-                        }
-                        // Короткий сигнал завершения, но прослушивание
-                        // включается сразу: сигнал не задерживает диалог.
-                        let done_chime = self.dialog.state_chimes;
-                        if done_chime {
-                            let _ = self.chime.play(ChimeSound::Done);
-                            self.command_ignore_until =
-                                tokio::time::Instant::now() + Duration::from_millis(700);
-                        }
-                        self.enter_listening(true);
-                        if done_chime {
-                            // Follow-up включается сразу, но сам сигнал не
-                            // должен открывать фразу: иначе VAD ловит его
-                            // хвост и отправляет в STT тишину.
-                            self.ignore_until =
-                                tokio::time::Instant::now() + Duration::from_millis(350);
-                        }
+                        let _ = self.ui.send(UiEvent::Notice(UiNotice::Done));
+                        self.listen_after_answer();
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!("ход диалога: {e}");
+                self.playback.stop();
                 let _ = self.ui.send(UiEvent::Error(e.clone()));
                 let _ = self.ui.send(UiEvent::Notice(UiNotice::Error));
-                let _ = self.chime.play(ChimeSound::Error);
-                self.command_ignore_until =
-                    tokio::time::Instant::now() + Duration::from_millis(700);
-                if let Some(yt) = &self.youtube {
-                    yt.unduck();
-                }
-                if let Some(music) = &self.music {
-                    music.unduck();
-                }
                 if let Some(reason) = error_reason(&e) {
-                    self.announce_now(reason);
+                    self.announce(reason, Some(ChimeSound::Error), AfterAnnouncement::Idle);
+                } else {
+                    self.enter_idle();
                 }
-                // Не возвращаемся в Listening после ошибки: без нового
-                // слова активации шум снова запускал пустой ход.
-                self.enter_idle();
             }
         }
     }
 
-    /// Готовит тракт к объявлению: текущий ответ обрывается, пассивное
-    /// слушание выключается, чтобы VAD не принял объявление за запрос.
-    fn interrupt_for_announcement(&mut self) {
-        match self.mode {
-            Mode::Thinking => {
-                self.abort_turn();
-                self.playback.stop();
-                self.enter_idle();
-            }
-            Mode::Listening => self.enter_idle(),
-            Mode::Idle => {}
+    fn listen_after_answer(&mut self) {
+        self.retry_available = true;
+        self.release_music_duck();
+        if let Some(yt) = &self.youtube {
+            yt.unduck();
         }
+        self.enter_listening(true, false);
     }
 
-    /// Озвучивает объявление вне хода диалога и запоминает задачу, чтобы
-    /// «стоп», кнопка и мут могли её прервать. Новое объявление вытесняет
-    /// предыдущее: два голоса одновременно недопустимы.
-    fn announce_speech(&mut self, text: impl Into<String>) {
-        // Сигнал таймера/будильника уже играет: даём ему доиграть.
-        self.announce_with_delay(text.into(), Duration::from_millis(1100));
-    }
-
-    /// Объявление без паузы: ответ на реплику, «не понял», повтор.
-    fn announce_now(&mut self, text: impl Into<String>) {
-        self.announce_with_delay(text.into(), Duration::ZERO);
-    }
-
-    fn announce_with_delay(&mut self, text: String, delay: Duration) {
+    /// Объявление владеет голосовым трактом до завершения или отмены.
+    /// При замене сначала убираем старый звук, затем ставим новый сигнал.
+    fn announce(
+        &mut self,
+        text: impl Into<String>,
+        sound: Option<ChimeSound>,
+        after: AfterAnnouncement,
+    ) {
         self.stop_announcement();
-        let ctx = self.turn.clone();
-        let yt = self.youtube.clone();
-        let music = self.music.clone();
-        let chime = self.chime.clone();
-        self.announcement = Some(tokio::spawn(async move {
-            if let Some(m) = &music {
-                m.duck();
-            }
-            if let Some(yt) = &yt {
-                yt.duck();
-            }
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            if let Err(e) = speak_text(&ctx, &text).await {
-                tracing::warn!("объявление: озвучка: {e:#}");
-                let _ = chime.play(ChimeSound::Error);
-            }
-            if let Some(yt) = &yt {
-                yt.unduck();
-            }
-            if let Some(m) = &music {
-                m.unduck();
-            }
-        }));
+        if self.task.is_some() {
+            self.abort_turn();
+            self.playback.stop();
+        }
+        self.enter_idle();
+        let _ = self.ui.send(UiEvent::State(VoiceState::Thinking));
+        if let Some(yt) = &self.youtube {
+            yt.duck();
+        }
+        if let Some(sound) = sound {
+            let _ = self.chime.play(sound);
+        }
+        let mut ctx = self.turn.clone();
+        ctx.playback = self.playback.for_current_generation();
+        let timeout = Duration::from_millis(self.dialog.response_timeout_ms);
+        let text = text.into();
+        let task = tokio::spawn(async move {
+            tokio::time::timeout(timeout, async {
+                let result = speak_text(&ctx, &text).await;
+                if result.is_err() && sound.is_some() {
+                    // Сигнал будильника или таймера должен доиграть даже
+                    // при отказе сервиса озвучки.
+                    ctx.playback.wait_idle().await;
+                }
+                result
+            })
+            .await
+            .context("превышено время объявления")?
+        });
+        self.announcement = Some(Announcement { task, after });
     }
 
-    /// Прерывает объявление. Возвращает true, если что-то звучало.
-    fn stop_announcement(&mut self) -> bool {
-        match self.announcement.take() {
-            Some(task) if !task.is_finished() => {
-                task.abort();
-                self.playback.stop();
-                true
+    fn on_announcement_finished(
+        &mut self,
+        result: std::result::Result<Result<()>, tokio::task::JoinError>,
+    ) {
+        let Some(announcement) = self.announcement.take() else {
+            return;
+        };
+        if let Err(e) = result
+            .context("задача объявления")
+            .and_then(|result| result)
+        {
+            tracing::warn!("объявление: {e:#}");
+            self.playback.stop();
+            if !matches!(announcement.after, AfterAnnouncement::Idle) {
+                self.feedback(ChimeSound::Error, UiNotice::Error);
             }
-            _ => false,
+            self.enter_idle();
+            return;
         }
+        match announcement.after {
+            AfterAnnouncement::Idle => self.enter_idle(),
+            AfterAnnouncement::FollowUp => self.listen_after_answer(),
+            AfterAnnouncement::Retry => {
+                self.duck_for_listening();
+                self.enter_listening(true, false);
+            }
+        }
+    }
+
+    fn stop_announcement(&mut self) -> bool {
+        let Some(announcement) = self.announcement.take() else {
+            return false;
+        };
+        announcement.task.abort();
+        self.playback.stop();
+        true
     }
 
     /// Отключает звонящий будильник, не дожидаясь, пока он доиграет.
@@ -1343,7 +1312,7 @@ impl App {
         if !self.dialog.state_chimes {
             return;
         }
-        if self.announcement.as_ref().is_some_and(|t| !t.is_finished()) {
+        if self.announcement.is_some() {
             return;
         }
         if self.mode == Mode::Thinking && self.playback.is_playing() {
@@ -1506,9 +1475,6 @@ impl App {
                 self.stop_announcement();
                 self.abort_turn();
                 self.playback.stop();
-                if let Some(yt) = &self.youtube {
-                    yt.stop_playback();
-                }
                 if m {
                     tracing::info!("микрофоны выключены аппаратно");
                 } else {
@@ -1700,6 +1666,122 @@ fn listen_deadline(
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+
+    fn test_app() -> App {
+        let turn = crate::turn::integration_tests::ctx("http://127.0.0.1:1".into());
+        let playback = turn.playback.clone();
+        let audio = petrovich_core::config::AudioConfig::default();
+        let volume = Arc::new(crate::turn::integration_tests::FakeVolume);
+        let chime = Arc::new(LocalChime::new(playback.clone(), volume.clone()));
+        let (alarms_tx, _) = mpsc::channel(1);
+        let alarms = AlarmManager::new(turn.ui.clone(), alarms_tx);
+        let (task_tx, _) = mpsc::channel(1);
+        App {
+            dialog: DialogConfig::default(),
+            mode: Mode::Idle,
+            muted: false,
+            follow_deadline: None,
+            hard_deadline: None,
+            follow_up: false,
+            retry_available: false,
+            music_ducked: false,
+            command_ignore_until: tokio::time::Instant::now(),
+            max_utterance_ms: 12_000,
+            generation: 1,
+            task: None,
+            ui: turn.ui.clone(),
+            playback,
+            youtube: None,
+            alarms,
+            pre_roll: VecDeque::new(),
+            pre_roll_samples: 0,
+            volume,
+            music: None,
+            chime,
+            commands: None,
+            wake: None,
+            vad: petrovich_audio::vad::Vad::new(
+                16_000, 250, 800, 450, 1_500, 700, 12_000, 6.0, 200, -55.0,
+            ),
+            frontend: AudioFrontend::new(&audio).unwrap(),
+            history: ConversationHistory::new("", 6, 6_000, Duration::from_secs(900)),
+            memory: None,
+            turn,
+            task_tx,
+            started: Instant::now(),
+            heartbeat: PathBuf::new(),
+            announcement: None,
+            volume_step: 5,
+            ringing_alarm: None,
+            last_answer: String::new(),
+        }
+    }
+
+    fn simulated_outcome(app: &mut App, not_heard: bool, control: Option<ControlAction>) {
+        app.on_turn(TurnEvent {
+            generation: app.generation,
+            result: Ok(TurnOutcome {
+                messages: Vec::new(),
+                spoken: String::new(),
+                control,
+                not_heard,
+            }),
+        });
+    }
+
+    async fn finish_announcement(app: &mut App) {
+        let result = (&mut app.announcement.as_mut().unwrap().task).await;
+        app.on_announcement_finished(result);
+    }
+
+    #[tokio::test]
+    async fn empty_transcript_offers_one_retry_after_the_prompt() {
+        let mut app = test_app();
+        app.retry_available = true;
+        simulated_outcome(&mut app, true, None);
+        assert!(app.announcement.is_some());
+        assert_eq!(app.follow_deadline, None);
+        finish_announcement(&mut app).await;
+        assert_eq!(app.mode, Mode::Listening);
+        assert!(app.follow_deadline.is_some());
+        assert!(!app.retry_available);
+
+        simulated_outcome(&mut app, true, None);
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(app.announcement.is_none());
+        assert_eq!(app.follow_deadline, None);
+    }
+
+    #[tokio::test]
+    async fn repeat_arms_follow_up_only_when_the_announcement_finishes() {
+        let mut app = test_app();
+        app.last_answer = "Поставил таймер на пять минут.".into();
+        simulated_outcome(&mut app, false, Some(ControlAction::RepeatLast));
+        assert_eq!(app.follow_deadline, None);
+        let before_finish = tokio::time::Instant::now();
+        finish_announcement(&mut app).await;
+
+        assert_eq!(app.mode, Mode::Listening);
+        assert!(app.retry_available);
+        assert!(
+            app.follow_deadline.unwrap()
+                >= before_finish + Duration::from_millis(app.dialog.follow_up_ms)
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_the_return_to_listening() {
+        let mut app = test_app();
+        app.dialog.state_chimes = false;
+        app.announce("Ответ.", None, AfterAnnouncement::FollowUp);
+        let old_generation = app.playback.generation();
+        app.global_stop();
+
+        assert!(app.playback.generation() > old_generation);
+        assert!(app.announcement.is_none());
+        assert_eq!(app.mode, Mode::Idle);
+        assert_eq!(app.follow_deadline, None);
+    }
 
     #[test]
     fn short_blip_rearms_follow_up_instead_of_listening_forever() {
