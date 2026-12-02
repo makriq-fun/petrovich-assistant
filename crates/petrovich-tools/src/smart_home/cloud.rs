@@ -983,7 +983,9 @@ fn build_http(timeout_ms: u64, proxy: &str) -> Result<reqwest::Client> {
     let proxy = proxy.trim();
     if !proxy.is_empty() && proxy != "direct" {
         builder =
-            builder.proxy(reqwest::Proxy::all(proxy).with_context(|| format!("прокси {proxy}"))?);
+            builder.proxy(reqwest::Proxy::all(proxy).with_context(|| {
+                format!("прокси {}", petrovich_core::config::redact_proxy(proxy))
+            })?);
     }
     builder.build().context("HTTP-клиент Tuya")
 }

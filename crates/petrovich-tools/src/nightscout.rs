@@ -45,10 +45,12 @@ fn build_client(timeout_ms: u64, proxy: &str) -> Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("petrovich-assistant/", env!("CARGO_PKG_VERSION")));
     if !proxy.trim().is_empty() {
-        builder = builder.proxy(
-            reqwest::Proxy::all(proxy.trim())
-                .with_context(|| format!("прокси Nightscout {proxy}"))?,
-        );
+        builder = builder.proxy(reqwest::Proxy::all(proxy.trim()).with_context(|| {
+            format!(
+                "прокси Nightscout {}",
+                petrovich_core::config::redact_proxy(proxy)
+            )
+        })?);
     }
     builder.build().context("HTTP-клиент Nightscout")
 }
@@ -78,7 +80,10 @@ impl Nightscout {
         }
         match build_client(self.timeout_ms, proxy) {
             Ok(client) => self.client = client,
-            Err(e) => tracing::warn!("Nightscout: прокси {proxy}: {e:#}"),
+            Err(e) => tracing::warn!(
+                "Nightscout: прокси {}: {e:#}",
+                petrovich_core::config::redact_proxy(proxy)
+            ),
         }
         self
     }

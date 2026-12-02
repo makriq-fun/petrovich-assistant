@@ -75,6 +75,83 @@ impl Config {
             specific.trim()
         }
     }
+
+    /// Подставляет `${VAR}` из файла секретов в адреса прокси.
+    ///
+    /// Пароль прокси — такой же секрет, как ключ API: в `config.toml`
+    /// остаётся заглушка, а значение живёт в `secrets.env` с правами 0600.
+    fn expand_proxy_secrets(
+        &mut self,
+        secrets: &Secrets,
+        path: &Path,
+    ) -> std::result::Result<(), ConfigError> {
+        for field in [
+            &mut self.network.proxy,
+            &mut self.stt.proxy,
+            &mut self.llm.proxy,
+            &mut self.tts.proxy,
+            &mut self.spotify.proxy,
+            &mut self.tools.youtube_proxy,
+            &mut self.tools.search_proxy,
+            &mut self.tools.smart_home.proxy,
+        ] {
+            *field = expand_secrets(field, secrets, path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Адрес прокси без пароля: журналы и `doctor` не должны показывать секрет.
+///
+/// `socks5h://user:pass@host:1080` → `socks5h://user:***@host:1080`.
+pub fn redact_proxy(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_owned();
+    };
+    // Пароль может содержать `@`, поэтому отделяем хост справа.
+    let Some((userinfo, host)) = rest.rsplit_once('@') else {
+        return trimmed.to_owned();
+    };
+    let user = userinfo.split_once(':').map_or(userinfo, |(u, _)| u);
+    if user.is_empty() {
+        format!("{scheme}://***@{host}")
+    } else {
+        format!("{scheme}://{user}:***@{host}")
+    }
+}
+
+/// Раскрывает `${VAR}` в строке значением из файла секретов.
+fn expand_secrets(
+    value: &str,
+    secrets: &Secrets,
+    path: &Path,
+) -> std::result::Result<String, ConfigError> {
+    if !value.contains("${") {
+        return Ok(value.to_owned());
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            return Err(ConfigError::Invalid(format!(
+                "незакрытая подстановка ${{ в {value}"
+            )));
+        };
+        let name = &after[..end];
+        let secret = secrets.get(name).filter(|v| !v.is_empty()).ok_or_else(|| {
+            ConfigError::MissingSecret {
+                env: name.to_owned(),
+                path: path.to_path_buf(),
+            }
+        })?;
+        out.push_str(secret);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Необязательные подсистемы. Выключенный модуль не инициализируется и не
@@ -1553,17 +1630,19 @@ impl Config {
             path: path.to_path_buf(),
             source,
         })?;
-        let config: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        let mut config: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
         })?;
-        config.validate()?;
         let secrets_path = config.daemon.secrets_file.clone();
         let secrets = if secrets_path.exists() {
             Secrets::load(&secrets_path)?
         } else {
             Secrets::default()
         };
+        // Подстановка идёт до проверки: validate видит уже настоящий адрес.
+        config.expand_proxy_secrets(&secrets, &secrets_path)?;
+        config.validate()?;
         Ok(LoadedConfig {
             config,
             secrets,
@@ -2140,6 +2219,49 @@ mod tests {
         assert_eq!(cfg.proxy_for(&cfg.llm.proxy), cfg.llm.proxy);
         cfg.network.proxy = "ftp://127.0.0.1:21".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn proxy_password_is_hidden_in_logs() {
+        assert_eq!(
+            redact_proxy("socks5h://user:secret@193.254.234.125:9375"),
+            "socks5h://user:***@193.254.234.125:9375"
+        );
+        // Пароль с `@` не должен сдвигать границу хоста.
+        assert_eq!(
+            redact_proxy("socks5://user:p@ss@host:1080"),
+            "socks5://user:***@host:1080"
+        );
+        assert_eq!(redact_proxy("socks5h://host:1080"), "socks5h://host:1080");
+        assert_eq!(redact_proxy(""), "");
+    }
+
+    #[test]
+    fn proxy_secrets_are_expanded_from_secrets_file() {
+        let secrets = Secrets(BTreeMap::from([(
+            "PROXY_URL".to_owned(),
+            "socks5h://u:p@10.0.0.1:1080".to_owned(),
+        )]));
+        let path = Path::new("/data/petrovich/secrets.env");
+        let mut cfg = example();
+        cfg.network.proxy = "${PROXY_URL}".into();
+        cfg.stt.proxy = "${PROXY_URL}".into();
+        cfg.expand_proxy_secrets(&secrets, path).expect("expand");
+        assert_eq!(cfg.network.proxy, "socks5h://u:p@10.0.0.1:1080");
+        assert_eq!(cfg.stt.proxy, "socks5h://u:p@10.0.0.1:1080");
+        cfg.validate().expect("valid");
+    }
+
+    #[test]
+    fn missing_proxy_secret_is_reported() {
+        let secrets = Secrets(BTreeMap::new());
+        let path = Path::new("/data/petrovich/secrets.env");
+        let mut cfg = example();
+        cfg.network.proxy = "${PROXY_URL}".into();
+        assert!(matches!(
+            cfg.expand_proxy_secrets(&secrets, path),
+            Err(ConfigError::MissingSecret { .. })
+        ));
     }
 
     #[test]
