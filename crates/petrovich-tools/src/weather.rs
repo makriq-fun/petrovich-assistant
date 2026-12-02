@@ -36,9 +36,12 @@ fn build_client(timeout_ms: u64, proxy: &str) -> Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("petrovich-assistant/", env!("CARGO_PKG_VERSION")));
     if !proxy.trim().is_empty() {
-        builder = builder.proxy(
-            reqwest::Proxy::all(proxy.trim()).with_context(|| format!("прокси погоды {proxy}"))?,
-        );
+        builder = builder.proxy(reqwest::Proxy::all(proxy.trim()).with_context(|| {
+            format!(
+                "прокси погоды {}",
+                petrovich_core::config::redact_proxy(proxy)
+            )
+        })?);
     }
     builder.build().context("HTTP-клиент погоды")
 }
@@ -98,7 +101,10 @@ impl Weather {
         }
         match build_client(self.timeout_ms, proxy) {
             Ok(client) => self.client = client,
-            Err(e) => tracing::warn!("погода: прокси {proxy}: {e:#}"),
+            Err(e) => tracing::warn!(
+                "погода: прокси {}: {e:#}",
+                petrovich_core::config::redact_proxy(proxy)
+            ),
         }
         self
     }

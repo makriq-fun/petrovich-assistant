@@ -4,8 +4,7 @@
 //! он получает 4 микрофона и 2 аппаратных референса и отдаёт 16 кГц «omni».
 //! Иначе микрофоны смешиваются, прореживаются и проходят собственный NLMS.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -33,49 +32,75 @@ pub struct PcmFrame {
     pub reference: Vec<i16>,
 }
 
-pub enum PlaybackMsg {
+enum PlaybackMsg {
     Pcm {
         generation: u64,
         samples: Vec<i16>,
         rate: u32,
     },
-    Stop {
-        generation: u64,
-    },
+    Stop,
     Drain {
         generation: u64,
-        done: oneshot::Sender<()>,
+        revision: u64,
+        done: Option<oneshot::Sender<()>>,
     },
 }
 
-/// Запас после расчётного конца очереди: ALSA держит до 200 мс звука в
-/// буфере, и `is_playing` не должен сказать «тихо» раньше него. Без этого
-/// запаса VAD услышал бы хвост собственного сигнала.
+/// ALSA может держать аудио в своём буфере после расчётного конца звука.
 const PLAYBACK_TAIL_MS: u64 = 200;
 
-/// Разделяемый дескриптор вывода. Поколение отсекает старые буферы после
-/// прерывания: они не должны звучать после новой команды.
+#[derive(Default)]
+struct PlaybackState {
+    generation: u64,
+    revision: u64,
+    end_ms: u64,
+}
+
+impl PlaybackState {
+    fn append(&mut self, now_ms: u64, duration_ms: u64) {
+        self.revision = self.revision.wrapping_add(1);
+        self.end_ms = self.end_ms.max(now_ms).saturating_add(duration_ms.max(1));
+    }
+
+    fn finish_drain(&mut self, generation: u64, revision: u64) {
+        if self.generation == generation && self.revision == revision {
+            self.end_ms = 0;
+        }
+    }
+}
+
+/// Разделяемый дескриптор вывода. Постановка в очередь и смена
+/// поколения происходят под одной блокировкой.
 #[derive(Clone)]
 pub struct PlaybackHandle {
     tx: mpsc::UnboundedSender<PlaybackMsg>,
-    generation: Arc<AtomicU64>,
-    /// Конец поставленного в очередь звука в миллисекундах от `epoch`.
-    /// 0 — очередь пуста. Раньше признак `playing` снимался только в
-    /// `stop`/`wait_idle`, поэтому после сигнала активации он оставался
-    /// истинным навсегда, и VAD не получал ни одного кадра.
-    end_ms: Arc<AtomicU64>,
+    state: Arc<Mutex<PlaybackState>>,
     epoch: std::time::Instant,
+    scope: Option<u64>,
 }
 
 impl PlaybackHandle {
     /// Отсоединённый вывод для тестов и диагностики: звук никуда не идёт.
     pub fn detached() -> Self {
         let (tx, _rx) = mpsc::unbounded_channel();
+        Self::new(tx)
+    }
+
+    fn new(tx: mpsc::UnboundedSender<PlaybackMsg>) -> Self {
         Self {
             tx,
-            generation: Arc::new(AtomicU64::new(0)),
-            end_ms: Arc::new(AtomicU64::new(0)),
+            state: Arc::default(),
             epoch: std::time::Instant::now(),
+            scope: None,
+        }
+    }
+
+    /// Привязывает источник звука к текущему поколению. После stop()
+    /// запоздавшие данные от него больше не принимаются.
+    pub fn for_current_generation(&self) -> Self {
+        Self {
+            scope: Some(self.scope.unwrap_or_else(|| self.generation())),
+            ..self.clone()
         }
     }
 
@@ -83,19 +108,38 @@ impl PlaybackHandle {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// Ставит PCM в очередь; возвращает estimated длительность звучания.
-    pub fn play_pcm(&self, samples: Vec<i16>, rate: u32) -> std::time::Duration {
+    pub fn play_pcm(&self, samples: Vec<i16>, rate: u32) -> Duration {
+        self.enqueue_pcm(samples, rate, false)
+    }
+
+    /// Принудительно запускает короткий сигнал, даже если его длина
+    /// меньше стартового порога буфера ALSA.
+    pub(crate) fn play_chime(&self, samples: Vec<i16>, rate: u32) {
+        self.enqueue_pcm(samples, rate, true);
+    }
+
+    fn enqueue_pcm(&self, samples: Vec<i16>, rate: u32, drain: bool) -> Duration {
         if samples.is_empty() || rate == 0 {
-            return std::time::Duration::ZERO;
+            return Duration::ZERO;
         }
-        let duration = std::time::Duration::from_secs_f64(samples.len() as f64 / f64::from(rate));
-        let generation = self.generation.load(Ordering::Acquire);
-        schedule_end(&self.end_ms, self.now_ms(), duration.as_millis() as u64);
+        let duration = Duration::from_secs_f64(samples.len() as f64 / f64::from(rate));
+        let mut state = self.state.lock().expect("playback state");
+        if self.scope.is_some_and(|g| g != state.generation) {
+            return Duration::ZERO;
+        }
         let _ = self.tx.send(PlaybackMsg::Pcm {
-            generation,
+            generation: state.generation,
             samples,
             rate,
         });
+        state.append(self.now_ms(), duration.as_millis() as u64);
+        if drain {
+            let _ = self.tx.send(PlaybackMsg::Drain {
+                generation: state.generation,
+                revision: state.revision,
+                done: None,
+            });
+        }
         duration
     }
 
@@ -104,49 +148,55 @@ impl PlaybackHandle {
         Ok(self.play_pcm(wav.samples, wav.sample_rate))
     }
 
-    /// Немедленно прерывает звук; всё, что уже в очереди, будет отброшено.
+    /// Прерывает вывод и отбрасывает уже поставленный в очередь звук.
     pub fn stop(&self) {
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.end_ms.store(0, Ordering::Release);
-        let _ = self.tx.send(PlaybackMsg::Stop { generation });
+        let mut state = self.state.lock().expect("playback state");
+        if self.scope.is_some_and(|g| g != state.generation) {
+            return;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.end_ms = 0;
+        let _ = self.tx.send(PlaybackMsg::Stop);
     }
 
     pub fn is_playing(&self) -> bool {
-        let end = self.end_ms.load(Ordering::Acquire);
+        let end = self.state.lock().expect("playback state").end_ms;
         end != 0 && self.now_ms() < end.saturating_add(PLAYBACK_TAIL_MS)
     }
 
-    /// Ждёт, пока очередь и ALSA-буфер действительно доиграют.
+    pub fn queued_duration(&self) -> Duration {
+        let state = self.state.lock().expect("playback state");
+        if self.scope.is_some_and(|g| g != state.generation) {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(state.end_ms.saturating_sub(self.now_ms()))
+    }
+
+    /// Ждёт, пока очередь и ALSA-буфер доиграют поставленный ранее звук.
     pub async fn wait_idle(&self) {
         let (done, wait) = oneshot::channel();
-        let generation = self.generation.load(Ordering::Acquire);
-        if self
-            .tx
-            .send(PlaybackMsg::Drain { generation, done })
-            .is_err()
         {
-            return;
+            let state = self.state.lock().expect("playback state");
+            if self.scope.is_some_and(|g| g != state.generation) {
+                return;
+            }
+            if self
+                .tx
+                .send(PlaybackMsg::Drain {
+                    generation: state.generation,
+                    revision: state.revision,
+                    done: Some(done),
+                })
+                .is_err()
+            {
+                return;
+            }
         }
         let _ = wait.await;
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-}
-
-/// Продлевает расчётный конец очереди на длительность нового куска.
-/// Последовательные куски ставятся встык; если очередь уже отыграла,
-/// отсчёт начинается от текущего момента.
-fn schedule_end(end_ms: &AtomicU64, now_ms: u64, duration_ms: u64) {
-    let mut prev = end_ms.load(Ordering::Acquire);
-    loop {
-        let start = prev.max(now_ms);
-        let next = start.saturating_add(duration_ms.max(1));
-        match end_ms.compare_exchange(prev, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
-            Err(actual) => prev = actual,
-        }
+        self.state.lock().expect("playback state").generation
     }
 }
 
@@ -218,10 +268,8 @@ impl AudioEngine {
             .context("поток захвата")?;
 
         let (playback_tx, mut playback_rx) = mpsc::unbounded_channel::<PlaybackMsg>();
-        let generation = Arc::new(AtomicU64::new(0));
-        let end_ms = Arc::new(AtomicU64::new(0));
-        let end_thread = Arc::clone(&end_ms);
-        let gen_thread = Arc::clone(&generation);
+        let playback_handle = PlaybackHandle::new(playback_tx);
+        let state = Arc::clone(&playback_handle.state);
         let playback_rate = cfg.playback_rate;
         let mut playback_pcm = playback;
         thread::Builder::new()
@@ -230,29 +278,35 @@ impl AudioEngine {
                 let mut resampler: Option<(u32, LinearResampler)> = None;
                 while let Some(msg) = playback_rx.blocking_recv() {
                     match msg {
-                        PlaybackMsg::Stop { .. } => {
+                        PlaybackMsg::Stop => {
                             playback_pcm.stop();
-                            end_thread.store(0, Ordering::Release);
                             resampler = None;
                         }
                         PlaybackMsg::Drain {
                             generation: g,
+                            revision,
                             done,
                         } => {
-                            if g == gen_thread.load(Ordering::Acquire) {
+                            if g == state.lock().expect("playback state").generation {
                                 if let Err(e) = playback_pcm.drain() {
                                     tracing::warn!("вывод ALSA: {e:#}");
                                 }
-                                end_thread.store(0, Ordering::Release);
+                                resampler = None;
+                                state
+                                    .lock()
+                                    .expect("playback state")
+                                    .finish_drain(g, revision);
                             }
-                            let _ = done.send(());
+                            if let Some(done) = done {
+                                let _ = done.send(());
+                            }
                         }
                         PlaybackMsg::Pcm {
                             generation: g,
                             samples,
                             rate,
                         } => {
-                            if g != gen_thread.load(Ordering::Acquire) {
+                            if g != state.lock().expect("playback state").generation {
                                 continue;
                             }
                             let mono = samples;
@@ -272,14 +326,17 @@ impl AudioEngine {
                                 stereo.push(s);
                                 stereo.push(s);
                             }
-                            if let Err(e) = playback_pcm.write(&stereo) {
-                                tracing::warn!("вывод ALSA: {e:#}");
-                                thread::sleep(Duration::from_millis(100));
-                                continue;
-                            }
-                            if g != gen_thread.load(Ordering::Acquire) {
-                                playback_pcm.stop();
-                                end_thread.store(0, Ordering::Release);
+                            // Проверяем отмену и внутри длинного сетевого чанка.
+                            let block = (playback_rate as usize / 50).max(1) * 2;
+                            for samples in stereo.chunks(block) {
+                                if g != state.lock().expect("playback state").generation {
+                                    break;
+                                }
+                                if let Err(e) = playback_pcm.write(samples) {
+                                    tracing::warn!("вывод ALSA: {e:#}");
+                                    thread::sleep(Duration::from_millis(100));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -294,12 +351,7 @@ impl AudioEngine {
         let _ = profile;
         Ok(Self {
             capture: capture_rx,
-            playback: PlaybackHandle {
-                tx: playback_tx,
-                generation,
-                end_ms,
-                epoch: std::time::Instant::now(),
-            },
+            playback: playback_handle,
             volume,
         })
     }
@@ -586,13 +638,13 @@ mod tests {
 
     #[test]
     fn queued_audio_extends_the_deadline_and_gap_restarts_it() {
-        let end = AtomicU64::new(0);
-        schedule_end(&end, 100, 50);
-        assert_eq!(end.load(Ordering::Acquire), 150);
-        schedule_end(&end, 120, 30);
-        assert_eq!(end.load(Ordering::Acquire), 180);
-        schedule_end(&end, 500, 40);
-        assert_eq!(end.load(Ordering::Acquire), 540);
+        let mut state = PlaybackState::default();
+        state.append(100, 50);
+        assert_eq!(state.end_ms, 150);
+        state.append(120, 30);
+        assert_eq!(state.end_ms, 180);
+        state.append(500, 40);
+        assert_eq!(state.end_ms, 540);
     }
 
     #[test]
@@ -606,13 +658,63 @@ mod tests {
         );
         // Очередь давно отыграла: признак не должен залипать.
         h.epoch = std::time::Instant::now() - std::time::Duration::from_secs(10);
-        h.end_ms.store(1, Ordering::Release);
+        h.state.lock().unwrap().end_ms = 1;
         assert!(!h.is_playing());
         h.epoch = std::time::Instant::now();
         h.play_pcm(vec![0; 240], 24_000);
         assert!(h.is_playing());
         h.stop();
         assert!(!h.is_playing());
+    }
+
+    #[test]
+    fn cancelled_source_cannot_queue_or_stop_new_audio() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let playback = PlaybackHandle::new(tx);
+        let old = playback.for_current_generation();
+        playback.stop();
+        assert_eq!(old.play_pcm(vec![1], 24_000), Duration::ZERO);
+        old.stop();
+        assert!(matches!(rx.try_recv().unwrap(), PlaybackMsg::Stop));
+        assert!(rx.try_recv().is_err());
+        assert!(!playback
+            .for_current_generation()
+            .play_pcm(vec![2], 24_000)
+            .is_zero());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            PlaybackMsg::Pcm { generation: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn short_chime_drains_without_waiting_for_more_pcm() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let playback = PlaybackHandle::new(tx);
+        playback.play_chime(vec![1; 240], 24_000);
+        assert!(matches!(rx.try_recv().unwrap(), PlaybackMsg::Pcm { .. }));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            PlaybackMsg::Drain {
+                revision: 1,
+                done: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn drain_preserves_audio_enqueued_after_it() {
+        let mut state = PlaybackState::default();
+        state.append(10, 100);
+        let revision = state.revision;
+        state.append(20, 200);
+        state.finish_drain(0, revision);
+        assert_eq!(state.end_ms, 310);
+        state.finish_drain(1, state.revision);
+        assert_eq!(state.end_ms, 310);
+        state.finish_drain(0, state.revision);
+        assert_eq!(state.end_ms, 0);
     }
 
     #[test]

@@ -28,10 +28,12 @@ pub fn client_with_ca_proxy(ca_file: Option<&std::path::Path>, proxy: &str) -> R
         builder = builder.add_root_certificate(cert);
     }
     if !proxy.trim().is_empty() {
-        builder = builder.proxy(
-            reqwest::Proxy::all(proxy.trim())
-                .with_context(|| format!("прокси провайдера {proxy}"))?,
-        );
+        builder = builder.proxy(reqwest::Proxy::all(proxy.trim()).with_context(|| {
+            format!(
+                "прокси провайдера {}",
+                petrovich_core::config::redact_proxy(proxy)
+            )
+        })?);
     }
     builder.build().context("создание HTTP-клиента")
 }

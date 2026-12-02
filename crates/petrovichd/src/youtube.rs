@@ -81,8 +81,12 @@ fn build_client(cfg: &ToolsConfig, tls12_only: bool) -> Result<reqwest::Client> 
     }
     let proxy = cfg.youtube_proxy.trim();
     if !proxy.is_empty() {
-        builder = builder
-            .proxy(reqwest::Proxy::all(proxy).with_context(|| format!("youtube_proxy {proxy}"))?);
+        builder = builder.proxy(reqwest::Proxy::all(proxy).with_context(|| {
+            format!(
+                "youtube_proxy {}",
+                petrovich_core::config::redact_proxy(proxy)
+            )
+        })?);
     }
     builder.build().context("HTTP-клиент YouTube")
 }
@@ -1858,9 +1862,12 @@ impl HttpRangeReader {
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(15));
         if !proxy.is_empty() {
-            builder = builder.proxy(
-                reqwest::Proxy::all(proxy).with_context(|| format!("youtube_proxy {proxy}"))?,
-            );
+            builder = builder.proxy(reqwest::Proxy::all(proxy).with_context(|| {
+                format!(
+                    "youtube_proxy {}",
+                    petrovich_core::config::redact_proxy(proxy)
+                )
+            })?);
         }
         let client = builder.build().context("HTTP-клиент DASH")?;
         let len = if len != 0 {

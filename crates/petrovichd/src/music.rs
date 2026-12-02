@@ -1,27 +1,59 @@
 //! Музыка через Spotiya, встроенный Spotify или другую настроенную команду.
 
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use petrovich_core::ports::MusicControl;
 
-#[derive(Clone)]
 pub struct CommandMusic {
     argv: Vec<String>,
+    playing: AtomicBool,
 }
 
 impl CommandMusic {
     pub fn new(argv: Vec<String>) -> Option<Self> {
-        (!argv.is_empty()).then_some(Self { argv })
+        (!argv.is_empty()).then(|| Self {
+            argv,
+            playing: AtomicBool::new(false),
+        })
+    }
+
+    /// Проверка состояния внешнего проигрывателя не должна задерживать
+    /// обработку кадров микрофона и быстрых команд.
+    pub fn monitor_status(self: &Arc<Self>) {
+        let music = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(backend) = music.upgrade() else {
+                    return;
+                };
+                backend.refresh_status().await;
+                drop(backend);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    async fn refresh_status(&self) {
+        let mut cmd = tokio::process::Command::from(self.command("status", None));
+        cmd.kill_on_drop(true);
+        let playing = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                parse_playing(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => false,
+        };
+        self.playing.store(playing, Ordering::Relaxed);
     }
 
     fn run(&self, action: &str) -> Result<String> {
         self.run_extra(action, None)
     }
 
-    fn run_extra(&self, action: &str, extra: Option<&str>) -> Result<String> {
+    fn command(&self, action: &str, extra: Option<&str>) -> Command {
         let template = self.argv.iter().any(|a| a.contains("{action}"));
         let mut cmd = Command::new(&self.argv[0]);
         if template {
@@ -32,7 +64,12 @@ impl CommandMusic {
         if let Some(extra) = extra {
             cmd.arg(extra);
         }
-        let out = cmd
+        cmd
+    }
+
+    fn run_extra(&self, action: &str, extra: Option<&str>) -> Result<String> {
+        let out = self
+            .command(action, extra)
             .output()
             .with_context(|| format!("музыка: запуск {}", self.argv[0]))?;
         if !out.status.success() {
@@ -70,8 +107,7 @@ impl MusicControl for CommandMusic {
         Ok(format_status(&s))
     }
     fn is_playing(&self) -> petrovich_core::Result<bool> {
-        let s = self.run("status").map_err(err)?;
-        Ok(parse_playing(&s))
+        Ok(self.playing.load(Ordering::Relaxed))
     }
 }
 
@@ -79,32 +115,43 @@ impl MusicControl for CommandMusic {
 /// прокси (hysteria2) может стартовать медленнее демона. До готовности
 /// инструмент `music` остаётся в списке и отвечает причиной, а не исчезает.
 pub struct DeferredMusic {
-    inner: RwLock<Option<Arc<dyn MusicControl>>>,
+    inner: Mutex<MusicSlot>,
     hint: &'static str,
-    duck_depth: AtomicU32,
+}
+
+#[derive(Default)]
+struct MusicSlot {
+    backend: Option<Arc<dyn MusicControl>>,
+    duck_depth: u32,
 }
 
 impl DeferredMusic {
     pub fn new(hint: &'static str) -> Arc<Self> {
         Arc::new(Self {
-            inner: RwLock::new(None),
+            inner: Mutex::default(),
             hint,
-            duck_depth: AtomicU32::new(0),
         })
     }
 
     /// Подключает готовый backend. Если ассистент уже говорил и музыка была
     /// приглушена, приглушение переносится на новый backend.
     pub fn install(&self, music: Arc<dyn MusicControl>) {
-        for _ in 0..self.duck_depth.load(Ordering::Relaxed) {
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = slot.backend.replace(music.clone());
+        for _ in 0..slot.duck_depth {
+            if let Some(previous) = &previous {
+                previous.unduck();
+            }
             music.duck();
         }
-        let mut slot = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(music);
     }
 
     fn backend(&self) -> Option<Arc<dyn MusicControl>> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend
+            .clone()
     }
 
     fn not_ready(&self) -> petrovich_core::Error {
@@ -207,31 +254,20 @@ impl MusicControl for DeferredMusic {
     }
 
     fn duck(&self) {
-        self.duck_depth.fetch_add(1, Ordering::Relaxed);
-        if let Some(music) = self.backend() {
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        slot.duck_depth += 1;
+        if let Some(music) = &slot.backend {
             music.duck();
         }
     }
 
     fn unduck(&self) {
-        // CAS вместо `fetch_update`: он есть с 1.45, а переименованный
-        // `try_update` требует свежий компилятор при MSRV 1.85.
-        let mut cur = self.duck_depth.load(Ordering::Relaxed);
-        loop {
-            if cur == 0 {
-                return;
-            }
-            match self.duck_depth.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.duck_depth == 0 {
+            return;
         }
-        if let Some(music) = self.backend() {
+        slot.duck_depth -= 1;
+        if let Some(music) = &slot.backend {
             music.unduck();
         }
     }
@@ -313,6 +349,7 @@ fn err(e: anyhow::Error) -> petrovich_core::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
 
     #[test]
     fn substitutes_action_and_query() {
@@ -339,6 +376,19 @@ mod tests {
             "Ничего не играет."
         );
         assert_eq!(format_status(r#"{"error":"нет сети"}"#), "Spotya: нет сети");
+    }
+
+    #[tokio::test]
+    async fn command_music_reads_the_last_status_without_running_a_command() {
+        let music = CommandMusic::new(vec![
+            "sh".into(),
+            "-c".into(),
+            r#"printf '%s' '{"active":true,"paused":false,"title":"Трек"}'"#.into(),
+        ])
+        .unwrap();
+        assert!(!music.is_playing().unwrap());
+        music.refresh_status().await;
+        assert!(music.is_playing().unwrap());
     }
 
     #[test]

@@ -575,9 +575,12 @@ impl Spotify {
                 }
                 Ok(_) => tracing::warn!(
                     "Spotify: librespot поддерживает только HTTP(S)-прокси; {} пропущен",
-                    cfg.proxy
+                    petrovich_core::config::redact_proxy(&cfg.proxy)
                 ),
-                Err(e) => tracing::warn!("Spotify: прокси {}: {e}", cfg.proxy),
+                Err(e) => tracing::warn!(
+                    "Spotify: прокси {}: {e}",
+                    petrovich_core::config::redact_proxy(&cfg.proxy)
+                ),
             }
         }
         let session = Session::new(session_cfg, Some(cache));

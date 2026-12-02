@@ -463,16 +463,19 @@ fn doctor(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
         if p.is_empty() {
             continue;
         }
+        let shown = petrovich_core::config::redact_proxy(p);
         let Some(rest) = p
             .strip_prefix("socks5h://")
             .or_else(|| p.strip_prefix("socks5://"))
             .or_else(|| p.strip_prefix("http://"))
             .or_else(|| p.strip_prefix("https://"))
         else {
-            fail(&format!("{name}: неверный proxy {p}"));
+            fail(&format!("{name}: неверный proxy {shown}"));
             continue;
         };
-        let addr = rest.split('/').next().unwrap_or(rest);
+        // Логин и пароль — не часть адреса: проверяется только TCP до хоста.
+        let host = rest.rsplit('@').next().unwrap_or(rest);
+        let addr = host.split('/').next().unwrap_or(host);
         match addr.to_socket_addrs().ok().and_then(|mut a| a.next()) {
             Some(addr) => {
                 let timeout = std::time::Duration::from_millis(700);
@@ -488,7 +491,7 @@ fn doctor(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
                     fail(&format!("{name}: прокси {addr} не отвечает"));
                 }
             }
-            None => warn(&format!("{name}: не разобрать proxy {p}")),
+            None => warn(&format!("{name}: не разобрать proxy {shown}")),
         }
     }
     match profile::resolve(&cfg.hardware.model) {

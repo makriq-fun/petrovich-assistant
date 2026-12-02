@@ -261,6 +261,8 @@ async fn run_ui(
             leds::volume_colors(volume_percent)
         } else if now < error_until {
             leds::state_colors(VoiceState::Error, t)
+        } else if state != VoiceState::Idle {
+            leds::state_colors(state, t)
         } else if let Some((temp, at)) = weather {
             leds::weather_colors(temp, now.duration_since(at).as_secs_f32())
         } else if let Some((mmol, trend, at)) = &glucose {
@@ -276,7 +278,7 @@ async fn run_ui(
                 target[i][ch] = f32::from(c[ch]);
             }
         }
-        if let Some((n, at)) = notice {
+        if let Some((n, at)) = notice.filter(|_| !muted) {
             let overlay = leds::notice_colors(n, now.duration_since(at).as_secs_f32());
             for (i, c) in overlay.iter().enumerate().take(6) {
                 for ch in 0..3 {
@@ -333,6 +335,10 @@ async fn run_ui(
                 // позиция. Таймер вернётся сразу после записи.
                 let masks = clock::listening_masks(t);
                 c.set_levels(&masks, 0, c.level())
+            } else if state == VoiceState::Thinking {
+                let masks = clock::spinner_masks(t);
+                let colon = (f32::from(c.level()) * (0.2 + 0.3 * pulse(t, 0.8))).round() as u8;
+                c.set_levels(&masks, colon, c.level())
             } else if let Some(dl) = timer_deadline {
                 if dl > now {
                     c.show_timer(dl.duration_since(now).as_secs())
@@ -350,10 +356,6 @@ async fn run_ui(
                 } else {
                     c.show_time_level(0, 0, 0)
                 }
-            } else if state == VoiceState::Thinking {
-                let masks = clock::spinner_masks(t);
-                let colon = (f32::from(c.level()) * (0.2 + 0.3 * pulse(t, 0.8))).round() as u8;
-                c.set_levels(&masks, colon, c.level())
             } else {
                 clock_time(c, state, t)
             };

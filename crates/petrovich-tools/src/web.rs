@@ -61,10 +61,12 @@ impl Web {
                 .connect_timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent(concat!("petrovich-assistant/", env!("CARGO_PKG_VERSION")))
-                .proxy(
-                    reqwest::Proxy::all(proxy.trim())
-                        .with_context(|| format!("web_fetch proxy {proxy}"))?,
-                )
+                .proxy(reqwest::Proxy::all(proxy.trim()).with_context(|| {
+                    format!(
+                        "web_fetch proxy {}",
+                        petrovich_core::config::redact_proxy(proxy)
+                    )
+                })?)
                 .build()
                 .context("HTTP-клиент web_fetch")?;
         }
@@ -86,9 +88,12 @@ impl Web {
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent(concat!("petrovich-assistant/", env!("CARGO_PKG_VERSION")));
             if let Some(proxy) = proxy {
-                b = b.proxy(
-                    reqwest::Proxy::all(proxy).with_context(|| format!("search_proxy {proxy}"))?,
-                );
+                b = b.proxy(reqwest::Proxy::all(proxy).with_context(|| {
+                    format!(
+                        "search_proxy {}",
+                        petrovich_core::config::redact_proxy(proxy)
+                    )
+                })?);
             }
             b.build().context("HTTP-клиент web")
         };
