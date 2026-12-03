@@ -155,6 +155,7 @@ pub struct CommandSpotter {
     detector: P,
     buffer: Vec<i16>,
     failed: bool,
+    last_command: Option<(Command, std::time::Instant)>,
 }
 
 // SAFETY: объект используется одним потоком демона; вендорный API не потокобезопасен,
@@ -206,6 +207,7 @@ impl CommandSpotter {
             detector,
             buffer: Vec::with_capacity(CHUNK),
             failed: false,
+            last_command: None,
         })
     }
 
@@ -282,7 +284,14 @@ impl CommandSpotter {
                 unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
             };
             if let Some(cmd) = command_from_phrase(&phrase, id) {
-                out.push(cmd);
+                let now = std::time::Instant::now();
+                let duplicate = self.last_command.is_some_and(|(last, at)| {
+                    cmd == last && now.duration_since(at) < std::time::Duration::from_millis(300)
+                });
+                if !duplicate {
+                    out.push(cmd);
+                    self.last_command = Some((cmd, now));
+                }
             }
         }
         tracing::warn!("command spotter: очередь событий не опустела");

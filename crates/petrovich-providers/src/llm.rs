@@ -244,7 +244,11 @@ async fn parse_sse(resp: Response, tx: mpsc::Sender<LlmEvent>, idle: Duration) {
     loop {
         // Тайм-аут на каждое чтение, а не на весь поток: длинный, но живой
         // ответ не обрывается, а зависший сервер не держит ход минутами.
-        let item = match tokio::time::timeout(idle, stream.next()).await {
+        let next = tokio::select! {
+            _ = tx.closed() => return,
+            next = tokio::time::timeout(idle, stream.next()) => next,
+        };
+        let item = match next {
             Ok(Some(item)) => item,
             Ok(None) => break,
             Err(_) => {
@@ -339,6 +343,14 @@ async fn parse_sse(resp: Response, tx: mpsc::Sender<LlmEvent>, idle: Duration) {
         if done {
             break;
         }
+    }
+    if !done && finish.is_none() {
+        let _ = tx
+            .send(LlmEvent::Error(
+                "LLM: поток завершился до конца ответа".into(),
+            ))
+            .await;
+        return;
     }
     if !calls.is_empty() {
         let calls: Vec<ToolCall> = calls
@@ -528,6 +540,24 @@ mod tests {
         assert_eq!(text, "Привет");
         assert!(calls.is_empty());
         assert_eq!(err, None);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_stream_does_not_dispatch_partial_tool_calls() {
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"timer"}}]}}]}"#,
+            "\n\n"
+        );
+        let (url, handle) = serve_once(200, "text/event-stream", body).await;
+        let llm = OpenAiLlm::new(&cfg(&url, true), &Secrets::default()).unwrap();
+        let rx = llm
+            .chat_stream(vec![ChatMessage::user("timer")], vec![])
+            .await
+            .unwrap();
+        let (_, calls, err) = collect(rx).await;
+        assert!(calls.is_empty());
+        assert!(err.unwrap().contains("до конца ответа"));
         handle.await.unwrap();
     }
 

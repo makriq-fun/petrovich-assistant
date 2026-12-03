@@ -8,16 +8,17 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use chrono::{Datelike, Duration as ChronoDuration, Local};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, TimeZone};
 use petrovich_core::config::AlarmConfig;
 use petrovich_core::events::{AlarmEvent, TimerEvent, UiEvent};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct TimerFired {
@@ -35,7 +36,8 @@ pub struct TimerInfo {
 struct Entry {
     label: String,
     deadline: SystemTime,
-    cancel: Option<oneshot::Sender<()>>,
+    end: Instant,
+    cancel: oneshot::Sender<()>,
 }
 
 #[derive(Clone)]
@@ -45,6 +47,7 @@ pub struct TimerManager {
     ui: mpsc::UnboundedSender<UiEvent>,
     announce: mpsc::Sender<TimerFired>,
     state: Option<PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -74,6 +77,7 @@ impl TimerManager {
             ui,
             announce,
             state: None,
+            persist_lock: Arc::default(),
         }
     }
 
@@ -85,25 +89,41 @@ impl TimerManager {
     }
 
     async fn persist(&self) {
-        let Some(path) = &self.state else {
+        let Some(path) = self.state.clone() else {
             return;
         };
-        let mut timers = Vec::new();
-        for (id, entry) in self.inner.lock().await.iter() {
-            timers.push(StoredTimer {
-                id: *id,
-                label: entry.label.clone(),
-                deadline_unix: entry
-                    .deadline
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            });
-        }
-        let data = StoredTimers { version: 1, timers };
-        if let Err(e) = write_state_async(path, data).await {
-            tracing::warn!("таймеры: сохранить {}: {e:#}", path.display());
-        }
+        let timers = self.clone();
+        // Запись завершается даже если диалог, который создал таймер, отменён.
+        let _ = tokio::spawn(async move {
+            let _guard = timers.persist_lock.lock().await;
+            let stored = timers
+                .inner
+                .lock()
+                .await
+                .iter()
+                .map(|(id, entry)| StoredTimer {
+                    id: *id,
+                    label: entry.label.clone(),
+                    deadline_unix: entry
+                        .deadline
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                })
+                .collect();
+            if let Err(e) = write_state_async(
+                &path,
+                StoredTimers {
+                    version: 1,
+                    timers: stored,
+                },
+            )
+            .await
+            {
+                tracing::warn!("таймеры: сохранить {}: {e:#}", path.display());
+            }
+        })
+        .await;
     }
 
     /// Восстанавливает таймеры после перезапуска. Просроченные срабатывают
@@ -127,113 +147,81 @@ impl TimerManager {
                 return;
             }
         };
-        let mut max_id = 0;
+        let mut map = self.inner.lock().await;
         for t in stored.timers {
-            max_id = max_id.max(t.id);
-            let deadline = UNIX_EPOCH + Duration::from_secs(t.deadline_unix);
-            let remaining = deadline
-                .duration_since(SystemTime::now())
-                .unwrap_or(Duration::ZERO);
-            let id = self.insert(t.id, t.label, deadline).await;
-            self.spawn(id, remaining).await;
-            if remaining.is_zero() {
-                tracing::info!("таймер {id} просрочен за время простоя");
-            }
+            let Some(deadline) = UNIX_EPOCH.checked_add(Duration::from_secs(t.deadline_unix))
+            else {
+                continue;
+            };
+            self.next
+                .fetch_max(t.id.saturating_add(1), Ordering::Relaxed);
+            self.arm(&mut map, t.id, t.label, deadline);
         }
-        self.next.fetch_max(max_id + 1, Ordering::Relaxed);
-        tracing::info!("таймеры восстановлены: {} в работе", self.count().await);
+        tracing::info!("таймеры восстановлены: {} в работе", map.len());
     }
 
-    async fn insert(&self, id: u64, label: String, deadline: SystemTime) -> u64 {
-        let (tx, _rx) = oneshot::channel();
-        self.inner.lock().await.insert(
+    fn arm(&self, map: &mut HashMap<u64, Entry>, id: u64, label: String, deadline: SystemTime) {
+        let remaining = deadline
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        let now = Instant::now();
+        let Some(end) = now.checked_add(remaining) else {
+            tracing::warn!("таймер {id}: слишком большой срок");
+            return;
+        };
+        let (cancel, cancelled) = oneshot::channel();
+        map.insert(
             id,
             Entry {
-                label,
+                label: label.clone(),
                 deadline,
-                cancel: Some(tx),
+                end,
+                cancel,
             },
         );
-        id
-    }
+        let _ = self.ui.send(UiEvent::Timer(TimerEvent::Started {
+            id,
+            deadline: end.into_std(),
+            label,
+        }));
 
-    async fn spawn(&self, id: u64, remaining: Duration) {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut map = self.inner.lock().await;
-            if let Some(e) = map.get_mut(&id) {
-                e.cancel = Some(tx);
-            } else {
-                return;
-            }
-        }
-        let inner = Arc::clone(&self.inner);
-        let ui = self.ui.clone();
-        let announce = self.announce.clone();
-        let state = self.state.clone();
+        let timers = self.clone();
         tokio::spawn(async move {
             tokio::select! {
-                _ = tokio::time::sleep(remaining) => {}
-                _ = rx => { return; }
+                _ = tokio::time::sleep_until(end) => {}
+                _ = cancelled => return,
             }
-            let removed = {
-                let mut map = inner.lock().await;
-                map.remove(&id)
-            };
-            let Some(entry) = removed else { return };
-            let _ = ui.send(UiEvent::Timer(TimerEvent::Fired {
+            let entry = timers.inner.lock().await.remove(&id);
+            let Some(entry) = entry else { return };
+            let _ = timers.ui.send(UiEvent::Timer(TimerEvent::Fired {
                 id,
                 label: entry.label.clone(),
             }));
-            let _ = announce
-                .send(TimerFired {
+            let ((), _) = tokio::join!(
+                timers.persist(),
+                timers.announce.send(TimerFired {
                     id,
-                    label: entry.label,
-                })
-                .await;
-            if let Some(path) = state {
-                let mut timers = Vec::new();
-                for (id, entry) in inner.lock().await.iter() {
-                    timers.push(StoredTimer {
-                        id: *id,
-                        label: entry.label.clone(),
-                        deadline_unix: entry
-                            .deadline
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs(),
-                    });
-                }
-                // Ошибку сохранения видно в журнале: иначе потеря состояния
-                // после срабатывания таймера остаётся незамеченной.
-                if let Err(e) = write_state_async(&path, StoredTimers { version: 1, timers }).await
-                {
-                    tracing::warn!("таймеры: сохранить {}: {e:#}", path.display());
-                }
-            }
+                    label: entry.label
+                }),
+            );
         });
     }
 
     pub async fn add(&self, seconds: u64, label: String) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let deadline = SystemTime::now() + Duration::from_secs(seconds.max(1));
-        self.insert(id, label.clone(), deadline).await;
-        let _ = self.ui.send(UiEvent::Timer(TimerEvent::Started {
-            id,
-            seconds,
-            label: label.clone(),
-        }));
+        {
+            let mut map = self.inner.lock().await;
+            self.arm(&mut map, id, label, deadline);
+        }
         self.persist().await;
-        self.spawn(id, Duration::from_secs(seconds.max(1))).await;
         id
     }
 
     pub async fn cancel(&self, id: u64) -> bool {
         let mut map = self.inner.lock().await;
-        if let Some(mut e) = map.remove(&id) {
-            if let Some(tx) = e.cancel.take() {
-                let _ = tx.send(());
-            }
+        if let Some(entry) = map.remove(&id) {
+            let _ = entry.cancel.send(());
             let _ = self.ui.send(UiEvent::Timer(TimerEvent::Cancelled { id }));
             drop(map);
             self.persist().await;
@@ -244,14 +232,14 @@ impl TimerManager {
     }
 
     pub async fn list(&self) -> Vec<TimerInfo> {
-        let now = SystemTime::now();
+        let now = Instant::now();
         let map = self.inner.lock().await;
         let mut out: Vec<TimerInfo> = map
             .iter()
             .map(|(id, e)| TimerInfo {
                 id: *id,
                 label: e.label.clone(),
-                remaining_s: e.deadline.duration_since(now).unwrap_or_default().as_secs(),
+                remaining_s: e.end.saturating_duration_since(now).as_secs(),
             })
             .collect();
         out.sort_by_key(|t| t.remaining_s);
@@ -268,7 +256,18 @@ pub struct AlarmFired {
     pub id: u64,
     pub hour: u32,
     pub minute: u32,
-    pub label: String,
+    active: Arc<AtomicBool>,
+}
+
+impl AlarmFired {
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Отбрасывает уже поставленные в очередь повторы звонка.
+    pub fn silence(&self) {
+        self.active.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -291,7 +290,7 @@ struct AlarmEntry {
     repeat: Vec<u32>,
     deadline: SystemTime,
     cancel: Option<oneshot::Sender<()>>,
-    ringing: bool,
+    ringing: Option<AlarmFired>,
 }
 
 /// Будильники на конкретное местное время с повтором по дням недели.
@@ -303,6 +302,7 @@ pub struct AlarmManager {
     announce: mpsc::Sender<AlarmFired>,
     cfg: AlarmConfig,
     state: Option<PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -342,6 +342,7 @@ impl AlarmManager {
             announce,
             cfg,
             state,
+            persist_lock: Arc::default(),
         }
     }
 
@@ -350,30 +351,43 @@ impl AlarmManager {
     }
 
     async fn persist(&self) {
-        let Some(path) = &self.state else {
+        let Some(path) = self.state.clone() else {
             return;
         };
-        let map = self.inner.lock().await;
-        let alarms = map
-            .iter()
-            .map(|(id, a)| StoredAlarm {
-                id: *id,
-                label: a.label.clone(),
-                hour: a.hour,
-                minute: a.minute,
-                repeat: a.repeat.clone(),
-                deadline_unix: a
-                    .deadline
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            })
-            .collect();
-        drop(map);
-        let data = StoredAlarms { version: 1, alarms };
-        if let Err(e) = write_state_async(path, data).await {
-            tracing::warn!("будильники: сохранить {}: {e:#}", path.display());
-        }
+        let alarms = self.clone();
+        let _ = tokio::spawn(async move {
+            let _guard = alarms.persist_lock.lock().await;
+            let stored = alarms
+                .inner
+                .lock()
+                .await
+                .iter()
+                .map(|(id, alarm)| StoredAlarm {
+                    id: *id,
+                    label: alarm.label.clone(),
+                    hour: alarm.hour,
+                    minute: alarm.minute,
+                    repeat: alarm.repeat.clone(),
+                    deadline_unix: alarm
+                        .deadline
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                })
+                .collect();
+            if let Err(e) = write_state_async(
+                &path,
+                StoredAlarms {
+                    version: 1,
+                    alarms: stored,
+                },
+            )
+            .await
+            {
+                tracing::warn!("будильники: сохранить {}: {e:#}", path.display());
+            }
+        })
+        .await;
     }
 
     /// Восстанавливает будильники и досрочно срабатывает просроченные.
@@ -396,33 +410,32 @@ impl AlarmManager {
                 return;
             }
         };
-        let mut max_id = 0;
+        let mut map = self.inner.lock().await;
         for a in stored.alarms {
-            max_id = max_id.max(a.id);
-            let deadline = UNIX_EPOCH + Duration::from_secs(a.deadline_unix);
-            {
-                let mut map = self.inner.lock().await;
-                map.insert(
-                    a.id,
-                    AlarmEntry {
-                        label: a.label,
-                        hour: a.hour,
-                        minute: a.minute,
-                        repeat: a.repeat,
-                        deadline,
-                        cancel: None,
-                        ringing: false,
-                    },
-                );
-            }
-            self.spawn(a.id).await;
+            let Some(deadline) = UNIX_EPOCH.checked_add(Duration::from_secs(a.deadline_unix))
+            else {
+                continue;
+            };
+            self.next
+                .fetch_max(a.id.saturating_add(1), Ordering::Relaxed);
+            let mut entry = AlarmEntry {
+                label: a.label,
+                hour: a.hour,
+                minute: a.minute,
+                repeat: a.repeat,
+                deadline,
+                cancel: None,
+                ringing: None,
+            };
+            self.arm(a.id, &mut entry);
+            map.insert(a.id, entry);
         }
-        self.next.fetch_max(max_id + 1, Ordering::Relaxed);
-        tracing::info!("будильники восстановлены: {}", self.count().await);
+        tracing::info!("будильники восстановлены: {}", map.len());
     }
 
     /// Ставит будильник. `seconds` — до ближайшего срабатывания, `repeat` —
     /// дни недели 1..7 для повторов.
+    #[cfg(test)]
     pub async fn add(
         &self,
         seconds: u64,
@@ -431,180 +444,194 @@ impl AlarmManager {
         label: String,
         repeat: Vec<u32>,
     ) -> u64 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let deadline = SystemTime::now() + Duration::from_secs(seconds.max(1));
-        self.inner.lock().await.insert(
-            id,
-            AlarmEntry {
+        self.add_at(deadline, hour, minute, label, normalize_weekdays(repeat))
+            .await
+    }
+
+    pub async fn schedule(&self, hour: u32, minute: u32, label: String, repeat: Vec<u32>) -> u64 {
+        let repeat = normalize_weekdays(repeat);
+        let deadline = next_weekday_deadline(Local::now(), hour, minute, &repeat);
+        self.add_at(deadline, hour, minute, label, repeat).await
+    }
+
+    async fn add_at(
+        &self,
+        deadline: SystemTime,
+        hour: u32,
+        minute: u32,
+        label: String,
+        repeat: Vec<u32>,
+    ) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = self.inner.lock().await;
+            let mut entry = AlarmEntry {
                 label: label.clone(),
                 hour,
                 minute,
-                repeat: normalize_weekdays(repeat),
+                repeat,
                 deadline,
                 cancel: None,
-                ringing: false,
-            },
-        );
-        let _ = self.ui.send(UiEvent::Alarm(AlarmEvent::Started {
-            id,
-            hour,
-            minute,
-            label,
-        }));
+                ringing: None,
+            };
+            self.arm(id, &mut entry);
+            map.insert(id, entry);
+            let _ = self.ui.send(UiEvent::Alarm(AlarmEvent::Started {
+                id,
+                hour,
+                minute,
+                label,
+            }));
+        }
         self.persist().await;
-        self.spawn(id).await;
         id
     }
 
-    async fn spawn(&self, id: u64) {
-        let (tx, mut rx) = oneshot::channel();
-        {
-            let mut map = self.inner.lock().await;
-            let Some(entry) = map.get_mut(&id) else {
-                return;
-            };
-            entry.cancel = Some(tx);
-            let _ = entry;
-        }
-        let inner = Arc::clone(&self.inner);
-        let ui = self.ui.clone();
-        let announce = self.announce.clone();
-        let cfg = self.cfg.clone();
-        let state = self.state.clone();
+    fn arm(&self, id: u64, entry: &mut AlarmEntry) {
+        let (cancel, mut cancelled) = oneshot::channel();
+        entry.cancel = Some(cancel);
+        let alarms = self.clone();
+        let mut deadline = entry.deadline;
         tokio::spawn(async move {
             loop {
-                let deadline = {
-                    let map = inner.lock().await;
-                    match map.get(&id) {
-                        Some(a) => a.deadline,
-                        None => return,
-                    }
-                };
                 let wait = deadline
                     .duration_since(SystemTime::now())
-                    .unwrap_or(Duration::ZERO);
+                    .unwrap_or_default();
                 tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
                     _ = tokio::time::sleep(wait) => {}
-                    _ = &mut rx => return,
                 }
-                // Звоним до отключения: повторяем сигнал, пока пользователь
-                // не вызовет dismiss или snooze.
-                let ring_start = SystemTime::now();
-                loop {
-                    let (label, hour, minute) = {
-                        let mut map = inner.lock().await;
-                        match map.get_mut(&id) {
-                            Some(a) => {
-                                a.ringing = true;
-                                (a.label.clone(), a.hour, a.minute)
-                            }
-                            None => return,
-                        }
+                let alarm = {
+                    let mut map = alarms.inner.lock().await;
+                    if cancelled.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
+                        return;
+                    }
+                    let Some(entry) = map.get_mut(&id) else {
+                        return;
                     };
-                    let _ = ui.send(UiEvent::Alarm(AlarmEvent::Fired {
+                    let alarm = AlarmFired {
                         id,
-                        label: label.clone(),
+                        hour: entry.hour,
+                        minute: entry.minute,
+                        active: Arc::new(AtomicBool::new(true)),
+                    };
+                    entry.ringing = Some(alarm.clone());
+                    let _ = alarms.ui.send(UiEvent::Alarm(AlarmEvent::Fired {
+                        id,
+                        label: entry.label.clone(),
                     }));
-                    let _ = announce
-                        .send(AlarmFired {
-                            id,
-                            hour,
-                            minute,
-                            label,
-                        })
-                        .await;
-                    if cfg.max_ring_s > 0
-                        && ring_start.elapsed().unwrap_or_default()
-                            >= Duration::from_secs(cfg.max_ring_s)
-                    {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(cfg.repeat_s.max(1))) => {}
-                        _ = &mut rx => return,
-                    }
-                }
-                // Автоотключение: разовый будильник удаляем, повторяющийся
-                // переносим на следующий выбранный день.
-                let mut map = inner.lock().await;
-                let Some(entry) = map.get_mut(&id) else {
-                    return;
+                    alarm
                 };
-                entry.ringing = false;
-                if entry.repeat.is_empty() {
-                    map.remove(&id);
-                    drop(map);
-                    if let Some(path) = state.clone() {
-                        let _ = persist_alarms(&inner, &path).await;
+                let limit = async {
+                    if alarms.cfg.max_ring_s == 0 {
+                        std::future::pending().await
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(alarms.cfg.max_ring_s)).await
                     }
-                    return;
+                };
+                let repeat = async {
+                    let mut cadence =
+                        tokio::time::interval(Duration::from_secs(alarms.cfg.repeat_s.max(1)));
+                    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    while alarm.is_active() {
+                        cadence.tick().await;
+                        if alarms.announce.send(alarm.clone()).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    _ = limit => {},
+                    _ = repeat => {},
                 }
-                entry.deadline = next_weekday_deadline(entry.hour, entry.minute, &entry.repeat);
-                drop(map);
-                if let Some(path) = state.clone() {
-                    let _ = persist_alarms(&inner, &path).await;
-                }
+                let next = {
+                    let mut map = alarms.inner.lock().await;
+                    if cancelled.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
+                        return;
+                    }
+                    let Some(entry) = map.get_mut(&id) else {
+                        return;
+                    };
+                    // Кнопка могла погасить звонок. Она отдельно подтвердит
+                    // отключение через dismiss, сохранив повтор по дням.
+                    if !alarm.is_active() {
+                        return;
+                    }
+                    alarm.silence();
+                    entry.ringing = None;
+                    if entry.repeat.is_empty() {
+                        map.remove(&id);
+                        None
+                    } else {
+                        entry.deadline = next_weekday_deadline(
+                            Local::now(),
+                            entry.hour,
+                            entry.minute,
+                            &entry.repeat,
+                        );
+                        Some(entry.deadline)
+                    }
+                };
+                alarms.persist().await;
+                let Some(next) = next else { return };
+                deadline = next;
             }
         });
     }
 
     pub async fn cancel(&self, id: u64) -> bool {
-        let mut map = self.inner.lock().await;
-        if let Some(mut e) = map.remove(&id) {
-            if let Some(tx) = e.cancel.take() {
-                let _ = tx.send(());
-            }
-            drop(map);
-            self.persist().await;
-            true
-        } else {
-            false
+        {
+            let mut map = self.inner.lock().await;
+            let Some(mut entry) = map.remove(&id) else {
+                return false;
+            };
+            entry.disarm();
         }
+        self.persist().await;
+        true
     }
 
     /// Откладывает звонящий будильник на `minutes` минут.
     pub async fn snooze(&self, id: u64, minutes: u64) -> bool {
-        let deadline = SystemTime::now() + Duration::from_secs(minutes.max(1) * 60);
+        let Some(deadline) =
+            SystemTime::now().checked_add(Duration::from_secs(minutes.max(1).saturating_mul(60)))
+        else {
+            return false;
+        };
         {
             let mut map = self.inner.lock().await;
-            let Some(e) = map.get_mut(&id) else {
+            let Some(entry) = map.get_mut(&id) else {
                 return false;
             };
-            if let Some(tx) = e.cancel.take() {
-                let _ = tx.send(());
-            }
-            e.deadline = deadline;
-            e.ringing = false;
+            entry.disarm();
+            entry.deadline = deadline;
+            self.arm(id, entry);
         }
         self.persist().await;
-        self.spawn(id).await;
         true
     }
 
-    /// Отключает звонящий будильник. Повторяющийся остаётся на следующий
-    /// выбранный день, разовый удаляется.
+    /// Отключает звонящий будильник, сохраняя будущие повторы.
     pub async fn dismiss(&self, id: u64) -> bool {
-        let mut repeat_next = None;
         {
             let mut map = self.inner.lock().await;
-            let Some(e) = map.get_mut(&id) else {
+            let Some(entry) = map.get_mut(&id) else {
                 return false;
             };
-            if let Some(tx) = e.cancel.take() {
-                let _ = tx.send(());
-            }
-            e.ringing = false;
-            if e.repeat.is_empty() {
+            entry.disarm();
+            if entry.repeat.is_empty() {
                 map.remove(&id);
             } else {
-                e.deadline = next_weekday_deadline(e.hour, e.minute, &e.repeat);
-                repeat_next = Some(());
+                entry.deadline =
+                    next_weekday_deadline(Local::now(), entry.hour, entry.minute, &entry.repeat);
+                self.arm(id, entry);
             }
         }
         self.persist().await;
-        if repeat_next.is_some() {
-            self.spawn(id).await;
-        }
         true
     }
 
@@ -620,7 +647,7 @@ impl AlarmManager {
                 minute: e.minute,
                 remaining_s: e.deadline.duration_since(now).unwrap_or_default().as_secs(),
                 repeat: e.repeat.clone(),
-                ringing: e.ringing,
+                ringing: e.ringing.as_ref().is_some_and(AlarmFired::is_active),
             })
             .collect();
         out.sort_by_key(|a| a.remaining_s);
@@ -632,25 +659,15 @@ impl AlarmManager {
     }
 }
 
-async fn persist_alarms(inner: &Arc<Mutex<HashMap<u64, AlarmEntry>>>, path: &Path) -> Result<()> {
-    let map = inner.lock().await;
-    let alarms = map
-        .iter()
-        .map(|(id, a)| StoredAlarm {
-            id: *id,
-            label: a.label.clone(),
-            hour: a.hour,
-            minute: a.minute,
-            repeat: a.repeat.clone(),
-            deadline_unix: a
-                .deadline
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        })
-        .collect();
-    drop(map);
-    write_state_async(path, StoredAlarms { version: 1, alarms }).await
+impl AlarmEntry {
+    fn disarm(&mut self) {
+        if let Some(alarm) = self.ringing.take() {
+            alarm.silence();
+        }
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
 }
 
 fn normalize_weekdays(mut days: Vec<u32>) -> Vec<u32> {
@@ -661,21 +678,30 @@ fn normalize_weekdays(mut days: Vec<u32>) -> Vec<u32> {
 }
 
 /// Ближайшее выбранное время. Если сегодня день уже прошёл — следующий.
-fn next_weekday_deadline(hour: u32, minute: u32, repeat: &[u32]) -> SystemTime {
-    let now = Local::now();
-    for add in 0..=7 {
+fn next_weekday_deadline<Tz: TimeZone>(
+    now: DateTime<Tz>,
+    hour: u32,
+    minute: u32,
+    repeat: &[u32],
+) -> SystemTime {
+    let timezone = now.timezone();
+    // Две недели покрывают в том числе пропущенное из-за перевода часов время.
+    for add in 0..=14 {
         let date = now.date_naive() + ChronoDuration::days(add);
         let weekday = date.weekday().number_from_monday();
-        if !repeat.contains(&weekday) {
+        if !repeat.is_empty() && !repeat.contains(&weekday) {
             continue;
         }
         let Some(naive) = date.and_hms_opt(hour.min(23), minute.min(59), 0) else {
             continue;
         };
-        if add == 0 && naive <= now.naive_local() {
-            continue;
-        }
-        if let Some(dt) = naive.and_local_timezone(Local).single() {
+        let slot = timezone.from_local_datetime(&naive);
+        if let Some(dt) = slot
+            .clone()
+            .earliest()
+            .filter(|dt| *dt > now)
+            .or_else(|| slot.latest().filter(|dt| *dt > now))
+        {
             return SystemTime::from(dt);
         }
     }
@@ -801,6 +827,7 @@ mod tests {
         ));
         assert_eq!(m.count().await, 1, "будильник звонит до отключения");
         assert!(m.dismiss(id).await);
+        assert!(!fired.is_active());
         assert_eq!(m.count().await, 0);
     }
 
@@ -827,10 +854,14 @@ mod tests {
         assert!(path.exists());
         drop(m);
 
-        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
         let (ann_tx, _ann_rx) = mpsc::channel(4);
         let m = TimerManager::new(ui_tx, ann_tx).with_state(&path);
         m.restore().await;
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(UiEvent::Timer(TimerEvent::Started { .. }))
+        ));
         let list = m.list().await;
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].label, "чай");
@@ -881,5 +912,21 @@ mod tests {
         assert_eq!(weekdays_label(&[1, 2, 3, 4, 5]), "по будням");
         assert_eq!(weekdays_label(&[6, 7]), "по выходным");
         assert_eq!(weekdays_label(&[]), "один раз");
+    }
+
+    #[test]
+    fn first_alarm_respects_selected_weekdays() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+        let day = |day| {
+            SystemTime::from(
+                chrono::Utc
+                    .with_ymd_and_hms(2026, 12, day, 7, 0, 0)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(next_weekday_deadline(now, 7, 0, &[1, 2, 3, 4, 5]), day(4));
+        assert_eq!(next_weekday_deadline(now, 7, 0, &[6, 7]), day(5));
+        assert_eq!(next_weekday_deadline(now, 7, 0, &[4]), day(10));
+        assert_eq!(next_weekday_deadline(now, 7, 0, &[]), day(4));
     }
 }

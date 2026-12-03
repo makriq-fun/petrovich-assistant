@@ -200,6 +200,21 @@ impl Vad {
         out
     }
 
+    /// Сохраняет уже записанную речь при достижении предела сессии.
+    pub fn finish(&mut self) -> Option<Utterance> {
+        self.in_speech = false;
+        self.above = 0;
+        self.below = 0;
+        let samples = std::mem::take(&mut self.speech);
+        let speech_ms = std::mem::take(&mut self.speech_frames) * FRAME_MS;
+        let voiced_ms = std::mem::take(&mut self.voiced_frames) * FRAME_MS;
+        (voiced_ms >= self.min_speech_ms).then_some(Utterance {
+            samples,
+            speech_ms,
+            voiced_ms,
+        })
+    }
+
     fn frame(&mut self, frame: &[i16]) -> Option<Utterance> {
         let db = dbfs(frame);
         // Первые же кадры речи должны участвовать в фразе: прогрев,
@@ -270,21 +285,7 @@ impl Vad {
         let done_max = self.speech_frames >= max_frames.max(1);
         self.tick_boost();
         if done_silence || done_max {
-            self.in_speech = false;
-            self.above = 0;
-            self.below = 0;
-            let samples = std::mem::take(&mut self.speech);
-            let speech_ms = self.speech_frames * FRAME_MS;
-            let voiced_ms = self.voiced_frames * FRAME_MS;
-            self.speech_frames = 0;
-            self.voiced_frames = 0;
-            if voiced_ms >= self.min_speech_ms {
-                return Some(Utterance {
-                    samples,
-                    speech_ms,
-                    voiced_ms,
-                });
-            }
+            return self.finish();
         }
         None
     }
@@ -510,6 +511,16 @@ mod tests {
         assert!(!out.is_empty());
         assert!(out[0].samples.len() <= 16_000 / 2 + 100);
         assert!(out[0].speech_ms <= 500);
+    }
+
+    #[test]
+    fn session_deadline_keeps_speech_without_trailing_silence() {
+        let mut detector = vad();
+        assert!(detector.push(&tone(8_000, 440.0, 0.3)).is_empty());
+        assert!(detector.in_speech());
+        let utterance = detector.finish().expect("сохранить речь на границе сессии");
+        assert_eq!(utterance.voiced_ms, 500);
+        assert!(detector.finish().is_none());
     }
 
     fn quiet_vad() -> Vad {

@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use petrovich_audio::alsa::Pcm;
 use petrovich_audio::resample::LinearResampler;
+use petrovich_audio::volume::MediaGain;
 use petrovich_core::config::ToolsConfig;
 use petrovich_core::ports::{YouTubeControl, YouTubeDetails, YouTubeHit, YouTubeSearchResult};
 use serde_json::{json, Value};
@@ -340,14 +341,10 @@ impl YouTubePlayer {
             Arc<AtomicU64>,
         ) -> tokio::task::JoinHandle<()>,
     {
-        self.drop_session();
         let (tx, paused, stop, ended, position) = self.prepare_audio(start_ms)?;
-        let task_ended = Arc::clone(&ended);
-        let inner = spawn(tx, Arc::clone(&stop), Arc::clone(&position));
-        let task = tokio::spawn(async move {
-            let _ = inner.await;
-            task_ended.store(true, Ordering::Release);
-        });
+        self.drop_session();
+        let task = spawn(tx, Arc::clone(&stop), Arc::clone(&position));
+        paused.store(false, Ordering::Release);
         Ok(self.install_session(
             title,
             author,
@@ -380,7 +377,6 @@ impl YouTubePlayer {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let proxy = self.proxy.clone();
         let task_stop = Arc::clone(&stop);
-        let task_ended = Arc::clone(&ended);
         let position_task = Arc::clone(&position);
         let task = tokio::spawn(async move {
             let joined = tokio::task::spawn_blocking(move || {
@@ -401,27 +397,19 @@ impl YouTubePlayer {
                 Ok(Err(e)) => tracing::warn!("youtube: DASH: {e:#}"),
                 Err(e) => tracing::warn!("youtube: DASH-поток: {e}"),
             }
-            task_ended.store(true, Ordering::Release);
         });
-        match tokio::time::timeout(Duration::from_secs(12), ready_rx).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(e))) => {
-                stop.store(true, Ordering::Release);
-                task.abort();
-                return Err(e.context("youtube: DASH"));
-            }
-            Ok(Err(e)) => {
-                stop.store(true, Ordering::Release);
-                task.abort();
-                bail!("youtube: DASH-поток: {e}");
-            }
-            Err(_) => {
-                stop.store(true, Ordering::Release);
-                task.abort();
-                bail!("youtube: DASH не начал играть за 12 с");
-            }
-        }
+        let mut pending = PendingAudio {
+            stop: stop.clone(),
+            task: Some(task),
+        };
+        tokio::time::timeout(Duration::from_secs(12), ready_rx)
+            .await
+            .context("youtube: DASH не начал играть за 12 с")?
+            .context("youtube: DASH-поток завершился до запуска")?
+            .context("youtube: DASH")?;
         self.drop_session();
+        let task = pending.task.take().expect("задача DASH");
+        paused.store(false, Ordering::Release);
         Ok(self.install_session(
             title,
             author,
@@ -438,19 +426,21 @@ impl YouTubePlayer {
     }
 
     fn prepare_audio(&self, start_ms: u64) -> Result<AudioSession> {
-        // Пауза — только пользовательская. Приглушение ассистента меняет
-        // амплитуду в audio_thread, не останавливая воспроизведение.
-        let paused = Arc::new(AtomicBool::new(false));
+        // Открываем ALSA до подтверждения запуска. Новый поток ждёт,
+        // пока пройдёт проверка декодера и остановится текущая сессия.
+        let pcm = Pcm::open(None, &self.playback_pcm, OUT_RATE, 2, OUT_PERIOD_MS, false)
+            .context("youtube: открытие ALSA")?;
+        let paused = Arc::new(AtomicBool::new(true));
         let ducked = Arc::clone(&self.ducked);
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
         let position = Arc::new(AtomicU64::new(start_ms));
         let (tx, rx) = mpsc::channel::<(u32, Vec<i16>)>(8);
-        let pcm_name = self.playback_pcm.clone();
         let audio_paused = Arc::clone(&paused);
         let audio_ducked = Arc::clone(&ducked);
         let audio_stop = Arc::clone(&stop);
         let audio_position = Arc::clone(&position);
+        let audio_ended = Arc::clone(&ended);
         thread::Builder::new()
             .name("petrovich-youtube".into())
             .spawn(move || {
@@ -460,8 +450,9 @@ impl YouTubePlayer {
                     audio_ducked,
                     audio_stop,
                     audio_position,
-                    &pcm_name,
-                )
+                    pcm,
+                );
+                audio_ended.store(true, Ordering::Release);
             })
             .context("поток вывода YouTube")?;
         Ok((tx, paused, stop, ended, position))
@@ -489,14 +480,14 @@ impl YouTubePlayer {
                 query,
                 paused,
                 stop,
-                ended,
+                ended: ended.clone(),
                 user_paused: false,
                 position_ms,
                 duration_ms: Arc::new(AtomicU64::new(duration_ms)),
                 task,
             });
         }
-        self.watch_end(video_id);
+        self.watch_end(ended);
         let mut out = format!("Включаю: {title}");
         if !author.is_empty() {
             out.push_str(&format!(" — {author}"));
@@ -513,7 +504,7 @@ impl YouTubePlayer {
 
     /// Следит за концом трека и запускает очередь. Слабый указатель не
     /// создаёт цикл: плеер может быть выгружен вместе с демоном.
-    fn watch_end(&self, video_id: String) {
+    fn watch_end(&self, audio_ended: Arc<AtomicBool>) {
         let Some(me) = self.me.get().cloned() else {
             return;
         };
@@ -526,7 +517,7 @@ impl YouTubePlayer {
                         return;
                     };
                     let Some(s) = guard.as_ref() else { return };
-                    if s.video_id != video_id {
+                    if !Arc::ptr_eq(&s.ended, &audio_ended) {
                         return;
                     }
                     (
@@ -568,6 +559,14 @@ impl YouTubePlayer {
         guard
             .as_ref()
             .is_some_and(|s| !s.ended.load(Ordering::Acquire) && !s.paused.load(Ordering::Acquire))
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.session.lock().ok().is_some_and(|session| {
+            session
+                .as_ref()
+                .is_some_and(|s| s.user_paused && !s.ended.load(Ordering::Acquire))
+        })
     }
 
     /// Сохраняет текущую позицию на диск. Ошибки не фатальны: при
@@ -669,10 +668,12 @@ impl YouTubePlayer {
             .session
             .lock()
             .map_err(|_| anyhow::anyhow!("youtube: lock"))?;
-        if let Some(s) = guard.as_mut() {
-            s.user_paused = false;
-            s.paused.store(false, Ordering::Release);
-        }
+        let session = guard
+            .as_mut()
+            .filter(|s| !s.ended.load(Ordering::Acquire))
+            .context("YouTube: нет видео для продолжения")?;
+        session.user_paused = false;
+        session.paused.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1541,10 +1542,18 @@ async fn stream_hls(
 }
 
 /// Громкость YouTube во время речи ассистента, проценты.
-const YOUTUBE_DUCK_PERCENT: i32 = 20;
+struct PendingAudio {
+    stop: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
 
-fn scaled_sample(sample: i16, percent: i32) -> i16 {
-    (i32::from(sample) * percent / 100) as i16
+impl Drop for PendingAudio {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.stop.store(true, Ordering::Release);
+            task.abort();
+        }
+    }
 }
 
 fn audio_thread(
@@ -1553,15 +1562,9 @@ fn audio_thread(
     ducked: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     position: Arc<AtomicU64>,
-    pcm_name: &str,
+    mut pcm: Pcm,
 ) {
-    let mut pcm = match Pcm::open(None, pcm_name, OUT_RATE, 2, OUT_PERIOD_MS, false) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!("youtube: ALSA {pcm_name}: {e:#}");
-            return;
-        }
-    };
+    let mut gain = MediaGain::new(OUT_RATE);
     let mut resampler: Option<(u32, LinearResampler)> = None;
     let period = (OUT_RATE as usize * OUT_PERIOD_MS as usize / 1000).max(1);
     while let Some((rate, mono)) = rx.blocking_recv() {
@@ -1594,20 +1597,11 @@ fn audio_thread(
                 thread::sleep(Duration::from_millis(20));
             }
             flushed = false;
-            // Приглушение — это уменьшение амплитуды, а не пауза: звук
-            // продолжает идти, позиция не прыгает, после ответа громкость
-            // возвращается без перезапуска трека.
-            let gain = if ducked.load(Ordering::Acquire) {
-                YOUTUBE_DUCK_PERCENT
-            } else {
-                100
-            };
             let mut stereo = Vec::with_capacity(block.len() * 2);
-            for &s in block {
-                let v = scaled_sample(s, gain);
-                stereo.push(v);
-                stereo.push(v);
+            for &sample in block {
+                stereo.extend_from_slice(&[sample; 2]);
             }
+            gain.apply_stereo(&mut stereo, ducked.load(Ordering::Acquire));
             if let Err(e) = pcm.write(&stereo) {
                 tracing::warn!("youtube: ALSA: {e:#}");
                 thread::sleep(Duration::from_millis(100));
@@ -1620,7 +1614,7 @@ fn audio_thread(
         }
     }
     if !stop.load(Ordering::Acquire) {
-        let _ = pcm.drain();
+        let _ = pcm.drain(|| stop.load(Ordering::Acquire));
     }
 }
 
@@ -2239,14 +2233,6 @@ pub async fn check(cfg: &ToolsConfig, query: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn duck_scales_without_silencing() {
-        assert_eq!(scaled_sample(10_000, 20), 2_000);
-        assert_eq!(scaled_sample(-10_000, 20), -2_000);
-        assert_eq!(scaled_sample(123, 100), 123);
-        assert_ne!(scaled_sample(10_000, YOUTUBE_DUCK_PERCENT), 0);
-    }
 
     #[test]
     fn extracts_video_ids() {

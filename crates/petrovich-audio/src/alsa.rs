@@ -27,6 +27,7 @@ type PcmWritei = unsafe extern "C" fn(*const c_void, *const c_void, c_long) -> c
 type PcmRecover = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 type PcmDrop = unsafe extern "C" fn(*mut c_void) -> c_int;
 type PcmDrain = unsafe extern "C" fn(*mut c_void) -> c_int;
+type PcmNonblock = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type PcmPrepare = unsafe extern "C" fn(*mut c_void) -> c_int;
 type StrError = unsafe extern "C" fn(c_int) -> *const c_char;
 
@@ -40,6 +41,7 @@ struct Alsa {
     recover: PcmRecover,
     drop_: PcmDrop,
     drain: PcmDrain,
+    nonblock: PcmNonblock,
     prepare: PcmPrepare,
     strerror: StrError,
 }
@@ -80,6 +82,7 @@ impl Alsa {
                 recover: sym(&lib, b"snd_pcm_recover\0")?,
                 drop_: sym(&lib, b"snd_pcm_drop\0")?,
                 drain: sym(&lib, b"snd_pcm_drain\0")?,
+                nonblock: sym(&lib, b"snd_pcm_nonblock\0")?,
                 prepare: sym(&lib, b"snd_pcm_prepare\0")?,
                 strerror: sym(&lib, b"snd_strerror\0")?,
                 _lib: lib,
@@ -238,18 +241,44 @@ impl Pcm {
     }
 
     /// Доигрывает буфер и готовит поток к следующему звуку.
-    pub fn drain(&mut self) -> Result<()> {
-        // SAFETY: handle открыт; drain блокирует до опустошения буфера.
-        let rc = unsafe { (self.alsa.drain)(self.handle) };
+    pub fn drain(&mut self, cancelled: impl Fn() -> bool) -> Result<()> {
+        // SAFETY: handle открыт и принадлежит текущему потоку.
+        let rc = unsafe { (self.alsa.nonblock)(self.handle, 1) };
         if rc < 0 {
-            bail!("snd_pcm_drain: {}", self.alsa.text(rc));
+            bail!("snd_pcm_nonblock: {}", self.alsa.text(rc));
         }
-        // SAFETY: handle открыт.
-        let rc = unsafe { (self.alsa.prepare)(self.handle) };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if cancelled() {
+                self.stop();
+                break Ok(());
+            }
+            // SAFETY: в неблокирующем режиме ALSA возвращает EAGAIN,
+            // если буфер ещё звучит.
+            let rc = unsafe { (self.alsa.drain)(self.handle) };
+            if rc == 0 {
+                // SAFETY: после drain поток нужно подготовить к записи.
+                let rc = unsafe { (self.alsa.prepare)(self.handle) };
+                break if rc < 0 {
+                    Err(anyhow!("snd_pcm_prepare: {}", self.alsa.text(rc)))
+                } else {
+                    Ok(())
+                };
+            }
+            if rc != -libc::EAGAIN && rc != -libc::EINTR {
+                break Err(anyhow!("snd_pcm_drain: {}", self.alsa.text(rc)));
+            }
+            if std::time::Instant::now() >= deadline {
+                break Err(anyhow!("snd_pcm_drain: истекло время ожидания"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // SAFETY: возвращаем блокирующий режим для snd_pcm_writei.
+        let rc = unsafe { (self.alsa.nonblock)(self.handle, 0) };
         if rc < 0 {
-            bail!("snd_pcm_prepare: {}", self.alsa.text(rc));
+            bail!("snd_pcm_nonblock: {}", self.alsa.text(rc));
         }
-        Ok(())
+        result
     }
 
     /// Немедленно выбрасывает буфер: нужно для прерывания ответа.

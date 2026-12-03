@@ -87,14 +87,22 @@ pub enum UiNotice {
     Emotion(Emotion),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiAlert {
+    Timer,
+    Alarm { hour: u32, minute: u32 },
+}
+
 /// События для светодиодов, часов и журнала. Аудио и сеть их не блокируют.
 #[derive(Clone, Debug)]
 pub enum UiEvent {
     State(VoiceState),
     /// Кратковременное событие индикации.
     Notice(UiNotice),
-    /// Ошибка: подсветка красным и запись в журнал.
-    Error(String),
+    /// Уровень речи во время записи: 0..4 сегмента.
+    InputLevel(u8),
+    /// Таймер или будильник, который сейчас звучит.
+    Alert(Option<UiAlert>),
     /// Пользователь изменил громкость (0..100).
     Volume(i32),
     /// Таймер запущен/сработал/отменён.
@@ -126,9 +134,6 @@ pub enum UiEvent {
     PlaybackStopped,
     /// Аппаратный мут микрофонов.
     Muted(bool),
-    /// Ответ ассистента начинается: удобно для визуализации.
-    SpeechStarted,
-    SpeechFinished,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,7 +154,7 @@ pub enum AlarmEvent {
 pub enum TimerEvent {
     Started {
         id: u64,
-        seconds: u64,
+        deadline: std::time::Instant,
         label: String,
     },
     Fired {
