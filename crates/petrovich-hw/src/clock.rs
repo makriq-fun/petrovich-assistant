@@ -18,13 +18,12 @@ pub const DEFAULT_LED_DIR: &str = "/sys/class/leds/";
 const DIGITS: [u8; 10] = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
 const SEGS: usize = 7;
 
-// Буквы на семисегментном индикаторе для эмоций и статусов.
-
 pub struct Clock {
     segments: Vec<File>,
     colon: Vec<File>,
     degree: Option<File>,
     minus: Option<File>,
+    last_aux: [u8; 2],
     last: Vec<u8>,
     level: u8,
     enabled: bool,
@@ -87,7 +86,8 @@ impl Clock {
             colon,
             degree,
             minus,
-            level: level.max(2),
+            last_aux: [0; 2],
+            level,
             enabled: true,
             initialized: false,
         }
@@ -99,6 +99,7 @@ impl Clock {
             colon: Vec::new(),
             degree: None,
             minus: None,
+            last_aux: [0; 2],
             last: Vec::new(),
             level: 0,
             enabled: false,
@@ -108,13 +109,17 @@ impl Clock {
 
     /// Управляет вспомогательными светодиодами «градус» и «минус».
     pub fn set_aux(&mut self, degree: bool, minus: bool) -> Result<()> {
-        let level = if degree { self.level } else { 0 };
-        if let Some(f) = self.degree.as_mut() {
-            store(f, level.to_string().as_bytes())?;
-        }
-        let level = if minus { self.level } else { 0 };
-        if let Some(f) = self.minus.as_mut() {
-            store(f, level.to_string().as_bytes())?;
+        for ((file, on), last) in [(&mut self.degree, degree), (&mut self.minus, minus)]
+            .into_iter()
+            .zip(&mut self.last_aux)
+        {
+            let level = if on { self.level } else { 0 };
+            if level != *last {
+                if let Some(f) = file {
+                    store(f, level.to_string().as_bytes())?;
+                }
+                *last = level;
+            }
         }
         Ok(())
     }
@@ -134,6 +139,11 @@ impl Clock {
     /// Показывает произвольные маски цифр. `colon_level` — яркость
     /// двоеточия, `level` — яркость сегментов.
     pub fn set_levels(&mut self, bytes: &[u8; 4], colon_level: u8, level: u8) -> Result<()> {
+        self.set_aux(false, false)?;
+        self.render_segments(bytes, colon_level, level)
+    }
+
+    fn render_segments(&mut self, bytes: &[u8; 4], colon_level: u8, level: u8) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
@@ -200,58 +210,70 @@ impl Clock {
         self.set_digits(&bytes, colon_level, self.level)
     }
 
-    /// Показывает MM:SS для короткого таймера и MM:00 для длинного:
-    /// длинный таймер обновляется раз в минуту, а не каждую секунду.
+    /// Показывает MM:SS, для значений от 100 минут — HH:MM.
     pub fn show_timer(&mut self, seconds: u64) -> Result<()> {
-        if seconds >= 60 {
-            let mins = seconds.div_ceil(60).min(99);
-            let bytes = [((mins / 10) % 10) as u8, (mins % 10) as u8, 0, 0];
-            return self.set_digits(&bytes, self.level, self.level);
-        }
-        let s = seconds.min(59);
-        let bytes = [0, 0, ((s / 10) % 10) as u8, (s % 10) as u8];
-        self.set_digits(&bytes, self.level, self.level)
+        let (left, right) = if seconds < 6_000 {
+            (seconds / 60, seconds % 60)
+        } else {
+            ((seconds / 3_600).min(99), seconds / 60 % 60)
+        };
+        self.show_time(left as u32, right as u32, true)
     }
 
-    /// Показывает громкость 0..100: две младшие цифры, без двоеточия.
+    /// Показывает громкость 0..100 с меткой U.
     pub fn show_volume(&mut self, percent: i32) -> Result<()> {
         let p = percent.clamp(0, 100);
-        let bytes = if p == 100 {
-            [1, 0, 0, 0]
-        } else {
-            [0, 0, (p / 10) as u8, (p % 10) as u8]
-        };
-        self.set_digits(&bytes, 0, self.level)
+        self.set_masks(
+            &[
+                0x3e,
+                if p == 100 { digit_mask(1) } else { 0 },
+                if p >= 10 {
+                    digit_mask((p / 10 % 10) as u8)
+                } else {
+                    0
+                },
+                digit_mask((p % 10) as u8),
+            ],
+            false,
+        )
     }
 
     pub fn all_off(&mut self) -> Result<()> {
-        self.set_aux(false, false)?;
         self.set_levels(&[0; 4], 0, 0)
     }
 
-    /// Температура: знак, две цифры и символ градуса. Для значений вне
-    /// -99..99 показывает крайние значения.
+    /// Температура: знак, цифры и градус.
     pub fn show_temperature(&mut self, celsius: f32) -> Result<()> {
         let t = celsius.round().clamp(-99.0, 99.0) as i32;
-        let abs = t.unsigned_abs().min(99) as u8;
-        let bytes = [0, (abs / 10) % 10, abs % 10, 0];
+        let abs = t.unsigned_abs() as u8;
+        let masks = [
+            if t < 0 && self.minus.is_none() {
+                0x40
+            } else {
+                0
+            },
+            if abs >= 10 { digit_mask(abs / 10) } else { 0 },
+            digit_mask(abs % 10),
+            if self.degree.is_none() { 0x63 } else { 0 },
+        ];
         self.set_aux(true, t < 0)?;
-        self.set_digits(&bytes, 0, self.level)
+        self.render_segments(&masks, 0, self.level)
     }
 
-    /// Сахар: ммоль/л с одним знаком. Двоеточие играет роль запятой;
-    /// при значении ≥ 10 показываются три цифры без разделителя.
+    /// Сахар: ммоль/л с одним знаком. Двоеточие играет роль запятой.
     pub fn show_glucose(&mut self, mmol: f32) -> Result<()> {
         let v = (mmol.clamp(0.0, 99.9) * 10.0).round() as u32;
-        if v < 100 {
-            let bytes = [0, (v / 10) as u8 % 10, (v % 10) as u8, 0];
-            self.set_aux(false, false)?;
-            self.set_digits(&bytes, self.level, self.level)
-        } else {
-            let bytes = [(v / 100 % 10) as u8, (v / 10 % 10) as u8, (v % 10) as u8, 0];
-            self.set_aux(false, false)?;
-            self.set_digits(&bytes, 0, self.level)
-        }
+        let masks = [
+            if v >= 100 {
+                digit_mask((v / 100) as u8)
+            } else {
+                0
+            },
+            digit_mask((v / 10 % 10) as u8),
+            digit_mask((v % 10) as u8),
+            0,
+        ];
+        self.set_masks(&masks, true)
     }
 
     /// Позиция воспроизведения MM:SS; для длинных записей — часы и минуты.
@@ -270,7 +292,6 @@ impl Clock {
         let a = a.min(99) as u8;
         let b = b.min(99) as u8;
         let bytes = [(a / 10) % 10, a % 10, (b / 10) % 10, b % 10];
-        self.set_aux(false, false)?;
         self.set_digits(&bytes, self.level, self.level)
     }
 }
@@ -292,17 +313,19 @@ pub fn digit_mask(d: u8) -> u8 {
     DIGITS[(d as usize).min(9)]
 }
 
-/// Индикатор «слушаю»: «СЛУ» и бегущая шкала уровня на четвёртой цифре.
-/// `t` — секунды с начала прослушивания. Буквы собраны из сегментов,
-/// потому что отдельного знака микрофона на панели нет.
-pub fn listening_masks(t: f32) -> [u8; 4] {
-    const S: u8 = 0x6d; // «С» как цифра 5
-    const L: u8 = 0x38; // «Л»
-    const U: u8 = 0x3e; // «У»
-    const LEVEL: [u8; 4] = [0x08, 0x0c, 0x0e, 0x0f];
-    let level = LEVEL[((t / 0.2) as usize) % LEVEL.len()];
-    [S, L, U, level]
+/// Индикатор «слушаю»: «СЛУ» со шкалой входного уровня.
+pub fn listening_masks(level: u8) -> [u8; 4] {
+    const LEVEL: [u8; 5] = [0, 0x08, 0x1c, 0x5c, 0x7f];
+    [0x39, 0x38, 0x3e, LEVEL[usize::from(level.min(4))]]
 }
+
+pub fn speaking_masks(t: f32) -> [u8; 4] {
+    const LEVEL: [u8; 4] = [0x08, 0x40, 0x48, 0x49];
+    let phase = (t / 0.14) as usize;
+    std::array::from_fn(|i| LEVEL[(phase.wrapping_add(i)) % LEVEL.len()])
+}
+
+pub const MUTED_MASKS: [u8; 4] = [0x37, 0x3e, 0x78, 0x79];
 
 /// Один бегущий сегмент по всем четырём цифрам: индикатор «думаю».
 /// `t` — секунды, шаг — 120 мс.
@@ -318,23 +341,10 @@ pub fn spinner_masks(t: f32) -> [u8; 4] {
 pub fn notice_masks(notice: petrovich_core::events::UiNotice, t: f32) -> [u8; 4] {
     use petrovich_core::events::UiNotice;
     match notice {
-        UiNotice::Done => [DIGITS[8]; 4],
-        UiNotice::Stopped => {
-            // Пауза: две «чёрточки» бегут по экрану. Раньше здесь был
-            // статичный кадр, и остановку было не отличить от зависшего
-            // индикатора. Четыре фазы по 220 мс дают заметное движение.
-            let phase = ((t / 0.22) as usize) % 4;
-            let mut out = [0u8; 4];
-            out[phase] = 0x40;
-            out[(phase + 2) % 4] = 0x40;
-            out
-        }
-        UiNotice::Cleared => [DIGITS[0]; 4],
-        UiNotice::Error => [0x79; 4], // «EEEE»
-        UiNotice::Alarm => {
-            let on = if (t % 0.6) < 0.35 { 0x3f } else { 0x24 };
-            [on; 4]
-        }
+        UiNotice::Stopped => [0, 0x40, 0x40, 0],
+        UiNotice::Cleared => [0, 0x39, 0x38, 0x50], // «CLr»
+        UiNotice::Error => [0, 0x79, 0x50, 0x50],   // «Err»
+        UiNotice::Timer => [0, 0x78, 0x54, 0x50],   // «tnr»
         UiNotice::Emotion(e) => emotion_frame(e, t),
         _ => [0; 4],
     }
@@ -400,7 +410,7 @@ pub fn clock_paths(profile: &HardwareProfile, dir: &Path) -> HashMap<String, Pat
             );
         }
     }
-    for c in profile.clock_colon {
+    for c in profile.clock_colon.iter().chain(profile.clock_aux) {
         out.insert(
             (*c).to_owned(),
             dir.join(format!("{prefix}{c}")).join("brightness"),
@@ -447,14 +457,16 @@ mod tests {
     }
 
     #[test]
-    fn timer_shows_minutes_for_long_timers() {
+    fn timer_preserves_seconds_beyond_one_minute() {
         let d = tree();
         let mut c = Clock::open(&MINI2, d.path(), 1.0);
         c.show_timer(65).unwrap();
-        // 65 секунд → 02:00, старшие цифры «0» и «2».
+        // 65 секунд → 01:05.
         assert_eq!(read(&d, "A1"), 255);
-        assert_eq!(read(&d, "A2"), 255);
+        assert_eq!(read(&d, "A2"), 0);
         assert_eq!(read(&d, "B2"), 255);
+        assert_eq!(read(&d, "G4"), 255);
+        assert_eq!(read(&d, "B4"), 0);
     }
 
     #[test]
@@ -473,27 +485,21 @@ mod tests {
         let d = tree();
         let mut c = Clock::open(&MINI2, d.path(), 1.0);
         c.show_volume(55).unwrap();
-        assert_eq!(read(&d, "A1"), 255);
+        assert_eq!(read(&d, "A1"), 0);
+        assert_eq!(read(&d, "B1"), 255);
         assert_eq!(read(&d, "A3"), 255);
         assert_eq!(read(&d, "PLUS1"), 0);
         c.show_volume(100).unwrap();
         assert_eq!(read(&d, "A1"), 0);
-        assert_eq!(read(&d, "B1"), 255);
+        assert_eq!(read(&d, "B2"), 255);
     }
 
     #[test]
-    fn emotion_and_alarm_are_animated() {
+    fn emotion_and_speech_are_animated() {
         let happy = emotion_frame(Emotion::Happy, 0.0);
         assert_ne!(happy, [0; 4]);
         assert_ne!(happy, emotion_frame(Emotion::Happy, 2.2));
-        assert_ne!(
-            notice_masks(petrovich_core::events::UiNotice::Alarm, 0.0),
-            notice_masks(petrovich_core::events::UiNotice::Alarm, 0.5)
-        );
-        assert_eq!(
-            notice_masks(petrovich_core::events::UiNotice::Done, 0.0),
-            [DIGITS[8]; 4]
-        );
+        assert_ne!(speaking_masks(0.0), speaking_masks(0.2));
     }
 
     #[test]
@@ -514,22 +520,30 @@ mod tests {
         assert_eq!(spinner_masks(0.0)[0].count_ones(), 1);
         assert_eq!(spinner_masks(0.84)[1].count_ones(), 1);
         let stopped = notice_masks(petrovich_core::events::UiNotice::Stopped, 0.0);
-        assert_eq!(stopped, [0x40, 0, 0x40, 0]);
-        assert_ne!(
-            stopped,
-            notice_masks(petrovich_core::events::UiNotice::Stopped, 0.25),
-            "кадр паузы должен двигаться"
-        );
+        assert_eq!(stopped, [0, 0x40, 0x40, 0]);
     }
 
     #[test]
     fn listening_indicator_is_visible_and_alive() {
-        let a = listening_masks(0.0);
-        assert_eq!(&a[..3], &[0x6d, 0x38, 0x3e]);
+        let a = listening_masks(0);
+        assert_eq!(&a[..3], &[0x39, 0x38, 0x3e]);
         assert_ne!(a, [0; 4]);
-        assert_ne!(a[3], listening_masks(0.25)[3]);
+        assert_eq!(a[3], 0);
+        assert_ne!(a[3], listening_masks(3)[3]);
         // Шкала уровня не выходит за семь сегментов.
         assert!(a.iter().all(|m| *m & 0x80 == 0));
+    }
+
+    #[test]
+    fn changing_from_weather_clears_the_degree_and_minus_segments() {
+        let d = tree();
+        let mut clock = Clock::open(&MINI2, d.path(), 1.0);
+        clock.show_temperature(-7.0).unwrap();
+        assert_eq!(read(&d, "DEGREE"), 255);
+        assert_eq!(read(&d, "MINUS"), 255);
+        clock.set_masks(&listening_masks(0), false).unwrap();
+        assert_eq!(read(&d, "DEGREE"), 0);
+        assert_eq!(read(&d, "MINUS"), 0);
     }
 
     #[test]

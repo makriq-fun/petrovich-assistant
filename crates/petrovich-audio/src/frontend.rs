@@ -42,7 +42,7 @@ enum PlaybackMsg {
     Drain {
         generation: u64,
         revision: u64,
-        done: Option<oneshot::Sender<()>>,
+        done: Option<oneshot::Sender<Result<()>>>,
     },
 }
 
@@ -54,6 +54,8 @@ struct PlaybackState {
     generation: u64,
     revision: u64,
     end_ms: u64,
+    pending: usize,
+    error: Option<String>,
 }
 
 impl PlaybackState {
@@ -73,7 +75,7 @@ impl PlaybackState {
 /// поколения происходят под одной блокировкой.
 #[derive(Clone)]
 pub struct PlaybackHandle {
-    tx: mpsc::UnboundedSender<PlaybackMsg>,
+    tx: Option<mpsc::UnboundedSender<PlaybackMsg>>,
     state: Arc<Mutex<PlaybackState>>,
     epoch: std::time::Instant,
     scope: Option<u64>,
@@ -82,11 +84,10 @@ pub struct PlaybackHandle {
 impl PlaybackHandle {
     /// Отсоединённый вывод для тестов и диагностики: звук никуда не идёт.
     pub fn detached() -> Self {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        Self::new(tx)
+        Self::new(None)
     }
 
-    fn new(tx: mpsc::UnboundedSender<PlaybackMsg>) -> Self {
+    fn new(tx: Option<mpsc::UnboundedSender<PlaybackMsg>>) -> Self {
         Self {
             tx,
             state: Arc::default(),
@@ -114,8 +115,8 @@ impl PlaybackHandle {
 
     /// Принудительно запускает короткий сигнал, даже если его длина
     /// меньше стартового порога буфера ALSA.
-    pub(crate) fn play_chime(&self, samples: Vec<i16>, rate: u32) {
-        self.enqueue_pcm(samples, rate, true);
+    pub(crate) fn play_chime(&self, samples: Vec<i16>, rate: u32) -> Duration {
+        self.enqueue_pcm(samples, rate, true)
     }
 
     fn enqueue_pcm(&self, samples: Vec<i16>, rate: u32, drain: bool) -> Duration {
@@ -127,14 +128,22 @@ impl PlaybackHandle {
         if self.scope.is_some_and(|g| g != state.generation) {
             return Duration::ZERO;
         }
-        let _ = self.tx.send(PlaybackMsg::Pcm {
-            generation: state.generation,
-            samples,
-            rate,
-        });
+        if let Some(tx) = &self.tx {
+            if tx
+                .send(PlaybackMsg::Pcm {
+                    generation: state.generation,
+                    samples,
+                    rate,
+                })
+                .is_err()
+            {
+                return Duration::ZERO;
+            }
+            state.pending += 1;
+        }
         state.append(self.now_ms(), duration.as_millis() as u64);
-        if drain {
-            let _ = self.tx.send(PlaybackMsg::Drain {
+        if let Some(tx) = self.tx.as_ref().filter(|_| drain) {
+            let _ = tx.send(PlaybackMsg::Drain {
                 generation: state.generation,
                 revision: state.revision,
                 done: None,
@@ -156,12 +165,17 @@ impl PlaybackHandle {
         }
         state.generation = state.generation.wrapping_add(1);
         state.end_ms = 0;
-        let _ = self.tx.send(PlaybackMsg::Stop);
+        state.pending = 0;
+        state.error = None;
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PlaybackMsg::Stop);
+        }
     }
 
     pub fn is_playing(&self) -> bool {
-        let end = self.state.lock().expect("playback state").end_ms;
-        end != 0 && self.now_ms() < end.saturating_add(PLAYBACK_TAIL_MS)
+        let state = self.state.lock().expect("playback state");
+        state.pending > 0
+            || (state.end_ms != 0 && self.now_ms() < state.end_ms.saturating_add(PLAYBACK_TAIL_MS))
     }
 
     pub fn queued_duration(&self) -> Duration {
@@ -173,26 +187,24 @@ impl PlaybackHandle {
     }
 
     /// Ждёт, пока очередь и ALSA-буфер доиграют поставленный ранее звук.
-    pub async fn wait_idle(&self) {
+    pub async fn wait_idle(&self) -> Result<()> {
+        let Some(tx) = &self.tx else {
+            return Ok(());
+        };
         let (done, wait) = oneshot::channel();
         {
             let state = self.state.lock().expect("playback state");
             if self.scope.is_some_and(|g| g != state.generation) {
-                return;
+                return Ok(());
             }
-            if self
-                .tx
-                .send(PlaybackMsg::Drain {
-                    generation: state.generation,
-                    revision: state.revision,
-                    done: Some(done),
-                })
-                .is_err()
-            {
-                return;
-            }
+            tx.send(PlaybackMsg::Drain {
+                generation: state.generation,
+                revision: state.revision,
+                done: Some(done),
+            })
+            .map_err(|_| anyhow::anyhow!("поток вывода ALSA остановлен"))?;
         }
-        let _ = wait.await;
+        wait.await.context("поток вывода ALSA остановлен")?
     }
 
     pub fn generation(&self) -> u64 {
@@ -268,7 +280,7 @@ impl AudioEngine {
             .context("поток захвата")?;
 
         let (playback_tx, mut playback_rx) = mpsc::unbounded_channel::<PlaybackMsg>();
-        let playback_handle = PlaybackHandle::new(playback_tx);
+        let playback_handle = PlaybackHandle::new(Some(playback_tx));
         let state = Arc::clone(&playback_handle.state);
         let playback_rate = cfg.playback_rate;
         let mut playback_pcm = playback;
@@ -287,18 +299,31 @@ impl AudioEngine {
                             revision,
                             done,
                         } => {
-                            if g == state.lock().expect("playback state").generation {
-                                if let Err(e) = playback_pcm.drain() {
+                            let mut result = Ok(());
+                            let cancelled =
+                                || g != state.lock().expect("playback state").generation;
+                            if !cancelled() {
+                                if let Err(e) = playback_pcm.drain(cancelled) {
                                     tracing::warn!("вывод ALSA: {e:#}");
+                                    playback_pcm.stop();
+                                    result = Err(e);
                                 }
                                 resampler = None;
-                                state
-                                    .lock()
-                                    .expect("playback state")
-                                    .finish_drain(g, revision);
+                                let mut state = state.lock().expect("playback state");
+                                state.finish_drain(g, revision);
+                                if g == state.generation {
+                                    if let Err(e) = &result {
+                                        state.error.get_or_insert_with(|| format!("{e:#}"));
+                                    }
+                                    if done.is_some() {
+                                        if let Some(error) = state.error.take() {
+                                            result = Err(anyhow::anyhow!("{error}"));
+                                        }
+                                    }
+                                }
                             }
                             if let Some(done) = done {
-                                let _ = done.send(());
+                                let _ = done.send(result);
                             }
                         }
                         PlaybackMsg::Pcm {
@@ -328,14 +353,23 @@ impl AudioEngine {
                             }
                             // Проверяем отмену и внутри длинного сетевого чанка.
                             let block = (playback_rate as usize / 50).max(1) * 2;
+                            let mut error = None;
                             for samples in stereo.chunks(block) {
                                 if g != state.lock().expect("playback state").generation {
                                     break;
                                 }
                                 if let Err(e) = playback_pcm.write(samples) {
                                     tracing::warn!("вывод ALSA: {e:#}");
+                                    error = Some(format!("{e:#}"));
                                     thread::sleep(Duration::from_millis(100));
                                     break;
+                                }
+                            }
+                            let mut state = state.lock().expect("playback state");
+                            if g == state.generation {
+                                state.pending -= 1;
+                                if let Some(error) = error {
+                                    state.error.get_or_insert(error);
                                 }
                             }
                         }
@@ -670,7 +704,7 @@ mod tests {
     #[test]
     fn cancelled_source_cannot_queue_or_stop_new_audio() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let playback = PlaybackHandle::new(tx);
+        let playback = PlaybackHandle::new(Some(tx));
         let old = playback.for_current_generation();
         playback.stop();
         assert_eq!(old.play_pcm(vec![1], 24_000), Duration::ZERO);
@@ -690,7 +724,7 @@ mod tests {
     #[test]
     fn short_chime_drains_without_waiting_for_more_pcm() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let playback = PlaybackHandle::new(tx);
+        let playback = PlaybackHandle::new(Some(tx));
         playback.play_chime(vec![1; 240], 24_000);
         assert!(matches!(rx.try_recv().unwrap(), PlaybackMsg::Pcm { .. }));
         assert!(matches!(

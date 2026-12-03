@@ -7,8 +7,8 @@
 //! только access token, есть резервный поиск Tavily по ссылкам open.spotify.com.
 //! librespot умеет проигрывать контекст, но не искать.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -17,45 +17,34 @@ use librespot::core::authentication::Credentials;
 use librespot::core::cache::Cache;
 use librespot::core::config::SessionConfig;
 use librespot::core::session::Session;
-use librespot::playback::audio_backend::{Open, Sink, SinkError};
-use librespot::playback::config::{AudioFormat, Bitrate, PlayerConfig};
+use librespot::playback::audio_backend::{Sink, SinkError};
+use librespot::playback::config::{Bitrate, PlayerConfig};
 use librespot::playback::decoder::AudioPacket;
-use librespot::playback::mixer::{self, Mixer, MixerConfig};
+use librespot::playback::mixer::{self, MixerConfig};
 use librespot::playback::player::{Player, PlayerEvent};
 use petrovich_audio::alsa::Pcm;
+use petrovich_audio::volume::MediaGain;
 use petrovich_core::config::{Secrets, SpotifyConfig};
 use petrovich_core::ports::MusicControl;
 
 use crate::music::DeferredMusic;
 
-/// librespot создаёт sink через свободную функцию без захвата, поэтому
-/// имя ALSA-устройства хранится в глобальной ячейке, установленной при
-/// старте. Она пишется один раз до создания плеера.
-static SPOTIFY_PCM: OnceLock<String> = OnceLock::new();
-
-/// Насколько тише играет музыка, пока ассистент слушает или говорит.
-/// Полный ноль раньше оставлял пользователя в тишине и навсегда сбивал
-/// громкость при вложенных приглушениях; 20% слышно, но не мешает STT.
-const DUCK_PERCENT: u32 = 20;
-
-fn ducked_volume(saved: u16) -> u16 {
-    if saved == 0 {
-        return 0;
-    }
-    ((u32::from(saved) * DUCK_PERCENT / 100) as u16).max(1)
-}
-
 struct PetrovichSink {
     pcm: Option<Pcm>,
+    duck_depth: Arc<Mutex<u32>>,
+    gain: MediaGain,
 }
 
-impl Open for PetrovichSink {
-    fn open(_device: Option<String>, _format: AudioFormat) -> Self {
-        let name = SPOTIFY_PCM.get().map(String::as_str).unwrap_or("default");
+impl PetrovichSink {
+    fn new(name: &str, duck_depth: Arc<Mutex<u32>>) -> Self {
         let pcm = Pcm::open(None, name, 44_100, 2, 20, false)
             .map_err(|e| tracing::warn!("spotify: ALSA {name}: {e:#}"))
             .ok();
-        Self { pcm }
+        Self {
+            pcm,
+            duck_depth,
+            gain: MediaGain::new(44_100),
+        }
     }
 }
 
@@ -81,7 +70,11 @@ impl Sink for PetrovichSink {
         };
         match packet {
             AudioPacket::Samples(samples) => {
-                let pcm16 = converter.f64_to_s16(&samples);
+                let mut pcm16 = converter.f64_to_s16(&samples);
+                self.gain.apply_stereo(
+                    &mut pcm16,
+                    *self.duck_depth.lock().unwrap_or_else(|e| e.into_inner()) > 0,
+                );
                 pcm.write(&pcm16)
                     .map_err(|e| SinkError::OnWrite(format!("{e:#}")))
             }
@@ -101,6 +94,7 @@ struct PlaybackState {
     position_ms: u64,
     duration_ms: u64,
     playing: bool,
+    play_request_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -503,13 +497,11 @@ pub struct Spotify {
     spirc: Arc<Spirc>,
     state: Arc<Mutex<PlaybackState>>,
     api: Api,
-    mixer: Arc<dyn Mixer>,
     /// Канонический пользователь сессии: нужен для `spotify:user:<id>:collection`.
     username: String,
     queue: Mutex<Vec<Item>>,
-    saved_volume: AtomicU16,
-    /// Глубина приглушения: демон глушит музыку на время слушания,
-    /// ход диалога — на время речи. Возвращаем громкость только на нуле.
+    /// Приглушение действует только в PCM, до ALSA. Уровень Spotify Connect
+    /// принадлежит пользователю и не перезаписывается после ответа.
     duck_depth: Arc<Mutex<u32>>,
     saved: Arc<Mutex<Option<SavedSession>>>,
     saved_path: Option<std::path::PathBuf>,
@@ -535,9 +527,6 @@ impl Spotify {
     ) -> Result<Option<Arc<Self>>> {
         let token = secrets.get(&cfg.access_token_env).unwrap_or("");
         let password = secrets.get(&cfg.password_env).unwrap_or("");
-        if SPOTIFY_PCM.get().is_none() {
-            let _ = SPOTIFY_PCM.set(playback_pcm);
-        }
         let cache_dir = cfg.cache_dir.clone().unwrap_or_default();
         // /data на колонке — около 90 МБ. Два релиза и резервные копии
         // занимают больше половины, поэтому кэш ограничен 8 МБ: этого
@@ -596,9 +585,14 @@ impl Spotify {
             position_update_interval: Some(Duration::from_secs(1)),
             ..PlayerConfig::default()
         };
-        let player = Player::new(player_cfg, session.clone(), mixer.get_soft_volume(), || {
-            Box::new(PetrovichSink::open(None, AudioFormat::S16))
-        });
+        let duck_depth = Arc::new(Mutex::new(0));
+        let sink_duck = duck_depth.clone();
+        let player = Player::new(
+            player_cfg,
+            session.clone(),
+            mixer.get_soft_volume(),
+            move || Box::new(PetrovichSink::new(&playback_pcm, sink_duck)),
+        );
         // `ConnectConfig` по умолчанию стартует с 50% (`u16::MAX / 2`), а TTS
         // идёт в ALSA напрямую. Из-за этого музыка звучала заметно тише речи.
         // Громкость колонки должен задавать только ALSA, поэтому softmixer
@@ -640,11 +634,9 @@ impl Spotify {
             spirc: spirc.clone(),
             state: state.clone(),
             api,
-            mixer: mixer.clone(),
             username,
             queue: Mutex::new(Vec::new()),
-            saved_volume: AtomicU16::new(mixer.volume()),
-            duck_depth: Arc::new(Mutex::new(0)),
+            duck_depth,
             saved: Arc::new(Mutex::new(saved)),
             saved_path,
             dead: AtomicBool::new(false),
@@ -668,19 +660,30 @@ impl Spotify {
                         st.position_ms = 0;
                         persist = true;
                     }
-                    PlayerEvent::Playing { position_ms, .. }
-                    | PlayerEvent::PositionChanged { position_ms, .. }
+                    PlayerEvent::Playing {
+                        position_ms,
+                        play_request_id,
+                        ..
+                    } => {
+                        st.position_ms = u64::from(position_ms);
+                        st.play_request_id = Some(play_request_id);
+                        st.playing = true;
+                    }
+                    PlayerEvent::PositionChanged { position_ms, .. }
                     | PlayerEvent::PositionCorrection { position_ms, .. }
                     | PlayerEvent::Seeked { position_ms, .. } => {
                         st.position_ms = u64::from(position_ms);
-                        st.playing = true;
                     }
                     PlayerEvent::Paused { position_ms, .. } => {
                         st.position_ms = u64::from(position_ms);
                         st.playing = false;
                         persist = true;
                     }
-                    PlayerEvent::Stopped { .. } | PlayerEvent::EndOfTrack { .. } => {
+                    PlayerEvent::Stopped { .. }
+                    | PlayerEvent::EndOfTrack { .. }
+                    | PlayerEvent::Loading { .. }
+                    | PlayerEvent::Unavailable { .. }
+                    | PlayerEvent::SessionDisconnected { .. } => {
                         st.playing = false;
                     }
                     _ => {}
@@ -720,7 +723,6 @@ impl Spotify {
         // (после перезапуска демона, простоя или передачи на телефон).
         // Активация идёт в той же очереди команд, поэтому Load выполнится
         // уже на активном устройстве.
-        self.clear_duck();
         self.spirc.activate().map_err(|e| self.spirc_err(e))?;
         self.spirc.load(req).map_err(|e| self.spirc_err(e))?;
         self.spirc.play().map_err(|e| self.spirc_err(e))?;
@@ -738,7 +740,7 @@ impl Spotify {
     async fn wait_started(&self, before: &PlaybackState) -> Result<()> {
         for _ in 0..50 {
             let st = self.state();
-            if st.uri != before.uri || (st.playing && !before.playing) {
+            if st.playing && (!before.playing || st.play_request_id != before.play_request_id) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -748,18 +750,6 @@ impl Spotify {
 
     fn state(&self) -> PlaybackState {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Снять приглушение целиком: запуск музыки сам по себе означает, что её
-    /// должно быть слышно, кто бы её ни приглушил до этого.
-    fn clear_duck(&self) {
-        let mut depth = self.duck_depth.lock().unwrap_or_else(|e| e.into_inner());
-        if *depth == 0 {
-            return;
-        }
-        *depth = 0;
-        let v = self.saved_volume.load(Ordering::Relaxed);
-        self.mixer.set_volume(v);
     }
 
     /// Ошибка команды Spirc. «channel closed» означает, что задача Connect
@@ -787,7 +777,6 @@ impl MusicControl for Spotify {
                 "Spotify: нет выбранного трека. Скажите название, исполнителя или «включи сохранённое»."
             )));
         }
-        self.clear_duck();
         self.spirc.activate().map_err(|e| self.spirc_err(e))?;
         self.spirc.play().map_err(|e| self.spirc_err(e))
     }
@@ -802,7 +791,6 @@ impl MusicControl for Spotify {
         if before.playing {
             return Ok(());
         }
-        self.clear_duck();
         self.spirc.activate().map_err(|e| self.spirc_err(e))?;
         self.spirc.play().map_err(|e| self.spirc_err(e))?;
         self.wait_started(&before).await.map_err(core_err)
@@ -981,24 +969,12 @@ impl MusicControl for Spotify {
 
     fn duck(&self) {
         let mut depth = self.duck_depth.lock().unwrap_or_else(|e| e.into_inner());
-        if *depth == 0 {
-            let saved = self.mixer.volume();
-            self.saved_volume.store(saved, Ordering::Relaxed);
-            self.mixer.set_volume(ducked_volume(saved));
-        }
-        *depth += 1;
+        *depth = depth.saturating_add(1);
     }
 
     fn unduck(&self) {
         let mut depth = self.duck_depth.lock().unwrap_or_else(|e| e.into_inner());
-        if *depth == 0 {
-            return;
-        }
-        *depth -= 1;
-        if *depth == 0 {
-            let v = self.saved_volume.load(Ordering::Relaxed);
-            self.mixer.set_volume(v);
-        }
+        *depth = depth.saturating_sub(1);
     }
 
     fn position(&self) -> petrovich_core::Result<Option<(u64, u64)>> {
@@ -1198,14 +1174,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duck_keeps_music_audible_instead_of_muting_it() {
-        assert_eq!(ducked_volume(0), 0);
-        assert_eq!(ducked_volume(10), 2);
-        assert_eq!(ducked_volume(50), 10);
-        assert_eq!(ducked_volume(u16::MAX), u16::MAX / 5);
-    }
-
-    #[test]
     fn builds_liked_collection_uri() {
         let item = liked_item("31hensidfy3hxflkgpjduzuztiey").unwrap();
         assert_eq!(
@@ -1279,6 +1247,7 @@ mod tests {
             position_ms: 123_000,
             duration_ms: 600_000,
             playing: true,
+            play_request_id: None,
         };
         let saved = Mutex::new(None);
         save_snapshot(&st, &saved, &Some(path.clone()));

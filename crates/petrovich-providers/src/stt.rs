@@ -20,6 +20,7 @@ use crate::http::{
 
 #[async_trait]
 pub trait Stt: Send + Sync {
+    /// Пустая строка означает, что сервис отработал, но речи не распознано.
     async fn transcribe(&self, wav: Vec<u8>) -> Result<String>;
 }
 
@@ -103,11 +104,7 @@ impl Stt for FishStt {
                         .get("text")
                         .and_then(|t| t.as_str())
                         .ok_or_else(|| anyhow::anyhow!("Fish STT: нет text"))?;
-                    let cleaned = strip_speaker_markers(raw);
-                    if cleaned.is_empty() {
-                        bail!("Fish STT: пустой текст");
-                    }
-                    return Ok(cleaned);
+                    return Ok(strip_speaker_markers(raw));
                 }
                 Ok(Ok(resp)) if retryable(resp.status()) && attempt < self.retries => {
                     let status = resp.status();
@@ -239,9 +236,6 @@ impl Stt for OpenAiStt {
                         .ok_or_else(|| anyhow::anyhow!("STT: в ответе нет text"))?
                         .trim()
                         .to_owned();
-                    if text.is_empty() {
-                        bail!("STT: пустой текст");
-                    }
                     return Ok(text);
                 }
                 Ok(Ok(resp)) if retryable(resp.status()) && attempt < self.retries => {
@@ -360,9 +354,6 @@ impl Stt for ChatAudioStt {
                         .trim_matches(|c| c == '"' || c == '«' || c == '»')
                         .trim()
                         .to_owned();
-                    if text.is_empty() {
-                        bail!("STT: пустой текст");
-                    }
                     return Ok(text);
                 }
                 Ok(Ok(resp)) if retryable(resp.status()) && attempt < self.retries => {
@@ -489,9 +480,6 @@ impl Stt for CommandStt {
         } else {
             raw
         };
-        if text.trim().is_empty() {
-            bail!("STT: пустой текст");
-        }
         Ok(text.trim().to_owned())
     }
 }
@@ -557,6 +545,18 @@ mod tests {
         };
         let s = OpenAiStt::new(&cfg, &Secrets::default()).unwrap();
         assert_eq!(s.transcribe(vec![0; 64]).await.unwrap(), "включи свет");
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_transcript_is_a_successful_recognition() {
+        let (url, handle) = serve_once(200, "application/json", r#"{"text":"  "}"#).await;
+        let cfg = SttConfig {
+            base_url: url,
+            ..SttConfig::default()
+        };
+        let stt = OpenAiStt::new(&cfg, &Secrets::default()).unwrap();
+        assert_eq!(stt.transcribe(vec![0; 64]).await.unwrap(), "");
         handle.await.unwrap();
     }
 }

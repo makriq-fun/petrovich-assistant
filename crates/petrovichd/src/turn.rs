@@ -9,7 +9,6 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use petrovich_core::chat::{ChatMessage, FunctionCall, LlmEvent, Role, ToolCall, ToolDefinition};
-use petrovich_core::events::UiEvent;
 use petrovich_core::text::SentenceChunker;
 use petrovich_core::wav;
 use petrovich_providers::llm::OpenAiLlm;
@@ -31,7 +30,7 @@ pub struct TurnContext {
     pub tts_cache: TtsCache,
     pub tools: ToolContext,
     pub playback: PlaybackHandle,
-    pub ui: UnboundedSender<UiEvent>,
+    pub speech_started: Option<(u64, UnboundedSender<u64>)>,
     pub max_tool_rounds: u8,
     /// Отмена текущего поручения: ставится демоном при бардж-ине, кнопке и
     /// слове «стоп». Проверяется между раундами и вызовами инструментов.
@@ -42,8 +41,13 @@ pub struct TurnOutcome {
     pub messages: Vec<ChatMessage>,
     pub spoken: String,
     pub control: Option<ControlAction>,
-    /// STT не расслышал речь. Демон может предложить повторить фразу.
-    pub not_heard: bool,
+    pub no_request: Option<NoRequest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoRequest {
+    WakeOnly,
+    Unclear,
 }
 
 /// Отменяет оставшиеся инструменты при разрушении хода.
@@ -73,7 +77,11 @@ pub async fn run_turn(
             messages: Vec::new(),
             spoken: String::new(),
             control: None,
-            not_heard: true,
+            no_request: Some(if !heard.trim().is_empty() && text.is_empty() {
+                NoRequest::WakeOnly
+            } else {
+                NoRequest::Unclear
+            }),
         });
     }
     tracing::debug!("запрос: {text}");
@@ -83,7 +91,7 @@ pub async fn run_turn(
             messages: Vec::new(),
             spoken: String::new(),
             control: Some(ControlAction::StopSpeaking),
-            not_heard: false,
+            no_request: None,
         });
     }
     if is_repeat_phrase(&text) {
@@ -92,7 +100,7 @@ pub async fn run_turn(
             messages: Vec::new(),
             spoken: String::new(),
             control: Some(ControlAction::RepeatLast),
-            not_heard: false,
+            no_request: None,
         });
     }
     if ctx.cancelled.load(Ordering::Acquire) {
@@ -259,13 +267,16 @@ pub async fn run_turn(
         new_messages.push(ChatMessage::assistant(text));
     }
     if speech.started {
-        ctx.playback.wait_idle().await;
+        ctx.playback
+            .wait_idle()
+            .await
+            .context("воспроизведение ответа")?;
     }
     Ok(TurnOutcome {
         messages: new_messages,
         spoken: answer.spoken,
         control,
-        not_heard: false,
+        no_request: None,
     })
 }
 
@@ -497,18 +508,19 @@ pub async fn speak_text(ctx: &TurnContext, text: &str) -> Result<()> {
     chunker.push(text, &mut sentences);
     sentences.extend(chunker.flush());
     let mut speech = Speech::new(ctx);
-    speech.duck = Some(ctx.tools.duck_music());
     speech
         .play(futures_util::stream::iter(sentences), true)
         .await?;
-    ctx.playback.wait_idle().await;
+    ctx.playback
+        .wait_idle()
+        .await
+        .context("воспроизведение объявления")?;
     Ok(())
 }
 
 struct Speech<'a> {
     ctx: &'a TurnContext,
     started: bool,
-    duck: Option<petrovich_tools::MusicDuck>,
 }
 
 impl<'a> Speech<'a> {
@@ -516,7 +528,6 @@ impl<'a> Speech<'a> {
         Self {
             ctx,
             started: false,
-            duck: None,
         }
     }
 
@@ -531,15 +542,14 @@ impl<'a> Speech<'a> {
         tokio::pin!(sentences);
         let mut pending = prepare_next(ctx, sentences.next(), cache).await?;
         while let Some((sentence, audio, capture)) = pending {
-            self.duck.get_or_insert_with(|| ctx.tools.duck_music());
             let (cached, prepared) = tokio::try_join!(
                 queue_speech(ctx, audio, capture, &mut self.started),
-                prepare_next(ctx, sentences.next(), cache),
+                async { Ok(prepare_next(ctx, sentences.next(), cache).await) },
             )?;
             if let Some(cached) = cached {
                 ctx.tts_cache.put(&sentence, cached).await;
             }
-            pending = prepared;
+            pending = prepared?;
         }
         Ok(())
     }
@@ -603,9 +613,14 @@ async fn queue_speech(
                 tokio::time::sleep(delay).await;
             }
             let pcm = samples.by_ref().take(block).collect();
-            if !ctx.playback.play_pcm(pcm, sample_rate).is_zero() && !*started {
+            if ctx.playback.play_pcm(pcm, sample_rate).is_zero() {
+                bail!("воспроизведение TTS: очередь ALSA закрыта");
+            }
+            if !*started {
                 *started = true;
-                let _ = ctx.ui.send(UiEvent::SpeechStarted);
+                if let Some((generation, tx)) = &ctx.speech_started {
+                    let _ = tx.send(*generation);
+                }
             }
         }
     }
@@ -1238,7 +1253,7 @@ pub(crate) mod integration_tests {
             tts_cache: crate::tts_cache::TtsCache::default(),
             tools,
             playback: PlaybackHandle::detached(),
-            ui,
+            speech_started: None,
             max_tool_rounds: 2,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -1264,13 +1279,15 @@ pub(crate) mod integration_tests {
     #[tokio::test]
     async fn speak_text_caches_phrase() {
         let mut c = ctx("http://127.0.0.1:1".into());
-        let (ui, _rx) = mpsc::unbounded_channel();
-        c.ui = ui;
+        let (started, mut starts) = mpsc::unbounded_channel();
+        c.speech_started = Some((7, started));
         let calls = Arc::new(AtomicUsize::new(0));
         c.tts = Arc::new(CountingTts {
             calls: calls.clone(),
         });
         speak_text(&c, "Таймер сработал.").await.unwrap();
+        assert_eq!(starts.try_recv().unwrap(), 7);
+        assert!(starts.try_recv().is_err());
         speak_text(&c, "Таймер сработал.").await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(c.tts_cache.len().await, 1);

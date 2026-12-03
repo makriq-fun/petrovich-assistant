@@ -117,6 +117,7 @@ impl LinearResampler {
             if !self.started {
                 self.prev = x;
                 self.started = true;
+                self.frac = self.step;
                 out.push(x.round() as i16);
                 continue;
             }

@@ -3,6 +3,7 @@
 //! спад и длинный release, чтобы сигналы не резали слух.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::frontend::PlaybackHandle;
 use petrovich_core::errors::Result;
@@ -21,23 +22,33 @@ impl LocalChime {
         Self { playback, volume }
     }
 
+    pub fn for_current_generation(&self) -> Self {
+        Self {
+            playback: self.playback.for_current_generation(),
+            volume: self.volume.clone(),
+        }
+    }
+
     fn gain(&self) -> f32 {
-        let percent = self
-            .volume
-            .cached_percent()
-            .or_else(|| self.volume.get().ok().map(|v| v.percent))
-            .unwrap_or(100)
-            .clamp(1, 100);
+        let percent = self.volume.cached_percent().unwrap_or(100).clamp(1, 100);
         volume_gain(percent)
+    }
+
+    pub fn play_timed(&self, sound: ChimeSound) -> Result<Duration> {
+        let samples = apply_gain(samples(sound), self.gain());
+        let duration = self.playback.play_chime(samples, RATE);
+        if duration.is_zero() {
+            return Err(petrovich_core::Error::Hardware(
+                "очередь звуков ALSA закрыта".into(),
+            ));
+        }
+        Ok(duration)
     }
 }
 
 impl Chime for LocalChime {
     fn play(&self, sound: ChimeSound) -> Result<()> {
-        let gain = self.gain();
-        let samples = apply_gain(samples(sound), gain);
-        self.playback.play_chime(samples, RATE);
-        Ok(())
+        self.play_timed(sound).map(|_| ())
     }
 }
 
@@ -45,12 +56,10 @@ impl Chime for LocalChime {
 /// наложение с TTS не срезали вершины в щелчок.
 const PEAK_CEILING: f32 = 0.92;
 
-/// Тихая колонка не должна «съедать» служебный сигнал: до +12 дБ цифровой
-/// компенсации при низком Master. Выше 70% усиления нет, поэтому сигнал не
-/// становится громче речи на нормальной громкости.
+/// Компенсация тихого Master ограничена примерно 6 дБ.
 pub fn volume_gain(percent: i32) -> f32 {
     let percent = percent.clamp(1, 100) as f32;
-    (100.0 / percent).sqrt().clamp(1.0, 4.0)
+    (55.0 / percent).sqrt().clamp(1.0, 2.0)
 }
 
 /// Усиливает сигнал, но не даёт вершине выйти за [`PEAK_CEILING`].
@@ -85,28 +94,16 @@ type Note = (f32, u32, f32, f32);
 pub fn samples(sound: ChimeSound) -> Vec<i16> {
     let seq: &[Note] = match sound {
         // Короткое подтверждение активации, поверх которого можно говорить.
-        ChimeSound::Listening => &[(523.25, 95, 0.40, 2.8)],
-        // Перестали слушать: три нисходящие ноты, заметно медленнее
-        // «готово» — по контуру понятно, что диалог закрылся.
-        ChimeSound::ListeningEnd => &[
-            (329.63, 180, 0.45, 1.8),
-            (293.66, 180, 0.43, 1.9),
-            (246.94, 300, 0.42, 2.0),
-        ],
-        // «Услышал»: один короткий низкий «ток», а не два писка. Он
-        // подтверждает захват фразы, но не перебивает размышление.
-        ChimeSound::Heard => &[(329.63, 110, 0.40, 3.2)],
-        // Ответ закончен: две ноты вниз, короче и выше закрытия слушания.
-        // 300 мс: сигнал успевает прозвучать до начала follow-up, а не
-        // превращается в «речь», которую VAD потом принимает за команду.
-        ChimeSound::Done => &[(523.25, 120, 0.52, 2.2), (392.0, 180, 0.48, 2.4)],
-        // Остановка: низкий двойной удар.
-        ChimeSound::Stopped => &[(246.94, 150, 0.52, 2.5), (196.0, 260, 0.48, 2.7)],
+        ChimeSound::Listening => &[(587.33, 38, 0.32, 1.3), (880.0, 70, 0.36, 1.6)],
+        ChimeSound::ListeningEnd => &[(659.25, 48, 0.28, 1.6), (440.0, 86, 0.31, 1.9)],
+        ChimeSound::Heard => &[(659.25, 62, 0.28, 1.5)],
+        ChimeSound::Done => &[(659.25, 68, 0.31, 1.6), (783.99, 100, 0.32, 1.8)],
+        ChimeSound::Stopped => &[(392.0, 105, 0.42, 2.0)],
         // Громкость: один очень короткий тик, а не мелодия. Выше — вверх,
         // ниже — вниз; так шаг слышно на любом уровне и не путается с
         // сигналами активации/ответа.
-        ChimeSound::VolumeUp => &[(1_046.5, 38, 0.72, 1.6)],
-        ChimeSound::VolumeDown => &[(523.25, 38, 0.72, 1.6)],
+        ChimeSound::VolumeUp => &[(783.99, 46, 0.34, 1.6)],
+        ChimeSound::VolumeDown => &[(523.25, 46, 0.34, 1.6)],
         // Очистка: восходящее арпеджио E-G-C, без верхней октавы.
         ChimeSound::Cleared => &[
             (329.63, 110, 0.48, 2.4),
@@ -115,7 +112,7 @@ pub fn samples(sound: ChimeSound) -> Vec<i16> {
         ],
         // Ошибка: низкие ноты с малым секундным трением. Не «пищит»,
         // но на слух сразу отличается от рабочего сигнала.
-        ChimeSound::Error => &[(196.0, 240, 0.60, 1.8), (185.0, 380, 0.56, 2.0)],
+        ChimeSound::Error => &[(466.16, 86, 0.39, 1.5), (311.13, 144, 0.43, 1.8)],
         ChimeSound::Timer => &[
             (440.0, 170, 0.50, 1.9),
             (554.37, 170, 0.50, 1.9),
@@ -195,8 +192,8 @@ pub fn tone(hz: f32, ms: u32, amp: f32, decay: f32) -> Vec<i16> {
     if n == 0 {
         return Vec::new();
     }
-    let attack = ((RATE as f32 * 0.012) as usize).min(n / 3).max(1);
-    let release = ((RATE as f32 * 0.100) as usize).min(n / 2).max(1);
+    let attack = samples_for(8).min(n / 3).max(1);
+    let release = samples_for(55).min(n / 2).max(1);
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let up = smoothstep(i as f32 / attack as f32);
@@ -247,7 +244,7 @@ mod tests {
         assert!((volume_gain(100) - 1.0).abs() < 0.001);
         assert!(volume_gain(25) > volume_gain(60));
         assert!(volume_gain(25) <= 4.0);
-        assert!(volume_gain(7) > 3.0);
+        assert_eq!(volume_gain(7), 2.0);
         let scaled = apply_gain(vec![20_000, -20_000], 2.0);
         let peak = scaled.iter().map(|v| v.unsigned_abs()).max().unwrap();
         let ceiling = (PEAK_CEILING * f32::from(i16::MAX)).ceil() as u16;
@@ -292,7 +289,7 @@ mod tests {
             assert_eq!(*v.last().unwrap(), 0);
             let peak = v.iter().map(|v| v.unsigned_abs()).max().unwrap();
             assert!(
-                (8_000..=24_000).contains(&peak),
+                (5_000..=24_000).contains(&peak),
                 "сигнал {s:?} должен быть слышимым, но не клипповать: {peak}"
             );
             for other in &sounds[i + 1..] {

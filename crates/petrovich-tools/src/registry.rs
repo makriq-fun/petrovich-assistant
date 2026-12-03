@@ -64,6 +64,7 @@ pub struct ToolContext {
     ui: mpsc::UnboundedSender<UiEvent>,
     cfg: ToolsConfig,
     volume_step: i32,
+    volume_chimes: bool,
 }
 
 impl ToolContext {
@@ -96,6 +97,7 @@ impl ToolContext {
             ui,
             cfg,
             volume_step: volume_step.clamp(1, 50),
+            volume_chimes: true,
         }
     }
 
@@ -136,15 +138,6 @@ impl ToolContext {
         self
     }
 
-    /// Приглушает музыку на время речи. Возвращённый guard вернёт громкость
-    /// при разрушении, в том числе при ошибке или отмене хода.
-    pub fn duck_music(&self) -> MusicDuck {
-        if let Some(music) = &self.music {
-            music.duck();
-        }
-        MusicDuck(self.music.clone())
-    }
-
     pub fn with_memory(mut self, memory: SharedMemory) -> Self {
         self.memory = Some(memory);
         self
@@ -169,22 +162,14 @@ impl ToolContext {
         }
     }
 
-    /// Отправляет на экран факт начала воспроизведения. Точную позицию
-    /// присылает плеер отдельными событиями; здесь важен сам факт и название.
-    fn media_event(&self, text: String) {
-        let title = text
-            .trim_start_matches("Включаю:")
-            .trim_start_matches("Продолжаю:")
-            .trim()
-            .chars()
-            .take(80)
-            .collect::<String>();
-        let _ = self.ui.send(UiEvent::Playback {
-            playing: true,
-            title,
-            position_s: 0,
-            duration_s: 0,
-        });
+    pub fn with_volume_chimes(mut self, enabled: bool) -> Self {
+        self.volume_chimes = enabled;
+        self
+    }
+
+    pub fn with_chime(mut self, chime: Arc<dyn Chime>) -> Self {
+        self.chime = chime;
+        self
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {
@@ -659,18 +644,9 @@ impl ToolContext {
                                 "alarm: repeat должен содержать дни недели (пн, вт, ср, чт, пт, сб, вс)"
                             );
                         }
-                        let now = Local::now();
-                        let mut target = now
-                            .date_naive()
-                            .and_hms_opt(hour, minute, 0)
-                            .ok_or_else(|| anyhow::anyhow!("alarm: неверное время"))?;
-                        if target <= now.naive_local() {
-                            target += chrono::Duration::days(1);
-                        }
-                        let seconds = (target - now.naive_local()).num_seconds().max(1) as u64;
                         let id = self
                             .alarms
-                            .add(seconds, hour, minute, label.clone(), repeat.clone())
+                            .schedule(hour, minute, label.clone(), repeat.clone())
                             .await;
                         let repeat_text = crate::timers::weekdays_label(&repeat);
                         Ok(ToolResult::text(format!(
@@ -725,7 +701,7 @@ impl ToolContext {
                 };
                 if let Some(before) = before {
                     let _ = self.ui.send(UiEvent::Volume(status.percent));
-                    if status.percent != before {
+                    if self.volume_chimes && status.percent != before {
                         let sound = if status.percent > before {
                             ChimeSound::VolumeUp
                         } else {
@@ -759,12 +735,10 @@ impl ToolContext {
                         match args.get("query").and_then(Value::as_str) {
                             Some(q) if is_liked_query(q) => {
                                 let text = music.liked().await?;
-                                self.media_event(text.clone());
                                 Ok(ToolResult::text(text))
                             }
                             Some(q) if !q.trim().is_empty() => {
                                 let text = music.play_search(q.trim()).await?;
-                                self.media_event(text.clone());
                                 Ok(ToolResult::text(text))
                             }
                             _ => {
@@ -775,7 +749,6 @@ impl ToolContext {
                                         "Продолжаю.".to_owned()
                                     }
                                 };
-                                self.media_event(text.clone());
                                 Ok(ToolResult::text(text))
                             }
                         }
@@ -783,7 +756,6 @@ impl ToolContext {
                     "liked" => {
                         self.switch_to_music();
                         let text = music.liked().await?;
-                        self.media_event(text.clone());
                         Ok(ToolResult::text(text))
                     }
                     "resume" => {
@@ -809,7 +781,7 @@ impl ToolContext {
                             .get("seconds")
                             .and_then(Value::as_i64)
                             .ok_or_else(|| anyhow::anyhow!("music: для seek нужны seconds"))?;
-                        music.seek_by(seconds * 1000)?;
+                        music.seek_by(seconds.saturating_mul(1000))?;
                         Ok(ToolResult::text(format!("Перемотал на {seconds} с.")))
                     }
                     "seek_to" => {
@@ -817,7 +789,7 @@ impl ToolContext {
                             .get("seconds")
                             .and_then(Value::as_u64)
                             .ok_or_else(|| anyhow::anyhow!("music: для seek_to нужны seconds"))?;
-                        music.seek_to(seconds * 1000)?;
+                        music.seek_to(seconds.saturating_mul(1000))?;
                         Ok(ToolResult::text(format!("Позиция {seconds} с.")))
                     }
                     "queue" => {
@@ -846,7 +818,6 @@ impl ToolContext {
                     "continue" => {
                         self.switch_to_music();
                         let text = music.resume_saved().await?;
-                        self.media_event(text.clone());
                         Ok(ToolResult::text(text))
                     }
                     _ => bail!("music: неизвестное действие {action}"),
@@ -871,7 +842,6 @@ impl ToolContext {
                             .ok_or_else(|| anyhow::anyhow!("youtube: для play нужен query"))?;
                         self.switch_to_video();
                         let text = yt.play(query).await?;
-                        self.media_event(text.clone());
                         Ok(ToolResult::text(text))
                     }
                     "search" => {
@@ -973,7 +943,6 @@ impl ToolContext {
                     }
                     "stop" => {
                         yt.stop()?;
-                        let _ = self.ui.send(UiEvent::PlaybackStopped);
                         Ok(ToolResult::text("Остановлено."))
                     }
                     "status" => Ok(ToolResult::text(yt.status()?)),
@@ -982,7 +951,7 @@ impl ToolContext {
                             .get("seconds")
                             .and_then(Value::as_i64)
                             .ok_or_else(|| anyhow::anyhow!("youtube: для seek нужны seconds"))?;
-                        yt.seek_by(seconds * 1000)?;
+                        yt.seek_by(seconds.saturating_mul(1000))?;
                         Ok(ToolResult::text(format!("Перемотал на {seconds} с.")))
                     }
                     "seek_to" => {
@@ -990,7 +959,7 @@ impl ToolContext {
                             .get("seconds")
                             .and_then(Value::as_u64)
                             .ok_or_else(|| anyhow::anyhow!("youtube: для seek_to нужны seconds"))?;
-                        yt.seek_to(seconds * 1000)?;
+                        yt.seek_to(seconds.saturating_mul(1000))?;
                         Ok(ToolResult::text(format!("Позиция {seconds} с.")))
                     }
                     "queue" => {
@@ -1015,7 +984,6 @@ impl ToolContext {
                     "continue" => {
                         self.switch_to_video();
                         let text = yt.resume_saved().await?;
-                        self.media_event(text.clone());
                         Ok(ToolResult::text(text))
                     }
                     _ => bail!("youtube: неизвестное действие {action}"),
@@ -1255,17 +1223,6 @@ fn parse_hhmm(text: &str) -> Result<(u32, u32)> {
     let t = NaiveTime::parse_from_str(text.trim(), "%H:%M")
         .map_err(|_| anyhow::anyhow!("alarm: ожидается HH:MM"))?;
     Ok((t.hour(), t.minute()))
-}
-
-/// Возвращает музыке исходную громкость при выходе из области речи.
-pub struct MusicDuck(Option<Arc<dyn MusicControl>>);
-
-impl Drop for MusicDuck {
-    fn drop(&mut self) {
-        if let Some(music) = &self.0 {
-            music.unduck();
-        }
-    }
 }
 
 #[cfg(test)]

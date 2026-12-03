@@ -151,21 +151,23 @@ pub fn start_buttons(device: Option<&str>, action_key: u16, tx: UnboundedSender<
 }
 
 /// Опрашивает GPIO мута (активный низкий уровень) и сообщает изменения.
-pub fn start_mute(gpio: Option<u32>, tx: UnboundedSender<ButtonEvent>) {
-    let Some(gpio) = gpio else {
-        return;
-    };
+fn read_mute(path: &std::path::Path) -> Option<bool> {
+    match std::fs::read_to_string(path).ok()?.trim() {
+        "0" => Some(true),
+        "1" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn start_mute(gpio: Option<u32>, tx: UnboundedSender<ButtonEvent>) -> Option<bool> {
+    let path = PathBuf::from(format!("/sys/class/gpio/gpio{}/value", gpio?));
+    let initial = read_mute(&path);
     thread::Builder::new()
         .name("petrovich-mute".into())
         .spawn(move || {
-            let path = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}/value"));
-            let mut last: Option<bool> = None;
-            loop {
-                let muted = match std::fs::read_to_string(&path) {
-                    Ok(v) => Some(v.trim() == "0"),
-                    Err(_) => None,
-                };
-                if let Some(m) = muted {
+            let mut last = initial;
+            while !tx.is_closed() {
+                if let Some(m) = read_mute(&path) {
                     if last != Some(m) {
                         last = Some(m);
                         if tx.send(ButtonEvent::Mute(m)).is_err() {
@@ -177,6 +179,7 @@ pub fn start_mute(gpio: Option<u32>, tx: UnboundedSender<ButtonEvent>) {
             }
         })
         .ok();
+    initial
 }
 
 fn accept_action(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {

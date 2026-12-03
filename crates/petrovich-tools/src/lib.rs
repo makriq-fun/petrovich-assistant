@@ -16,7 +16,7 @@ mod testutil;
 pub use bluetooth::{Bluetooth, BluetoothAction};
 pub use computer::{magic_packet, Computer, ComputerAction};
 pub use nightscout::Nightscout;
-pub use registry::{ControlAction, MusicDuck, ToolContext, ToolResult};
+pub use registry::{ControlAction, ToolContext, ToolResult};
 pub use smart_home::SmartHome;
 pub use timers::{AlarmFired, AlarmInfo, AlarmManager, TimerFired, TimerInfo, TimerManager};
 pub use weather::Weather;

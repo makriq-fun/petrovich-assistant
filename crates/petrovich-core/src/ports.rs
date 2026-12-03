@@ -14,6 +14,11 @@ pub trait VolumeControl: Send + Sync {
     fn get(&self) -> Result<VolumeStatus>;
     fn set_percent(&self, percent: i32) -> Result<VolumeStatus>;
     fn step(&self, delta: i32) -> Result<VolumeStatus>;
+    fn step_with_change(&self, delta: i32) -> Result<(VolumeStatus, bool)> {
+        let before = self.get()?.percent;
+        let after = self.step(delta)?;
+        Ok((after, before != after.percent))
+    }
     /// Последняя известная громкость без обращения к оборудованию.
     /// Служебные звуки не должны запускать `amixer` на каждый сигнал:
     /// на слабой колонке это заметная задержка в обработке звука.
