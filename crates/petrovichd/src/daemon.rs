@@ -1271,6 +1271,9 @@ impl App {
         } else {
             self.duck_for_listening();
             self.enter_listening(true, false);
+            if self.dialog.state_chimes {
+                self.play_feedback(ChimeSound::Done);
+            }
         }
     }
 
@@ -2031,6 +2034,22 @@ mod deadline_tests {
             app.announcement.as_ref().unwrap().alert,
             Some(UiAlert::Timer)
         );
+    }
+
+    #[tokio::test]
+    async fn follow_up_chime_respects_state_setting() {
+        let mut app = test_app();
+        let before = tokio::time::Instant::now();
+        app.listen_after_answer();
+        assert_eq!(app.mode, Mode::Listening);
+        assert!(app.command_ignore_until > before);
+
+        let mut silent = test_app();
+        silent.dialog.state_chimes = false;
+        let before = silent.command_ignore_until;
+        silent.listen_after_answer();
+        assert_eq!(silent.mode, Mode::Listening);
+        assert_eq!(silent.command_ignore_until, before);
     }
 
     #[tokio::test]

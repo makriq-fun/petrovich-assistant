@@ -688,6 +688,19 @@ def install(args) -> int:
         raise InstallError("нет артефактов petrovichd/petrovichctl; соберите: scripts/build.sh")
     # Новый релиз + временные копии при загрузке + backup.
     need = (artifact.stat().st_size + ctl.stat().st_size) // 1024 + 8192
+    if info.data_free_kb and info.data_free_kb < need and info.installed and not args.dry_run:
+        # При нехватке места оставляем работающий релиз для отката.
+        t.script(
+            "set -eu\n"
+            f"D={DEVICE_ROOT}\n"
+            'cur=$(readlink -f "$D/current")\n'
+            '[ -x "$cur/petrovichd" ] || exit 1\n'
+            'for r in "$D"/releases/*; do\n'
+            '  [ -d "$r" ] || continue\n'
+            '  [ "$(readlink -f "$r")" = "$cur" ] || rm -rf "$r"\n'
+            'done\n'
+        )
+        info = require_device(t, allow_unknown=args.allow_unknown_model)
     if info.data_free_kb and info.data_free_kb < need:
         raise InstallError(
             f"мало места на /data: {info.data_free_kb} КиБ, нужно ~{need} КиБ"
