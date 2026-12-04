@@ -49,6 +49,12 @@ pub struct LoginSummary {
     pub warning: Option<String>,
 }
 
+/// Итог сверки каталога с облаком: всего устройств и имена появившихся.
+pub struct RefreshSummary {
+    pub devices: usize,
+    pub added: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -159,7 +165,9 @@ impl SmartHome {
         match client.fetch_devices().await {
             Ok(mut devices) => {
                 store.save_session(client.session())?;
-                merge_discovery(&store, &mut devices);
+                if let Ok(previous) = store.load_devices() {
+                    merge_discovery(&previous, &mut devices);
+                }
                 let devices_len = devices.len();
                 let allowed = devices
                     .iter()
@@ -192,8 +200,9 @@ impl SmartHome {
     }
 
     /// Перечитывает ключи и комнаты из облака. Локальные IP/версии
-    /// сохраняются, чтобы не сканировать сеть заново.
-    pub async fn refresh_cloud(&self) -> Result<usize> {
+    /// сохраняются, чтобы не сканировать сеть заново. Здесь же появляются
+    /// устройства, добавленные в приложении Tuya после входа.
+    pub async fn refresh_cloud(&self) -> Result<RefreshSummary> {
         let session = self
             .inner
             .store
@@ -203,15 +212,23 @@ impl SmartHome {
             CloudClient::new(session, self.inner.cfg.cloud_timeout_ms, &self.inner.proxy)?;
         let mut devices = client.fetch_devices().await?;
         self.inner.store.save_session(client.session())?;
-        merge_discovery(&self.inner.store, &mut devices);
-        let count = devices.len();
-        self.inner.store.save_devices(&devices)?;
-        *self
+        // Сверяемся с живым каталогом, а не с файлом: фоновый поиск мог
+        // записать свежий IP, пока шёл облачный запрос.
+        let mut guard = self
             .inner
             .records
             .write()
-            .map_err(|_| anyhow::anyhow!("каталог повреждён"))? = devices;
-        Ok(count)
+            .map_err(|_| anyhow::anyhow!("каталог повреждён"))?;
+        merge_discovery(&guard, &mut devices);
+        self.inner.store.save_devices(&devices)?;
+        let added = new_names(&guard, &devices);
+        *guard = devices;
+        let total = guard.len();
+        drop(guard);
+        Ok(RefreshSummary {
+            devices: total,
+            added,
+        })
     }
 
     /// Определение инструмента. В описании только имена и комнаты, без
@@ -919,6 +936,41 @@ impl SmartHome {
         });
     }
 
+    /// Фоновое обновление каталога из облака: устройство, добавленное в
+    /// приложении Tuya, появляется без ручного `refresh` и перезапуска.
+    /// Новым записям фоновый поиск назначит адрес на ближайшем проходе.
+    /// Интервал — `cloud_refresh_s`; 0 выключает задачу.
+    pub fn spawn_cloud_refresh(self: &Arc<Self>) {
+        let interval = self.inner.cfg.cloud_refresh_s;
+        if interval == 0 {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval.max(300)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let home = SmartHome {
+                    inner: inner.clone(),
+                };
+                match home.refresh_cloud().await {
+                    Ok(summary) if !summary.added.is_empty() => {
+                        tracing::info!("умный дом: новые устройства: {}", summary.added.join(", "));
+                    }
+                    Ok(summary) => tracing::debug!(
+                        "умный дом: каталог сверен с облаком, устройств {}",
+                        summary.devices
+                    ),
+                    Err(e) => tracing::warn!("умный дом: не удалось обновить каталог: {e}"),
+                }
+            }
+        });
+    }
+
     /// Принудительный поиск всех разрешённых устройств без IP/версии.
     pub async fn discover_missing(&self) -> usize {
         let missing: Vec<DeviceRecord> = self
@@ -947,13 +999,12 @@ impl SmartHome {
     }
 }
 
-fn merge_discovery(store: &store::Store, devices: &mut [DeviceRecord]) {
-    let Ok(old) = store.load_devices() else {
-        return;
-    };
-    let old: BTreeMap<String, DeviceRecord> = old.into_iter().map(|r| (r.id.clone(), r)).collect();
+/// Переносит в свежий облачный каталог то, что найдено локально: адрес,
+/// версию протокола и время последнего ответа.
+fn merge_discovery(old: &[DeviceRecord], devices: &mut [DeviceRecord]) {
+    let old: BTreeMap<&str, &DeviceRecord> = old.iter().map(|r| (r.id.as_str(), r)).collect();
     for device in devices {
-        if let Some(previous) = old.get(&device.id) {
+        if let Some(previous) = old.get(device.id.as_str()) {
             device.ip = previous.ip.clone().or(device.ip.take());
             device.version = previous.version.or(device.version.take());
             device.device22 = previous.device22;
@@ -963,6 +1014,19 @@ fn merge_discovery(store: &store::Store, devices: &mut [DeviceRecord]) {
             }
         }
     }
+}
+
+/// Имена устройств, которых не было в прежнем каталоге. Скрытые политикой
+/// не называются, чтобы журнал не выдавал лишнего.
+fn new_names(old: &[DeviceRecord], devices: &[DeviceRecord]) -> Vec<String> {
+    let mut names: Vec<String> = devices
+        .iter()
+        .filter(|d| is_visible(d) && !old.iter().any(|o| o.id == d.id))
+        .map(catalog::display_name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn policies_for(records: &[DeviceRecord]) -> Vec<CategoryPolicy> {
@@ -1524,5 +1588,45 @@ mod tests {
         let (ok, text) = verify(&changes, &state);
         assert!(!ok);
         assert!(text.contains("10%"));
+    }
+
+    #[test]
+    fn cloud_refresh_keeps_local_ip_and_lists_new_devices() {
+        let mut known = record("dj", "Спальня");
+        known.id = "lamp".into();
+        known.ip = Some("192.168.3.10".into());
+        known.version = Some(ProtocolVersion::V35);
+        known.last_seen = 42;
+        // Облако отдаёт устройство без адреса и версии протокола.
+        let mut fresh = record("dj", "Спальня");
+        fresh.id = "lamp".into();
+        fresh.ip = None;
+        fresh.version = None;
+        fresh.last_seen = 0;
+        let mut strip = record("dd", "Кухня");
+        strip.id = "strip".into();
+        strip.name = "Лента".into();
+        strip.ip = None;
+        strip.version = None;
+        let mut devices = vec![fresh, strip];
+        merge_discovery(std::slice::from_ref(&known), &mut devices);
+        assert_eq!(devices[0].ip.as_deref(), Some("192.168.3.10"));
+        assert_eq!(devices[0].version, Some(ProtocolVersion::V35));
+        assert_eq!(devices[0].last_seen, 42);
+        assert_eq!(devices[1].ip, None);
+        assert_eq!(
+            new_names(std::slice::from_ref(&known), &devices),
+            vec!["Лента (Кухня)".to_owned()]
+        );
+    }
+
+    #[test]
+    fn cloud_refresh_does_not_announce_hidden_devices() {
+        let known = record("dj", "Спальня");
+        let mut lock = record("ms", "Прихожая");
+        lock.id = "lock".into();
+        lock.name = "Замок".into();
+        let devices = vec![record("dj", "Спальня"), lock];
+        assert!(new_names(std::slice::from_ref(&known), &devices).is_empty());
     }
 }

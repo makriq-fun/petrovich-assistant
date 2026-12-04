@@ -194,7 +194,8 @@ tail -f /data/petrovich/log/petrovichd.log
 Сахар — Nightscout v1: `nightscout_url` и, при необходимости,
 `nightscout_token_env`.
 Умный дом Tuya: один раз `petrovichctl smart-home login`, затем локальное
-управление; настройки и ограничения — [docs/smart-home.md](docs/smart-home.md).
+управление; новые устройства подхватываются из облака раз в `cloud_refresh_s`.
+Настройки и ограничения — [docs/smart-home.md](docs/smart-home.md).
 
 ## Индикация
 

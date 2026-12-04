@@ -1249,6 +1249,11 @@ pub struct SmartHomeConfig {
     /// Период фонового поиска пропавших устройств; 0 — только по требованию.
     #[serde(default = "default_smart_home_scan_interval_s")]
     pub scan_interval_s: u64,
+    /// Период фоновой проверки облака на новые устройства; 0 — только
+    /// вручную через `petrovichctl smart-home refresh`. Меньше 300 с не
+    /// применяется.
+    #[serde(default = "default_smart_home_cloud_refresh_s")]
+    pub cloud_refresh_s: u64,
     /// Тайм-аут одного TCP/DNS-действия с устройством.
     #[serde(default = "default_smart_home_timeout_ms")]
     pub timeout_ms: u64,
@@ -1284,6 +1289,7 @@ impl Default for SmartHomeConfig {
         Self {
             scan_subnet: String::new(),
             scan_interval_s: default_smart_home_scan_interval_s(),
+            cloud_refresh_s: default_smart_home_cloud_refresh_s(),
             timeout_ms: default_smart_home_timeout_ms(),
             cloud_timeout_ms: default_smart_home_cloud_timeout_ms(),
             max_scan_hosts: default_smart_home_max_scan_hosts(),
@@ -1299,6 +1305,9 @@ impl Default for SmartHomeConfig {
 
 fn default_smart_home_scan_interval_s() -> u64 {
     300
+}
+fn default_smart_home_cloud_refresh_s() -> u64 {
+    3_600
 }
 fn default_smart_home_timeout_ms() -> u64 {
     3_000

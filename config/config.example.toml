@@ -216,6 +216,9 @@ youtube_proxy = ""
 # scan_subnet = "192.168.3.0/24"
 # Период фонового поиска пропавших устройств; 0 — только по требованию.
 # scan_interval_s = 300
+# Период проверки облака на новые устройства; 0 — только вручную
+# (`petrovichctl smart-home refresh`). Меньше 300 с не применяется.
+# cloud_refresh_s = 3600
 # timeout_ms = 3000
 # cloud_timeout_ms = 20000
 # max_scan_hosts = 254

@@ -485,6 +485,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         {
             Ok(home) => {
                 let home = Arc::new(home);
+                home.spawn_cloud_refresh();
                 home.spawn_discovery();
                 tracing::info!("умный дом Tuya: локальное управление готово");
                 tools = tools.with_smart_home(home);

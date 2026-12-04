@@ -241,8 +241,11 @@ async fn smart_home(loaded: &petrovich_core::LoadedConfig, cmd: SmartHomeCmd) ->
         }
         SmartHomeCmd::Refresh => {
             let home = SmartHome::open(cfg.clone(), state_dir, proxy).await?;
-            let count = home.refresh_cloud().await?;
-            println!("Обновлено устройств: {count}.");
+            let summary = home.refresh_cloud().await?;
+            println!("Обновлено устройств: {}.", summary.devices);
+            if !summary.added.is_empty() {
+                println!("Новые: {}.", summary.added.join(", "));
+            }
         }
         SmartHomeCmd::Devices => {
             let home = SmartHome::open(cfg.clone(), state_dir, proxy).await?;
