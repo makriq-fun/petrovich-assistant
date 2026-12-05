@@ -114,6 +114,7 @@ impl MusicControl for CommandMusic {
 /// Музыкальный backend, который появляется позже. Spotify поднимается в фоне:
 /// прокси (hysteria2) может стартовать медленнее демона. До готовности
 /// инструмент `music` остаётся в списке и отвечает причиной, а не исчезает.
+#[cfg_attr(not(feature = "spotify"), allow(dead_code))]
 pub struct DeferredMusic {
     inner: Mutex<MusicSlot>,
     hint: &'static str,

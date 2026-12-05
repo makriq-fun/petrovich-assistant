@@ -254,6 +254,22 @@ pub fn select(
     let group = group_of(&target_norm);
     let explicit_all = is_all(&target_norm);
 
+    if target_norm.is_empty() && room_norm.is_none() && mode == SelectMode::Control {
+        if let Some(default_name) = config
+            .default_device
+            .as_deref()
+            .map(normalize)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(found) = find_named_candidate(records, &candidates, &default_name) {
+                return Ok(Selection {
+                    indices: vec![found],
+                    clarification: None,
+                });
+            }
+        }
+    }
+
     if target_norm.is_empty() || explicit_all {
         let indices = match group {
             Some(g) => {
@@ -317,11 +333,29 @@ pub fn select(
         }
         if !group_matches.is_empty() {
             // «лампа» без комнаты при нескольких лампах — это не «все лампы»:
-            // просим уточнить, кроме явного «весь свет»/«все лампы».
+            // сначала проверяем устройство по умолчанию для категории/дома,
+            // затем единственное онлайн-устройство, и только иначе просим уточнить.
             let plural = is_plural(&target_norm) || explicit_all;
             if group_matches.len() == 1 || plural {
                 return Ok(Selection {
                     indices: group_matches,
+                    clarification: None,
+                });
+            }
+            if let Some(default_idx) = default_for_group(records, &group_matches, g, config) {
+                return Ok(Selection {
+                    indices: vec![default_idx],
+                    clarification: None,
+                });
+            }
+            let online: Vec<usize> = group_matches
+                .iter()
+                .copied()
+                .filter(|i| records[*i].online)
+                .collect();
+            if online.len() == 1 {
+                return Ok(Selection {
+                    indices: online,
                     clarification: None,
                 });
             }
@@ -387,6 +421,69 @@ pub fn select(
     })
 }
 
+fn default_for_group(
+    records: &[DeviceRecord],
+    group_matches: &[usize],
+    group: Group,
+    config: &SmartHomeConfig,
+) -> Option<usize> {
+    let keys: &[&str] = match group {
+        Group::Light => &["light", "свет", "лампа", "освещение"],
+        Group::Plug => &["plug", "розетка"],
+        Group::Switch => &["switch", "выключатель"],
+        Group::Climate => &["climate", "климат"],
+        Group::Cover => &["cover", "шторы"],
+        Group::Sensor => &["sensor", "датчик"],
+    };
+    for (k, v) in &config.default_by_category {
+        let kn = normalize(k);
+        if keys.iter().any(|&key| kn == key) {
+            let vn = normalize(v);
+            if let Some(idx) = find_named_candidate(records, group_matches, &vn) {
+                return Some(idx);
+            }
+        }
+    }
+    if let Some(default_name) = config
+        .default_device
+        .as_deref()
+        .map(normalize)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(idx) = find_named_candidate(records, group_matches, &default_name) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn find_named_candidate(
+    records: &[DeviceRecord],
+    candidates: &[usize],
+    target_norm: &str,
+) -> Option<usize> {
+    if target_norm.is_empty() {
+        return None;
+    }
+    let exact: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|i| normalize(&records[*i].name) == target_norm)
+        .collect();
+    if exact.len() == 1 {
+        return Some(exact[0]);
+    }
+    let fuzzy: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|i| name_matches(&records[*i].name, target_norm))
+        .collect();
+    if fuzzy.len() == 1 {
+        return Some(fuzzy[0]);
+    }
+    None
+}
+
 fn apply_alias(target: &str, aliases: &BTreeMap<String, String>) -> String {
     if target.is_empty() {
         return String::new();
@@ -394,6 +491,16 @@ fn apply_alias(target: &str, aliases: &BTreeMap<String, String>) -> String {
     for (from, to) in aliases {
         if normalize(from) == target {
             return normalize(to);
+        }
+    }
+    // Падежная форма псевдонима: «лампа» совпадает с «лампу», «лампе», «лампочку».
+    let target_words = words(target);
+    if !target_words.is_empty() {
+        for (from, to) in aliases {
+            let from_words = words(from);
+            if !from_words.is_empty() && from_words == target_words {
+                return normalize(to);
+            }
         }
     }
     target.to_owned()
@@ -643,5 +750,23 @@ mod tests {
         assert_eq!(stem("гостиной"), "гостин");
         assert_eq!(stem("гостиная"), "гостин");
         let _: Option<DeviceKind> = None;
+    }
+
+    #[test]
+    fn default_device_and_inflected_alias_resolve_lamp_without_clarification() {
+        let (mut r, p, mut c) = setup();
+        r[0].name = "A61".into();
+        // Псевдоним в именительном падеже должен сработать и на «лампу».
+        c.aliases.insert("лампа".into(), "A61".into());
+        let s = select(&r, &p, &c, Some("лампу"), None, SelectMode::Control).unwrap();
+        assert_eq!(s.indices, vec![0]);
+        assert!(s.clarification.is_none());
+
+        // Без псевдонима, но с default_device = "A61" — тоже выбирает A61.
+        c.aliases.clear();
+        c.default_device = Some("A61".into());
+        let s = select(&r, &p, &c, Some("лампа"), None, SelectMode::Control).unwrap();
+        assert_eq!(s.indices, vec![0]);
+        assert!(s.clarification.is_none());
     }
 }

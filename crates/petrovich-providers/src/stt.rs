@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use petrovich_core::config::{SttConfig, SttProvider};
+use petrovich_core::config::{SttAudioFormat, SttConfig, SttProvider};
 use petrovich_core::Secrets;
 use reqwest::multipart::{Form, Part};
 use tokio::io::AsyncWriteExt;
@@ -22,6 +22,11 @@ use crate::http::{
 pub trait Stt: Send + Sync {
     /// Пустая строка означает, что сервис отработал, но речи не распознано.
     async fn transcribe(&self, wav: Vec<u8>) -> Result<String>;
+
+    /// Предпочитаемый формат аудио (WAV или сжатый FLAC).
+    fn audio_format(&self) -> SttAudioFormat {
+        SttAudioFormat::Wav
+    }
 }
 
 pub fn from_config(cfg: &SttConfig, secrets: &Secrets) -> Result<Box<dyn Stt>> {
@@ -44,6 +49,7 @@ pub struct FishStt {
     key: Option<String>,
     retries: u8,
     timeout: Duration,
+    format: SttAudioFormat,
 }
 
 impl FishStt {
@@ -59,21 +65,27 @@ impl FishStt {
                 .map(str::to_owned),
             retries: cfg.retries,
             timeout: Duration::from_millis(cfg.timeout_ms),
+            format: cfg.format,
         })
     }
 }
 
 #[async_trait]
 impl Stt for FishStt {
+    fn audio_format(&self) -> SttAudioFormat {
+        self.format
+    }
+
     async fn transcribe(&self, wav: Vec<u8>) -> Result<String> {
         ensure_audio(&wav)?;
+        let (fname, mime) = audio_part_meta(&wav);
         let mut attempt = 0u8;
         loop {
             let mut retry_hint = None;
             let part = Part::bytes(wav.clone())
-                .file_name("audio.wav")
-                .mime_str("audio/wav")
-                .context("multipart WAV")?;
+                .file_name(fname)
+                .mime_str(mime)
+                .context("multipart audio")?;
             let mut form = Form::new()
                 .part("audio", part)
                 .text("ignore_timestamps", "true")
@@ -136,13 +148,27 @@ impl Stt for FishStt {
     }
 }
 
-/// Минимальный WAV: заголовок и хотя бы один 16-битный сэмпл. Пустое аудио
-/// незачем отправлять в сеть или во внешнюю команду.
-fn ensure_audio(wav: &[u8]) -> Result<()> {
-    if wav.len() < 46 {
+/// Минимальное аудио: заголовок WAV (46 байт) или FLAC-поток (> 42 байт).
+/// Пустое аудио незачем отправлять в сеть или во внешнюю команду.
+fn ensure_audio(audio: &[u8]) -> Result<()> {
+    if audio.starts_with(b"fLaC") {
+        if audio.len() <= 42 {
+            bail!("STT: пустое аудио");
+        }
+        return Ok(());
+    }
+    if audio.len() < 46 {
         bail!("STT: пустое аудио");
     }
     Ok(())
+}
+
+fn audio_part_meta(audio: &[u8]) -> (&'static str, &'static str) {
+    if audio.starts_with(b"fLaC") {
+        ("audio.flac", "audio/flac")
+    } else {
+        ("audio.wav", "audio/wav")
+    }
 }
 
 fn strip_speaker_markers(text: &str) -> String {
@@ -170,6 +196,7 @@ pub struct OpenAiStt {
     key: Option<String>,
     retries: u8,
     timeout: Duration,
+    format: SttAudioFormat,
 }
 
 impl OpenAiStt {
@@ -186,21 +213,27 @@ impl OpenAiStt {
                 .map(str::to_owned),
             retries: cfg.retries,
             timeout: Duration::from_millis(cfg.timeout_ms),
+            format: cfg.format,
         })
     }
 }
 
 #[async_trait]
 impl Stt for OpenAiStt {
+    fn audio_format(&self) -> SttAudioFormat {
+        self.format
+    }
+
     async fn transcribe(&self, wav: Vec<u8>) -> Result<String> {
         ensure_audio(&wav)?;
+        let (fname, mime) = audio_part_meta(&wav);
         let mut attempt = 0u8;
         loop {
             let mut retry_hint = None;
             let part = Part::bytes(wav.clone())
-                .file_name("audio.wav")
-                .mime_str("audio/wav")
-                .context("multipart WAV")?;
+                .file_name(fname)
+                .mime_str(mime)
+                .context("multipart audio")?;
             let mut form = Form::new()
                 .part("file", part)
                 .text("model", self.model.clone())

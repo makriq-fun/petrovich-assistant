@@ -19,6 +19,9 @@ pid_file = "/run/petrovichd.pid"
 secrets_file = "/data/petrovich/secrets.env"
 # Для устройств без zoneinfo: "MSK-3"; иначе "Europe/Moscow".
 timezone = "Europe/Moscow"
+# Unix-сокет локального управления (`petrovichctl live/say/ask/reload`).
+# По умолчанию — /run/petrovichd.sock.
+# control_socket = "/run/petrovichd.sock"
 
 [audio]
 capture_pcm = "default"
@@ -63,6 +66,10 @@ enabled = true
 model = "/system/vendor/quasar/spotter_models/command"
 
 [vad]
+# energy (по умолчанию) или tflite (например Silero VAD при наличии tflite_model).
+mode = "energy"
+# tflite_model = "/data/petrovich/models/silero_vad.tflite"
+tflite_threshold = 0.5
 min_speech_ms = 300
 silence_ms = 1000
 short_silence_ms = 700
@@ -76,6 +83,8 @@ absolute_db = -62.0
 # кричать. 0 dB выключает послабление.
 activation_boost_db = 6.0
 activation_boost_ms = 10000
+# Запас порога в пассивном окне follow-up (дБ), чтобы фон не вызывал лишних ответов.
+follow_up_margin_bonus_db = 2.5
 
 [dialog]
 follow_up_ms = 5000
@@ -91,18 +100,22 @@ wake_chime = true
 state_chimes = true
 response_timeout_ms = 180000
 max_tool_rounds = 20
+# Быстрый локальный роутер для частых команд (время, громкость, простой таймер, лампа) без LLM.
+local_intents = true
+# Открывать ли follow-up после выполнения законченной команды (лампа, таймер, громкость).
+follow_up_after_command = false
 
 [memory]
 # Долговременная память: факты, которые ассистент сохраняет инструментом
 # remember и помнит после сброса диалога и перезапуска. Файл создаётся с
-# правами 0600.
+# правами 0600. Поддерживает закреплённые факты (pinned).
 enabled = true
 # Пусто — <daemon.state_dir>/memory.json.
 # path = "/data/petrovich/state/memory.json"
 max_entries = 200
-max_chars = 8000
+max_chars = 12000
 # Сколько символов памяти добавлять в системный промпт.
-prompt_chars = 2000
+prompt_chars = 3000
 
 [stt]
 # openai, fish или command
@@ -114,6 +127,8 @@ language = "ru"
 # Словарь-подсказка для Whisper: имена и команды, которые звучат каждый
 # день. Без неё модель пишет «Петмович» и «Рэки». Пусто — без подсказки.
 prompt = "Петрович, включи музыку, поставь таймер, будильник, какая погода, громкость, следующий трек, пауза, стоп, Spotify, YouTube."
+# Формат аудио для отправки в STT: "wav" или "flac" (сжатие без потерь).
+format = "wav"
 timeout_ms = 30000
 retries = 2
 # Дополнительный корневой сертификат для self-hosted HTTPS (PEM).
@@ -129,6 +144,11 @@ api_key_env = "PETROVICH_LLM_API_KEY"
 # Дополнительные ключи того же провайдера: при 429/401 ключи перебираются
 # до перехода на fallback_models.
 api_key_envs = []
+# Резервные провайдеры с собственным base_url и ключом (если основной упал):
+# [[llm.fallbacks]]
+# base_url = "https://openrouter.ai/api/v1"
+# model = "openai/gpt-4o-mini"
+# api_key_env = "OPENROUTER_API_KEY"
 temperature = 0.4
 max_tokens = 2000
 # Для потокового ответа это тайм-аут ожидания очередного фрагмента, а не
@@ -160,6 +180,15 @@ max_bytes = 16777216
 # tls_ca_file = "/data/petrovich/certs/ca.pem"
 # Пусто — общий [network] proxy.
 proxy = ""
+# LRU-кэш коротких фраз (в памяти и на диске для мгновенных/офлайн ответов).
+cache_max_entries = 64
+cache_disk_max_bytes = 8388608
+# Запасной провайдер TTS (например, локальная команда или другой сервис):
+# [tts.fallback]
+# provider = "command"
+# command = ["espeak-ng", "-v", "ru", "--stdout"]
+# format = "wav"
+# sample_rate = 22050
 
 [tools]
 enabled = ["time", "timer", "alarm", "volume", "music", "youtube", "web_search", "emotion", "web_fetch", "weather", "sugar", "computer", "bluetooth", "smart_home", "remember", "forget", "reset_dialog", "stop"]
@@ -228,11 +257,16 @@ youtube_proxy = ""
 # Прокси только для облачных запросов Tuya; пусто — общий [network],
 # "direct" — без прокси (если общий прокси не пропускает Tuya).
 # proxy = ""
+# Основное устройство по умолчанию (для «включи лампу» без уточнений):
+# default_device = "A61"
+# [tools.smart_home.default_by_category]
+# light = "A61"
 # Псевдонимы комнат и устройств для голосовых команд.
 # [tools.smart_home.room_aliases]
 # зал = "Гостиная"
 # [tools.smart_home.aliases]
-# торшер = "Торшер у дивана"
+# лампа = "A61"
+# свет = "A61"
 
 [modules]
 # Отключённый модуль не инициализируется и не запускает фоновые задачи.
@@ -248,6 +282,13 @@ byedpi = true
 # Tuya: QR-вход один раз, затем локальное управление. false полностью
 # отключает инструмент и фоновый поиск.
 smart_home = true
+# Встроенная веб-панель диагностики, памяти и озвучки (выключена по умолчанию).
+web_ui = false
+
+[web_ui]
+bind = "127.0.0.1:8080"
+# Для внешнего адреса (например "0.0.0.0:8080") обязателен токен в secrets.env.
+token_env = "PETROVICH_WEB_TOKEN"
 
 [spotify]
 device_name = "Петрович"
@@ -304,6 +345,10 @@ auto_brightness = true
 light_sensor = ""
 # Минимальная доля яркости в темноте.
 night_brightness = 0.15
+# Порог длинного удержания центральной кнопки (вызов ассистента), мс.
+long_press_ms = 550
+# Окно распознавания свайпа по трём сенсорным кнопкам (влево/вправо), мс.
+swipe_window_ms = 900
 
 [privacy]
 check_yandex_connections = true

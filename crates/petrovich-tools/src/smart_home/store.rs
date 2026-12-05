@@ -4,15 +4,29 @@
 //! атомарная: временный файл, fsync, rename. Содержимое никогда не пишется
 //! в журнал.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use super::cloud::Session;
 use super::model::DeviceRecord;
+
+/// Пользовательские псевдонимы и устройство по умолчанию, заданные голосом
+/// или через `petrovichctl smart-home alias/default`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Preferences {
+    #[serde(default)]
+    pub default_device: Option<String>,
+    #[serde(default)]
+    pub default_by_category: BTreeMap<String, String>,
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -36,6 +50,10 @@ impl Store {
         self.dir.join("devices.json")
     }
 
+    fn preferences_path(&self) -> PathBuf {
+        self.dir.join("preferences.json")
+    }
+
     pub fn load_session(&self) -> Result<Option<Session>> {
         read_private_json(&self.session_path())
     }
@@ -52,6 +70,15 @@ impl Store {
     pub fn save_devices(&self, devices: &[DeviceRecord]) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(devices).context("сериализация устройств Tuya")?;
         write_private(&self.devices_path(), &bytes)
+    }
+
+    pub fn load_preferences(&self) -> Result<Preferences> {
+        Ok(read_private_json::<Preferences>(&self.preferences_path())?.unwrap_or_default())
+    }
+
+    pub fn save_preferences(&self, prefs: &Preferences) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(prefs).context("сериализация настроек Tuya")?;
+        write_private(&self.preferences_path(), &bytes)
     }
 
     pub fn clear(&self) -> Result<()> {

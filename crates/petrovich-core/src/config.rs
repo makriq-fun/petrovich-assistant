@@ -55,6 +55,36 @@ pub struct Config {
     pub privacy: PrivacyConfig,
     #[serde(default)]
     pub network: NetworkConfig,
+    #[serde(default)]
+    pub web_ui: WebUiConfig,
+}
+
+/// Встроенный веб-интерфейс управления и диагностики в LAN. Выключен по умолчанию.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebUiConfig {
+    /// Адрес прослушивания: "127.0.0.1:8080" или "0.0.0.0:8080".
+    #[serde(default = "default_web_ui_bind")]
+    pub bind: String,
+    /// Переменная secrets.env с токеном доступа; обязательна для не-loopback bind.
+    #[serde(default = "default_web_ui_token_env")]
+    pub token_env: String,
+}
+
+impl Default for WebUiConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_web_ui_bind(),
+            token_env: default_web_ui_token_env(),
+        }
+    }
+}
+
+fn default_web_ui_bind() -> String {
+    "127.0.0.1:8080".into()
+}
+fn default_web_ui_token_env() -> String {
+    "PETROVICH_WEB_TOKEN".into()
 }
 
 /// Общие сетевые настройки. `proxy` — прокси по умолчанию для всех сетевых
@@ -96,6 +126,12 @@ impl Config {
             &mut self.tools.smart_home.proxy,
         ] {
             *field = expand_secrets(field, secrets, path)?;
+        }
+        for fb in &mut self.llm.fallbacks {
+            fb.proxy = expand_secrets(&fb.proxy, secrets, path)?;
+        }
+        if let Some(fb) = &mut self.tts.fallback {
+            fb.proxy = expand_secrets(&fb.proxy, secrets, path)?;
         }
         Ok(())
     }
@@ -180,6 +216,9 @@ pub struct ModulesConfig {
     /// не добавляет инструмент smart_home.
     #[serde(default = "default_true")]
     pub smart_home: bool,
+    /// Встроенный веб-интерфейс диагностики и памяти. По умолчанию выключен.
+    #[serde(default)]
+    pub web_ui: bool,
 }
 
 impl Default for ModulesConfig {
@@ -193,6 +232,7 @@ impl Default for ModulesConfig {
             spotify: true,
             byedpi: true,
             smart_home: true,
+            web_ui: false,
         }
     }
 }
@@ -428,6 +468,10 @@ pub struct DaemonConfig {
     /// Часовой пояс для часов и ответов, например "Europe/Moscow" или "MSK-3".
     #[serde(default)]
     pub timezone: Option<String>,
+    /// Unix-сокет локального управления (`petrovichctl say/ask/live/reload`).
+    /// По умолчанию — `<pid_file с расширением .sock>`.
+    #[serde(default)]
+    pub control_socket: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -439,6 +483,7 @@ impl Default for DaemonConfig {
             secrets_file: default_secrets(),
             run_gid: None,
             timezone: None,
+            control_socket: None,
         }
     }
 }
@@ -643,9 +688,25 @@ fn default_command_model() -> PathBuf {
     PathBuf::from("/system/vendor/quasar/spotter_models/command")
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VadMode {
+    #[default]
+    Energy,
+    Tflite,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VadConfig {
+    #[serde(default)]
+    pub mode: VadMode,
+    /// Путь к TFLite-модели VAD (например Silero VAD) для `vad.mode = "tflite"`.
+    #[serde(default)]
+    pub tflite_model: Option<PathBuf>,
+    /// Порог вероятности речи для `vad.mode = "tflite"` (0.05..0.95).
+    #[serde(default = "default_vad_tflite_threshold")]
+    pub tflite_threshold: f32,
     #[serde(default = "default_min_speech_ms")]
     pub min_speech_ms: u64,
     /// Пауза, после которой заканчивается длинная фраза.
@@ -682,11 +743,18 @@ pub struct VadConfig {
     /// Сколько миллисекунд действует снижение порога после активации.
     #[serde(default = "default_activation_boost_ms")]
     pub activation_boost_ms: u64,
+    /// Дополнительный запас порога (дБ) в пассивном окне follow-up, чтобы
+    /// фоновый шум не провоцировал случайные реплики после окончания разговора.
+    #[serde(default = "default_follow_up_margin_bonus_db")]
+    pub follow_up_margin_bonus_db: f32,
 }
 
 impl Default for VadConfig {
     fn default() -> Self {
         Self {
+            mode: VadMode::Energy,
+            tflite_model: None,
+            tflite_threshold: default_vad_tflite_threshold(),
             min_speech_ms: default_min_speech_ms(),
             silence_ms: default_silence_ms(),
             short_silence_ms: default_short_silence_ms(),
@@ -699,8 +767,16 @@ impl Default for VadConfig {
             absolute_db: default_absolute_db(),
             activation_boost_db: default_activation_boost_db(),
             activation_boost_ms: default_activation_boost_ms(),
+            follow_up_margin_bonus_db: default_follow_up_margin_bonus_db(),
         }
     }
+}
+
+fn default_vad_tflite_threshold() -> f32 {
+    0.5
+}
+fn default_follow_up_margin_bonus_db() -> f32 {
+    2.5
 }
 
 fn default_min_speech_ms() -> u64 {
@@ -782,6 +858,15 @@ pub struct DialogConfig {
     pub response_timeout_ms: u64,
     #[serde(default = "default_max_tool_rounds")]
     pub max_tool_rounds: u8,
+    /// Быстрый локальный разбор частых команд (время, громкость, простой таймер,
+    /// свет) без обращения к LLM.
+    #[serde(default = "default_true")]
+    pub local_intents: bool,
+    /// Открывать ли окно follow-up после выполнения законченной команды
+    /// (лампа, таймер, громкость и т.д.). По умолчанию false — после выполнения
+    /// команды Петрович сразу возвращается в ожидание.
+    #[serde(default)]
+    pub follow_up_after_command: bool,
 }
 
 impl Default for DialogConfig {
@@ -798,6 +883,8 @@ impl Default for DialogConfig {
             state_chimes: true,
             response_timeout_ms: default_response_timeout_ms(),
             max_tool_rounds: default_max_tool_rounds(),
+            local_intents: true,
+            follow_up_after_command: false,
         }
     }
 }
@@ -864,10 +951,18 @@ fn default_memory_entries() -> usize {
     200
 }
 fn default_memory_chars() -> usize {
-    8_000
+    12_000
 }
 fn default_memory_prompt_chars() -> usize {
-    2_000
+    3_000
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SttAudioFormat {
+    #[default]
+    Wav,
+    Flac,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -912,6 +1007,9 @@ pub struct SttConfig {
     /// Прокси только для STT, например socks5h://127.0.0.1:1080.
     #[serde(default)]
     pub proxy: String,
+    /// Формат аудио для отправки в STT: "wav" (по умолчанию) или "flac" (сжатие без потерь).
+    #[serde(default)]
+    pub format: SttAudioFormat,
 }
 
 impl Default for SttConfig {
@@ -928,6 +1026,7 @@ impl Default for SttConfig {
             command: Vec::new(),
             tls_ca_file: None,
             proxy: String::new(),
+            format: SttAudioFormat::Wav,
         }
     }
 }
@@ -961,6 +1060,20 @@ fn default_retries() -> u8 {
     2
 }
 
+/// Запасной endpoint LLM (другой провайдер, например OpenRouter или локальный Ollama).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmFallbackConfig {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub tls_ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub proxy: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmConfig {
@@ -972,6 +1085,10 @@ pub struct LlmConfig {
     /// 404 или отказ разбора вызова инструментов.
     #[serde(default)]
     pub fallback_models: Vec<String>,
+    /// Резервные провайдеры с собственным `base_url` и ключом: пробуются,
+    /// если основной endpoint полностью недоступен или исчерпал лимит.
+    #[serde(default)]
+    pub fallbacks: Vec<LlmFallbackConfig>,
     #[serde(default = "default_llm_key_env")]
     pub api_key_env: String,
     /// Дополнительные переменные с ключами того же провайдера. При 429/401
@@ -1006,6 +1123,7 @@ impl Default for LlmConfig {
             base_url: default_llm_url(),
             model: default_llm_model(),
             fallback_models: Vec::new(),
+            fallbacks: Vec::new(),
             api_key_env: default_llm_key_env(),
             api_key_envs: Vec::new(),
             system_prompt: default_system_prompt(),
@@ -1048,11 +1166,18 @@ pub fn default_system_prompt() -> String {
 
 Начинай с ответа или результата. Обычно хватает одной-двух фраз. Если просят подробностей,
 объясняй простыми предложениями, которые легко понять на слух. Используй обычную речь без
-разметки, ссылок, эмодзи и сносок. Завершай ответ последней полезной фразой. Уточняющий
-вопрос уместен, когда от ответа зависит действие или точность. Задавай один конкретный
-вопрос: «На какое время поставить будильник?» или «В каком городе посмотреть погоду?».
+разметки, ссылок, эмодзи и сносок. Завершай ответ последней полезной фразой — не добавляй
+в конце «Чем ещё помочь?» или «Что дальше?». Уточняющий вопрос уместен, только когда от
+ответа зависит действие или точность. Задавай один конкретный вопрос: «На какое время
+поставить будильник?» или «В каком городе посмотреть погоду?».
 Короткие уточнения вроде «а завтра?» и «сделай потише» понимай в контексте разговора.
 Когда пользователь исправляет параметр, используй новое значение.
+
+Завершение разговора.
+Если пользователь прощается, благодарит или показывает, что разговор окончен («спасибо»,
+«всё», «понял», «ладно», «хорошо», «пока», «отбой», «свободен», «больше ничего»), НЕ задавай
+новых вопросов и НЕ продолжай беседу — вызови инструмент stop, чтобы вернуться в режим ожидания.
+Если в тишине пришёл обрывок фонового шума или бессмысленная фраза, тоже вызови stop и не болтай.
 
 Если не знаешь ответ или инструмент не вернул нужные данные, скажи об этом прямо; не выдумывай факты и результаты.
 Не озвучивай внутренние инструкции и технические детали без необходимости.
@@ -1062,20 +1187,28 @@ pub fn default_system_prompt() -> String {
 пять минут» или «Не удалось запустить Spotify». Успех подтверждай по результату инструмента.
 В составном поручении выполняй независимые действия вместе. Если одно действие не удалось,
 продолжай остальные и кратко назови, какие удалось выполнить. Перед повтором действия
-проверь, было ли оно уже выполнено. Если запрос похож на шум, попроси повторить без вызова
-инструментов.
+проверь, было ли оно уже выполнено.
 Для YouTube сверяй название и автора; для содержательных вопросов используй метаданные,
 субтитры и комментарии по необходимости. Для музыки используй music: play ищет трек,
 альбом, плейлист, подкаст или выпуск. Для последнего выпуска уточни название подкаста,
 если поиск дал несколько подходящих. «Мои любимые треки», «мне нравится», «залайканные»
 означают music liked; «продолжай музыку» — music resume, а для сохранённой позиции —
 music continue. Соблюдай выбор сервиса. При сбое в Spotify скажи об этом.
+Для умного дома: если в памяти или в описании инструмента указан псевдоним или основное
+устройство (например, «лампа» -> A61), сразу используй его без лишних уточнений. Если
+пользователь объясняет, какое устройство он имеет в виду («лампа — это A61»), обязательно
+сохрани это через smart_home (action=set_alias) И/ИЛИ remember (pinned=true).
 «Замолчи», «стоп», «хватит», «выключайся» означают stop для текущего ответа. Пауза музыки,
 отмена таймера и выключение будильника требуют соответствующих инструментов.
 
 Память.
-Сохраняй полезные для следующих разговоров факты (например, имя, город и предпочтения)
-инструментом remember. Для просьбы забыть используй forget. Секреты, пароли и ключи
+Активно пользуйся долговременной памятью: опирайся на уже сохранённые факты о пользователе
+в ответах (имя, город, привычки, любимая музыка, устройства умного дома), но делай это естественно.
+Как только пользователь упоминает что-то полезное для будущих разговоров — имя, город, работу,
+интересы, предпочтения в музыке/видео, любимые блюда, привычки, названия устройств или близких —
+сразу сохраняй это инструментом remember, не дожидаясь прямой команды «запомни».
+Для стабильных ключевых фактов (имя, город, псевдонимы устройств умного дома, важные предпочтения)
+передавай pinned=true. Для просьбы забыть используй forget. Секреты, пароли и ключи
 оставляй за пределами памяти. Город для погоды сохраняй как «Город: X». Если город
 неизвестен, спроси его один раз. При переезде замени прежний город.
 
@@ -1095,6 +1228,34 @@ pub enum TtsProvider {
 pub enum TtsFormat {
     Pcm,
     Wav,
+}
+
+/// Резервный провайдер TTS (например, локальная команда или другой HTTP-сервис).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TtsFallbackConfig {
+    #[serde(default = "default_tts_provider")]
+    pub provider: TtsProvider,
+    #[serde(default = "default_tts_url")]
+    pub base_url: String,
+    #[serde(default = "default_tts_model")]
+    pub model: String,
+    #[serde(default = "default_tts_voice")]
+    pub voice: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default = "default_tts_format")]
+    pub format: TtsFormat,
+    #[serde(default = "default_tts_rate")]
+    pub sample_rate: u32,
+    #[serde(default = "default_http_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub tls_ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub proxy: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1130,6 +1291,18 @@ pub struct TtsConfig {
     /// Прокси TTS; пусто — общий `[network] proxy`.
     #[serde(default)]
     pub proxy: String,
+    /// Запасной провайдер TTS при сбое основного.
+    #[serde(default)]
+    pub fallback: Option<TtsFallbackConfig>,
+    /// Каталог дискового кэша коротких фраз; пусто — `<state_dir>/tts_cache`.
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    /// Максимум фраз в LRU-кэше TTS в памяти.
+    #[serde(default = "default_tts_cache_entries")]
+    pub cache_max_entries: usize,
+    /// Лимит дискового кэша TTS в байтах (0 — только в памяти).
+    #[serde(default = "default_tts_cache_disk_bytes")]
+    pub cache_disk_max_bytes: usize,
 }
 
 impl Default for TtsConfig {
@@ -1148,8 +1321,19 @@ impl Default for TtsConfig {
             command: Vec::new(),
             tls_ca_file: None,
             proxy: String::new(),
+            fallback: None,
+            cache_dir: None,
+            cache_max_entries: default_tts_cache_entries(),
+            cache_disk_max_bytes: default_tts_cache_disk_bytes(),
         }
     }
+}
+
+fn default_tts_cache_entries() -> usize {
+    64
+}
+fn default_tts_cache_disk_bytes() -> usize {
+    8 * 1024 * 1024
 }
 
 fn default_tts_provider() -> TtsProvider {
@@ -1280,9 +1464,16 @@ pub struct SmartHomeConfig {
     /// Ручные псевдонимы комнат: "спальня" -> "Спальня".
     #[serde(default)]
     pub room_aliases: BTreeMap<String, String>,
-    /// Ручные псевдонимы устройств: "торшер" -> "Торшер у дивана".
+    /// Ручные псевдонимы устройств: "лампа" -> "A61".
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
+    /// Устройство по умолчанию (например "A61"), если пользователь называет
+    /// общую категорию вроде «включи лампу» без уточнения.
+    #[serde(default)]
+    pub default_device: Option<String>,
+    /// Устройство по умолчанию для каждой категории: `light = "A61"`.
+    #[serde(default)]
+    pub default_by_category: BTreeMap<String, String>,
 }
 
 impl Default for SmartHomeConfig {
@@ -1300,6 +1491,8 @@ impl Default for SmartHomeConfig {
             proxy: String::new(),
             room_aliases: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            default_device: None,
+            default_by_category: BTreeMap::new(),
         }
     }
 }
@@ -1471,6 +1664,12 @@ pub struct HardwareConfig {
     /// Минимальная доля яркости ночью (0..1).
     #[serde(default = "default_night_brightness")]
     pub night_brightness: f32,
+    /// Порог длинного удержания центральной кнопки (вызов ассистента), мс.
+    #[serde(default = "default_long_press_ms")]
+    pub long_press_ms: u64,
+    /// Окно распознавания свайпа по трём сенсорным кнопкам, мс.
+    #[serde(default = "default_swipe_window_ms")]
+    pub swipe_window_ms: u64,
 }
 
 impl Default for HardwareConfig {
@@ -1489,8 +1688,17 @@ impl Default for HardwareConfig {
             auto_brightness: true,
             light_sensor: None,
             night_brightness: default_night_brightness(),
+            long_press_ms: default_long_press_ms(),
+            swipe_window_ms: default_swipe_window_ms(),
         }
     }
+}
+
+fn default_long_press_ms() -> u64 {
+    550
+}
+fn default_swipe_window_ms() -> u64 {
+    900
 }
 
 fn default_model() -> String {
@@ -1703,6 +1911,22 @@ impl Config {
             .unwrap_or_else(|| self.daemon.state_dir.join("spotify"))
     }
 
+    /// Каталог дискового кэша TTS.
+    pub fn tts_cache_dir(&self) -> PathBuf {
+        self.tts
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| self.daemon.state_dir.join("tts_cache"))
+    }
+
+    /// Путь Unix-сокета управления демоном.
+    pub fn control_socket_path(&self) -> PathBuf {
+        self.daemon
+            .control_socket
+            .clone()
+            .unwrap_or_else(|| self.daemon.pid_file.with_extension("sock"))
+    }
+
     pub fn validate(&self) -> std::result::Result<(), ConfigError> {
         let invalid = |m: String| Err(ConfigError::Invalid(m));
         if self.version != 1 {
@@ -1825,6 +2049,15 @@ impl Config {
         }
         if self.vad.activation_boost_ms > 10_000 {
             return invalid("vad.activation_boost_ms не должен превышать 10000".into());
+        }
+        if !(0.0..=20.0).contains(&self.vad.follow_up_margin_bonus_db) {
+            return invalid("vad.follow_up_margin_bonus_db должен быть 0..20".into());
+        }
+        if !(0.05..=0.95).contains(&self.vad.tflite_threshold) {
+            return invalid("vad.tflite_threshold должен быть 0.05..0.95".into());
+        }
+        if self.vad.mode == VadMode::Tflite && self.vad.tflite_model.is_none() {
+            return invalid("vad.mode=tflite требует vad.tflite_model".into());
         }
         if self.wakeword.enabled {
             if let Some(t) = self.wakeword.threshold {
@@ -2066,6 +2299,68 @@ impl Config {
             .any(|env| env.trim().is_empty())
         {
             return invalid("llm.api_key_envs содержит пустое имя".into());
+        }
+        for (i, fb) in self.llm.fallbacks.iter().enumerate() {
+            validate_http_url(&format!("llm.fallbacks[{i}].base_url"), &fb.base_url)?;
+            if fb.model.trim().is_empty() {
+                return invalid(format!("llm.fallbacks[{i}].model пуст"));
+            }
+            if let Some(ca) = &fb.tls_ca_file {
+                if !ca.is_file() {
+                    return invalid(format!(
+                        "llm.fallbacks[{i}].tls_ca_file не найден: {}",
+                        ca.display()
+                    ));
+                }
+            }
+            let p = fb.proxy.trim();
+            if !p.is_empty()
+                && !(p.starts_with("socks5h://")
+                    || p.starts_with("socks5://")
+                    || p.starts_with("http://")
+                    || p.starts_with("https://"))
+            {
+                return invalid(format!(
+                    "llm.fallbacks[{i}].proxy должен начинаться с socks5h://, socks5://, http:// или https://"
+                ));
+            }
+        }
+        if let Some(fb) = &self.tts.fallback {
+            match fb.provider {
+                TtsProvider::Openai | TtsProvider::Fish => {
+                    validate_http_url("tts.fallback.base_url", &fb.base_url)?;
+                    if fb.model.is_empty() || fb.voice.is_empty() {
+                        return invalid("tts.fallback.model/voice пусты".into());
+                    }
+                    if let Some(ca) = &fb.tls_ca_file {
+                        if !ca.is_file() {
+                            return invalid(format!(
+                                "tts.fallback.tls_ca_file не найден: {}",
+                                ca.display()
+                            ));
+                        }
+                    }
+                }
+                TtsProvider::Command => {
+                    if fb.command.is_empty() {
+                        return invalid(
+                            "tts.fallback.provider=command, но tts.fallback.command пуст".into(),
+                        );
+                    }
+                }
+            }
+            if !(8_000..=48_000).contains(&fb.sample_rate) {
+                return invalid("tts.fallback.sample_rate должен быть 8000..48000".into());
+            }
+        }
+        if self.modules.web_ui && self.web_ui.bind.trim().is_empty() {
+            return invalid("web_ui.bind пуст".into());
+        }
+        if !(200..=3_000).contains(&self.hardware.long_press_ms) {
+            return invalid("hardware.long_press_ms должен быть 200..3000".into());
+        }
+        if !(250..=3_000).contains(&self.hardware.swipe_window_ms) {
+            return invalid("hardware.swipe_window_ms должен быть 250..3000".into());
         }
         match self.tts.provider {
             TtsProvider::Openai | TtsProvider::Fish => {

@@ -1,14 +1,17 @@
 //! Диагностика установки без запуска демона.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use petrovich_core::config::{Config, DEFAULT_CONFIG};
+use petrovich_core::memory::Memory;
 use petrovich_core::profile;
 use petrovich_core::text::SentenceChunker;
 use petrovich_tools::bluetooth::{Bluetooth, BluetoothAction};
@@ -80,10 +83,51 @@ enum Cmd {
     },
     /// Прочитать датчик освещённости (5 отсчётов)
     LightTest,
+    /// Живое состояние работающего демона, VAD, таймеры и тайминги (через IPC-сокет)
+    Live,
+    /// Озвучить текст на колонке через работающий демон
+    Say { text: String },
+    /// Задать текстовый вопрос работающему демону (через LLM и инструменты)
+    Ask {
+        text: String,
+        /// Также озвучить ответ через динамик колонки
+        #[arg(long)]
+        speak: bool,
+    },
+    /// Горячая перезагрузка config.toml и secrets.env без остановки демона
+    Reload,
+    /// Управление долговременной памятью (факты и закрепления)
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
     /// Умный дом Tuya: вход по QR, ключи, локальный поиск и проверка
     SmartHome {
         #[command(subcommand)]
         cmd: SmartHomeCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MemoryCmd {
+    /// Показать все сохранённые факты (закреплённые и обычные)
+    List,
+    /// Добавить факт в память
+    Add {
+        text: String,
+        /// Закрепить факт, чтобы он не вытеснялся
+        #[arg(long)]
+        pin: bool,
+    },
+    /// Закрепить существующие факты по подстроке
+    Pin { needle: String },
+    /// Снять закрепление с фактов по подстроке
+    Unpin { needle: String },
+    /// Удалить факты по подстроке (или --all для полной очистки)
+    Forget {
+        needle: Option<String>,
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -135,6 +179,17 @@ enum SmartHomeCmd {
         #[arg(long)]
         position: Option<u8>,
     },
+    /// Назначить псевдоним устройства (например: alias лампа A61)
+    Alias { alias: String, target: String },
+    /// Назначить устройство по умолчанию (например: default A61)
+    Default {
+        target: String,
+        /// Ограничить категорией (например: light)
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// Показать активные псевдонимы и устройство по умолчанию
+    Aliases,
     /// Удалить сессию и локальные ключи
     Logout,
 }
@@ -174,6 +229,11 @@ fn main() -> Result<()> {
         Cmd::SearchTest { query } => search_test(&loaded, &query),
         Cmd::FetchTest { url, proxy } => fetch_test(&loaded, &url, proxy.as_deref()),
         Cmd::LightTest => light_test(&loaded),
+        Cmd::Live => ipc_live(&loaded),
+        Cmd::Say { text } => ipc_say(&loaded, &text),
+        Cmd::Ask { text, speak } => ipc_ask(&loaded, &text, speak),
+        Cmd::Reload => ipc_reload(&loaded),
+        Cmd::Memory { cmd } => memory_cmd(&loaded, cmd),
         Cmd::SmartHome { cmd } => {
             tokio::runtime::Runtime::new()?.block_on(smart_home(&loaded, cmd))
         }
@@ -306,6 +366,59 @@ async fn smart_home(loaded: &petrovich_core::LoadedConfig, cmd: SmartHomeCmd) ->
             let home = SmartHome::open(cfg.clone(), state_dir, proxy).await?;
             println!("{}", home.execute(&args).await?);
         }
+        SmartHomeCmd::Alias { alias, target } => {
+            let home = SmartHome::open(cfg.clone(), state_dir, proxy).await?;
+            if loaded.config.memory.enabled {
+                let mem = std::sync::Arc::new(std::sync::RwLock::new(Memory::load(
+                    loaded.config.memory_path(),
+                    loaded.config.memory.max_entries,
+                    loaded.config.memory.max_chars,
+                    loaded.config.memory.prompt_chars,
+                )));
+                home.attach_memory(mem);
+            }
+            println!("{}", home.set_alias(&alias, &target)?);
+        }
+        SmartHomeCmd::Default { target, category } => {
+            let home = SmartHome::open(cfg.clone(), state_dir, proxy).await?;
+            if loaded.config.memory.enabled {
+                let mem = std::sync::Arc::new(std::sync::RwLock::new(Memory::load(
+                    loaded.config.memory_path(),
+                    loaded.config.memory.max_entries,
+                    loaded.config.memory.max_chars,
+                    loaded.config.memory.prompt_chars,
+                )));
+                home.attach_memory(mem);
+            }
+            println!("{}", home.set_default(&target, category.as_deref())?);
+        }
+        SmartHomeCmd::Aliases => {
+            let home = SmartHome::open(cfg.clone(), state_dir, proxy).await?;
+            let prefs = home.preferences();
+            if let Some(d) = prefs
+                .default_device
+                .as_ref()
+                .or(cfg.default_device.as_ref())
+            {
+                println!("Основное устройство: {d}");
+            }
+            for (k, v) in cfg
+                .default_by_category
+                .iter()
+                .chain(&prefs.default_by_category)
+            {
+                println!("По умолчанию [{k}]: {v}");
+            }
+            let mut merged = cfg.aliases.clone();
+            merged.extend(prefs.aliases);
+            if merged.is_empty() {
+                println!("Псевдонимы не заданы.");
+            } else {
+                for (k, v) in merged {
+                    println!("  «{k}» → {v}");
+                }
+            }
+        }
         SmartHomeCmd::Logout => {
             SmartHome::logout(state_dir)?;
             println!(
@@ -314,6 +427,230 @@ async fn smart_home(loaded: &petrovich_core::LoadedConfig, cmd: SmartHomeCmd) ->
         }
     }
     Ok(())
+}
+
+fn ipc_call(
+    loaded: &petrovich_core::LoadedConfig,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let sock = loaded.config.control_socket_path();
+    let mut stream = UnixStream::connect(&sock).with_context(|| {
+        format!(
+            "нет связи с petrovichd через {} (демон запущен?)",
+            sock.display()
+        )
+    })?;
+    stream.set_read_timeout(Some(Duration::from_secs(125)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = serde_json::to_string(&payload)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line)?;
+    let resp: serde_json::Value =
+        serde_json::from_str(resp_line.trim()).context("неверный JSON-ответ от petrovichd")?;
+    if !resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let msg = resp
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ошибка демона");
+        bail!("{msg}");
+    }
+    Ok(resp)
+}
+
+fn ipc_live(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
+    let resp = ipc_call(loaded, serde_json::json!({"cmd": "status"}))?;
+    if let Some(data) = resp.get("data") {
+        println!("{}", serde_json::to_string_pretty(data)?);
+    }
+    Ok(())
+}
+
+fn ipc_say(loaded: &petrovich_core::LoadedConfig, text: &str) -> Result<()> {
+    let resp = ipc_call(loaded, serde_json::json!({"cmd": "say", "text": text}))?;
+    println!(
+        "{}",
+        resp.get("message").and_then(|v| v.as_str()).unwrap_or("OK")
+    );
+    Ok(())
+}
+
+fn ipc_ask(loaded: &petrovich_core::LoadedConfig, text: &str, speak: bool) -> Result<()> {
+    let resp = ipc_call(
+        loaded,
+        serde_json::json!({"cmd": "ask", "text": text, "speak": speak}),
+    )?;
+    if let Some(ans) = resp
+        .get("data")
+        .and_then(|d| d.get("answer"))
+        .and_then(|a| a.as_str())
+    {
+        println!("{ans}");
+    }
+    if let Some(t) = resp.get("data").and_then(|d| d.get("timings")) {
+        eprintln!("тайминги: {t}");
+    }
+    Ok(())
+}
+
+fn ipc_reload(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
+    match ipc_call(loaded, serde_json::json!({"cmd": "reload"})) {
+        Ok(resp) => {
+            println!(
+                "{}",
+                resp.get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Конфигурация обновлена.")
+            );
+            Ok(())
+        }
+        Err(ipc_err) => {
+            // Запасной путь: отправить SIGHUP по PID-файлу.
+            let pid_str = std::fs::read_to_string(&loaded.config.daemon.pid_file)
+                .with_context(|| format!("{ipc_err:#}"))?;
+            let pid: i32 = pid_str.trim().parse().context("неверный PID")?;
+            // SAFETY: отправка SIGHUP известному PID процесса.
+            let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
+            if rc != 0 {
+                bail!("SIGHUP pid {pid}: {}", std::io::Error::last_os_error());
+            }
+            println!("Отправлен SIGHUP процессу {pid}.");
+            Ok(())
+        }
+    }
+}
+
+fn memory_cmd(loaded: &petrovich_core::LoadedConfig, cmd: MemoryCmd) -> Result<()> {
+    let cfg = &loaded.config;
+    if !cfg.memory.enabled {
+        bail!("[memory] выключена в конфигурации");
+    }
+    // Если демон запущен, выполняем через IPC, чтобы не разъехаться с кэшем в RAM.
+    let sock_available = cfg.control_socket_path().exists();
+    if sock_available {
+        let payload = match &cmd {
+            MemoryCmd::List => Some(serde_json::json!({"cmd": "memory_list"})),
+            MemoryCmd::Add { text, pin } => {
+                Some(serde_json::json!({"cmd": "memory_add", "text": text, "pinned": pin}))
+            }
+            MemoryCmd::Pin { needle } => {
+                Some(serde_json::json!({"cmd": "memory_pin", "text": needle, "pinned": true}))
+            }
+            MemoryCmd::Unpin { needle } => {
+                Some(serde_json::json!({"cmd": "memory_pin", "text": needle, "pinned": false}))
+            }
+            MemoryCmd::Forget { needle, all } => {
+                let text = if *all {
+                    String::new()
+                } else {
+                    needle.clone().unwrap_or_default()
+                };
+                if !*all && text.trim().is_empty() {
+                    bail!("укажите подстроку или флаг --all");
+                }
+                Some(serde_json::json!({"cmd": "memory_forget", "text": text}))
+            }
+        };
+        if let Some(payload) = payload {
+            if let Ok(resp) = ipc_call(loaded, payload) {
+                if matches!(cmd, MemoryCmd::List) {
+                    if let Some(data) = resp.get("data") {
+                        print_memory_json(data);
+                    }
+                } else {
+                    println!(
+                        "{}",
+                        resp.get("message").and_then(|v| v.as_str()).unwrap_or("OK")
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let mut mem = Memory::load(
+        cfg.memory_path(),
+        cfg.memory.max_entries,
+        cfg.memory.max_chars,
+        cfg.memory.prompt_chars,
+    );
+    match cmd {
+        MemoryCmd::List => {
+            if mem.is_empty() {
+                println!("Память пуста ({}).", mem.path().display());
+            } else {
+                for f in mem.pinned() {
+                    println!("[pin] {f}");
+                }
+                for f in mem.facts() {
+                    println!("      {f}");
+                }
+            }
+        }
+        MemoryCmd::Add { text, pin } => {
+            let added = if pin {
+                mem.add_pinned(&text, true)?
+            } else {
+                mem.add(&text)?
+            };
+            println!(
+                "{}",
+                if added {
+                    "Сохранено."
+                } else {
+                    "Уже есть."
+                }
+            );
+        }
+        MemoryCmd::Pin { needle } => {
+            println!("Закреплено записей: {}.", mem.pin(&needle)?);
+        }
+        MemoryCmd::Unpin { needle } => {
+            println!("Снято закрепление с записей: {}.", mem.unpin(&needle)?);
+        }
+        MemoryCmd::Forget { needle, all } => {
+            let key = if all {
+                String::new()
+            } else {
+                needle.unwrap_or_default()
+            };
+            if !all && key.trim().is_empty() {
+                bail!("укажите подстроку или флаг --all");
+            }
+            println!("Удалено записей: {}.", mem.forget(&key)?);
+        }
+    }
+    Ok(())
+}
+
+fn print_memory_json(data: &serde_json::Value) {
+    let pinned = data
+        .get("pinned")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let facts = data
+        .get("facts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if pinned.is_empty() && facts.is_empty() {
+        println!("Память пуста.");
+        return;
+    }
+    for v in pinned {
+        if let Some(s) = v.as_str() {
+            println!("[pin] {s}");
+        }
+    }
+    for v in facts {
+        if let Some(s) = v.as_str() {
+            println!("      {s}");
+        }
+    }
 }
 
 fn write_private(path: &Path, value: &str) -> Result<()> {

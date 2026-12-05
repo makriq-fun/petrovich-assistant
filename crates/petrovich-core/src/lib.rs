@@ -7,6 +7,7 @@ pub mod chat;
 pub mod config;
 pub mod errors;
 pub mod events;
+pub mod flac;
 pub mod history;
 pub mod jsonfile;
 pub mod memory;

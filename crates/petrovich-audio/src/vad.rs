@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 
+use crate::tflite_vad::TfliteVad;
+
 pub const FRAME_MS: u64 = 20;
 
 /// Окно оценки шумовой полки. Две секунды покрывают паузы между словами,
@@ -47,6 +49,8 @@ pub struct Vad {
     activation_boost_ms: u64,
     boost_db: f32,
     boost_frames: u32,
+    follow_up_bonus_db: f32,
+    tflite: Option<TfliteVad>,
     above: usize,
     below: usize,
     in_speech: bool,
@@ -94,6 +98,8 @@ impl Vad {
             activation_boost_ms: 10_000,
             boost_db: 0.0,
             boost_frames: 0,
+            follow_up_bonus_db: 0.0,
+            tflite: None,
             above: 0,
             below: 0,
             in_speech: false,
@@ -131,9 +137,51 @@ impl Vad {
     /// а STT получает десятки секунд шума. Послабление помогает только в
     /// тихой комнате, где порог держит абсолютный предел, а не фон.
     pub fn threshold_db(&self) -> f32 {
-        let base = (self.noise_db + self.margin_db).max(self.absolute_db);
-        let floor = self.noise_db + self.margin_db;
+        let base = (self.noise_db + self.margin_db + self.follow_up_bonus_db).max(self.absolute_db);
+        let floor = self.noise_db + self.margin_db + self.follow_up_bonus_db;
         (base - self.boost_db).max(floor).max(-90.0)
+    }
+
+    /// Подключает опциональный нейросетевой TFLite VAD (например, Silero VAD).
+    pub fn with_tflite(mut self, tflite: TfliteVad) -> Self {
+        self.tflite = Some(tflite);
+        self
+    }
+
+    pub fn uses_tflite(&self) -> bool {
+        self.tflite.is_some()
+    }
+
+    /// Дополнительный запас порога (дБ) для пассивного окна follow-up:
+    /// делает детектор строже, чтобы фоновый шум не провоцировал лишние реплики.
+    pub fn set_follow_up_bonus(&mut self, bonus_db: f32) {
+        self.follow_up_bonus_db = bonus_db.clamp(0.0, 20.0);
+    }
+
+    /// Обновляет параметры VAD на лету без сброса накопленной шумовой полки.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_params(
+        &mut self,
+        min_speech_ms: u64,
+        silence_ms: u64,
+        short_silence_ms: u64,
+        short_utterance_ms: u64,
+        resume_pause_ms: u64,
+        max_utterance_ms: u64,
+        margin_db: f32,
+        absolute_db: f32,
+        activation_boost_db: f32,
+        activation_boost_ms: u64,
+    ) {
+        self.min_speech_ms = min_speech_ms;
+        self.silence_ms = silence_ms;
+        self.short_silence_ms = short_silence_ms.max(FRAME_MS).min(silence_ms.max(FRAME_MS));
+        self.short_utterance_ms = short_utterance_ms;
+        self.resume_pause_ms = resume_pause_ms.min(silence_ms.saturating_sub(FRAME_MS));
+        self.max_utterance_ms = max_utterance_ms;
+        self.margin_db = margin_db;
+        self.absolute_db = absolute_db;
+        self.set_activation_boost(activation_boost_db, activation_boost_ms);
     }
 
     /// Текущее снижение порога, дБ; 0 — обычный режим.
@@ -180,6 +228,10 @@ impl Vad {
         self.voiced = false;
         self.boost_db = 0.0;
         self.boost_frames = 0;
+        self.follow_up_bonus_db = 0.0;
+        if let Some(tf) = self.tflite.as_mut() {
+            tf.reset();
+        }
     }
 
     /// Полный сброс, например при смене источника звука.
@@ -220,7 +272,15 @@ impl Vad {
         // Первые же кадры речи должны участвовать в фразе: прогрев,
         // съедавший 300 мс, обрезал короткие команды и начала фраз.
         let onset = self.threshold_db();
-        let onset_loud = db > onset;
+        let energy_loud = db > onset;
+        let onset_loud = match self.tflite.as_mut() {
+            Some(tf) => {
+                let neural = tf.is_speech(frame);
+                // Даже при нейро-VAD цифровая тишина ниже -80 dBFS не считается речью.
+                neural && db > -80.0
+            }
+            None => energy_loud,
+        };
         self.voiced = false;
 
         if !self.in_speech {
@@ -252,7 +312,7 @@ impl Vad {
         // Фраза уже началась: тот же порог, что и для запуска. Более
         // низкий порог удержания принимал шум за речь и держал сессию
         // до жёсткого лимита — пользователь ждал ответ десятки секунд.
-        let loud = db > onset;
+        let loud = onset_loud;
         self.voiced = loud;
         self.speech.extend_from_slice(frame);
         self.speech_frames += 1;

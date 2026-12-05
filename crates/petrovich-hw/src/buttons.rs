@@ -1,12 +1,22 @@
-//! Кнопки через evdev и аппаратный мут микрофонов через GPIO.
-//! Чтение не меняет настройки устройства.
+//! Кнопки через evdev (с распознаванием жестов по 3 сенсорным кнопкам)
+//! и аппаратный мут микрофонов через GPIO.
+//!
+//! Раскладка Станции Мини 2 (слева направо):
+//! `KEY_VOLUMEDOWN` (114) — `KEY_VOICECOMMAND` (582, центр) — `KEY_VOLUMEUP` (115).
+//!
+//! Жесты:
+//! - свайп по всем 3 кнопкам влево (`+` → центр → `-`) → [`ButtonEvent::SwipeLeft`] (трек назад);
+//! - свайп по всем 3 кнопкам вправо (`-` → центр → `+`) → [`ButtonEvent::SwipeRight`] (трек вперёд);
+//! - короткое нажатие центральной кнопки → [`ButtonEvent::ActionShort`] (пауза / стоп оповещения);
+//! - удержание центральной кнопки → [`ButtonEvent::ActionLong`] (вызов ассистента).
 
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -15,21 +25,228 @@ pub const KEY_VOLUMEUP: u16 = 115;
 pub const KEY_MUTE: u16 = 113;
 pub const KEY_VOICECOMMAND: u16 = 582;
 
-/// Дребезг и залипшая кнопка не должны превращаться в поток активаций:
-/// быстрые повторные нажатия Action игнорируются.
-const ACTION_DEBOUNCE: Duration = Duration::from_millis(600);
+/// Защита от дребезга коротких нажатий центральной кнопки.
+const ACTION_DEBOUNCE: Duration = Duration::from_millis(350);
+/// Максимальная пауза между касанием боковой кнопки и переходом на центр в свайпе.
+const SWIPE_STEP_MS: u64 = 260;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonEvent {
-    Action,
+    /// Короткое нажатие центральной кнопки: пауза/продолжить медиа или стоп оповещения.
+    ActionShort,
+    /// Длинное удержание центральной кнопки: вызов ассистента.
+    ActionLong,
+    /// Проведение пальцем по всем 3 кнопкам влево: предыдущий трек.
+    SwipeLeft,
+    /// Проведение пальцем по всем 3 кнопкам вправо: следующий трек.
+    SwipeRight,
     VolumeUp,
     VolumeDown,
     Mute(bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchKey {
+    Left,
+    Center,
+    Right,
+    Mute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwipeDir {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Idle,
+    PendingVol {
+        key: TouchKey,
+        pressed_at: Instant,
+        deadline: Instant,
+    },
+    SwipeMid {
+        dir: SwipeDir,
+        deadline: Instant,
+    },
+    CenterHeld {
+        deadline: Instant,
+        long_fired: bool,
+    },
+}
+
+/// Детерминированный автомат жестов для 3 сенсорных кнопок.
+pub struct GestureRecognizer {
+    long_press: Duration,
+    swipe_window: Duration,
+    step_window: Duration,
+    state: State,
+    last_action: Option<Instant>,
+}
+
+impl GestureRecognizer {
+    pub fn new(long_press_ms: u64, swipe_window_ms: u64) -> Self {
+        let swipe_window = Duration::from_millis(swipe_window_ms.clamp(250, 3_000));
+        let step_window = Duration::from_millis(SWIPE_STEP_MS).min(swipe_window);
+        Self {
+            long_press: Duration::from_millis(long_press_ms.clamp(200, 3_000)),
+            swipe_window,
+            step_window,
+            state: State::Idle,
+            last_action: None,
+        }
+    }
+
+    /// Ближайший момент времени, когда нужно вызвать [`Self::tick`].
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match self.state {
+            State::Idle => None,
+            State::PendingVol { deadline, .. } | State::SwipeMid { deadline, .. } => Some(deadline),
+            State::CenterHeld {
+                deadline,
+                long_fired: false,
+            } => Some(deadline),
+            State::CenterHeld {
+                long_fired: true, ..
+            } => None,
+        }
+    }
+
+    /// Обрабатывает истечение таймеров (длинное удержание, отложенная громкость, таймаут свайпа).
+    pub fn tick(&mut self, now: Instant) -> Vec<ButtonEvent> {
+        let mut out = Vec::new();
+        match self.state {
+            State::Idle => {}
+            State::PendingVol { key, deadline, .. } if now >= deadline => {
+                out.push(vol_event(key));
+                self.state = State::Idle;
+            }
+            State::SwipeMid { deadline, .. } if now >= deadline => {
+                self.state = State::Idle;
+            }
+            State::CenterHeld {
+                deadline,
+                long_fired: false,
+            } if now >= deadline => {
+                self.state = State::CenterHeld {
+                    deadline,
+                    long_fired: true,
+                };
+                self.last_action = Some(now);
+                out.push(ButtonEvent::ActionLong);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Обрабатывает нажатие (`pressed = true`) или отпускание (`pressed = false`).
+    pub fn on_key(&mut self, key: TouchKey, pressed: bool, now: Instant) -> Vec<ButtonEvent> {
+        let mut out = self.tick(now);
+        if key == TouchKey::Mute {
+            if pressed {
+                out.push(ButtonEvent::Mute(true));
+            }
+            return out;
+        }
+        if pressed {
+            match self.state {
+                State::Idle => match key {
+                    TouchKey::Left | TouchKey::Right => {
+                        self.state = State::PendingVol {
+                            key,
+                            pressed_at: now,
+                            deadline: now + self.step_window,
+                        };
+                    }
+                    TouchKey::Center => {
+                        self.state = State::CenterHeld {
+                            deadline: now + self.long_press,
+                            long_fired: false,
+                        };
+                    }
+                    TouchKey::Mute => {}
+                },
+                State::PendingVol {
+                    key: prev,
+                    pressed_at,
+                    ..
+                } => match (prev, key) {
+                    (TouchKey::Left, TouchKey::Center) => {
+                        self.state = State::SwipeMid {
+                            dir: SwipeDir::Right,
+                            deadline: pressed_at + self.swipe_window,
+                        };
+                    }
+                    (TouchKey::Right, TouchKey::Center) => {
+                        self.state = State::SwipeMid {
+                            dir: SwipeDir::Left,
+                            deadline: pressed_at + self.swipe_window,
+                        };
+                    }
+                    (_, TouchKey::Left | TouchKey::Right) => {
+                        out.push(vol_event(prev));
+                        self.state = State::PendingVol {
+                            key,
+                            pressed_at: now,
+                            deadline: now + self.step_window,
+                        };
+                    }
+                    _ => {}
+                },
+                State::SwipeMid { dir, .. } => match (dir, key) {
+                    (SwipeDir::Right, TouchKey::Right) => {
+                        self.state = State::Idle;
+                        out.push(ButtonEvent::SwipeRight);
+                    }
+                    (SwipeDir::Left, TouchKey::Left) => {
+                        self.state = State::Idle;
+                        out.push(ButtonEvent::SwipeLeft);
+                    }
+                    (_, TouchKey::Left | TouchKey::Right) => {
+                        self.state = State::PendingVol {
+                            key,
+                            pressed_at: now,
+                            deadline: now + self.step_window,
+                        };
+                    }
+                    (_, TouchKey::Center) => {
+                        // Повторный контакт центра в процессе свайпа: остаёмся в SwipeMid.
+                    }
+                    (_, TouchKey::Mute) => {}
+                },
+                State::CenterHeld { .. } => {
+                    // Повторное событие или соседняя кнопка при удержании центра.
+                }
+            }
+        } else {
+            // Отпускание кнопки (`value == 0`).
+            if key == TouchKey::Center {
+                if let State::CenterHeld { long_fired, .. } = self.state {
+                    self.state = State::Idle;
+                    if !long_fired && accept_action(&mut self.last_action, now) {
+                        out.push(ButtonEvent::ActionShort);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn vol_event(key: TouchKey) -> ButtonEvent {
+    match key {
+        TouchKey::Left => ButtonEvent::VolumeDown,
+        TouchKey::Right => ButtonEvent::VolumeUp,
+        TouchKey::Center => ButtonEvent::ActionShort,
+        TouchKey::Mute => ButtonEvent::Mute(true),
+    }
+}
+
 /// Ищет evdev-узел по имени в `/proc/bus/input/devices`.
 pub fn find_event_node(name: &str, devices: &str) -> Option<PathBuf> {
-    let mut matched = false;
     for block in devices.split("\n\n") {
         let mut this_name = "";
         let mut handler = None;
@@ -45,13 +262,11 @@ pub fn find_event_node(name: &str, devices: &str) -> Option<PathBuf> {
             }
         }
         if this_name == name {
-            matched = true;
             if let Some(h) = handler {
                 return Some(PathBuf::from("/dev/input").join(h));
             }
         }
     }
-    let _ = matched;
     None
 }
 
@@ -81,9 +296,29 @@ pub fn parse_event(bytes: &[u8]) -> Option<(u16, u16, i32)> {
     Some((type_, code, value))
 }
 
-/// Запускает поток чтения кнопок. Ошибки только журналируются: без кнопок
-/// голосовой помощник продолжает работать.
-pub fn start_buttons(device: Option<&str>, action_key: u16, tx: UnboundedSender<ButtonEvent>) {
+fn map_key(code: u16, action_key: u16) -> Option<TouchKey> {
+    if code == action_key || code == KEY_VOICECOMMAND {
+        Some(TouchKey::Center)
+    } else if code == KEY_VOLUMEUP {
+        Some(TouchKey::Right)
+    } else if code == KEY_VOLUMEDOWN {
+        Some(TouchKey::Left)
+    } else if code == KEY_MUTE {
+        Some(TouchKey::Mute)
+    } else {
+        None
+    }
+}
+
+/// Запускает поток чтения кнопок и распознавания жестов. Ошибки оборудования
+/// только журналируются: без кнопок голосовой помощник продолжает работать.
+pub fn start_buttons(
+    device: Option<&str>,
+    action_key: u16,
+    long_press_ms: u64,
+    swipe_window_ms: u64,
+    tx: UnboundedSender<ButtonEvent>,
+) {
     let Some(name) = device.map(str::to_owned) else {
         return;
     };
@@ -95,44 +330,65 @@ pub fn start_buttons(device: Option<&str>, action_key: u16, tx: UnboundedSender<
     thread::Builder::new()
         .name("petrovich-buttons".into())
         .spawn(move || {
-            let file = match File::open(&path) {
+            let mut file = match File::open(&path) {
                 Ok(f) => f,
                 Err(e) => {
                     tracing::warn!("кнопки: {}: {e}", path.display());
                     return;
                 }
             };
-            let mut file = file;
+            let fd = file.as_raw_fd();
             let mut buf = [0u8; 64];
-            let mut last_action = None;
+            let mut gestures = GestureRecognizer::new(long_press_ms, swipe_window_ms);
             loop {
+                let timeout_ms = match gestures.next_deadline() {
+                    Some(deadline) => deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(i32::MAX as u128) as i32,
+                    None => -1,
+                };
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: валидный указатель на одиночный pollfd и открытый fd.
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    tracing::warn!("кнопки: poll: {err}");
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                if rc == 0 {
+                    for ev in gestures.tick(Instant::now()) {
+                        if tx.send(ev).is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 match file.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        let now = Instant::now();
                         for chunk in buf[..n].chunks_exact(EVENT_LEN) {
                             let Some((t, code, value)) = parse_event(chunk) else {
                                 continue;
                             };
-                            if t != 1 || value != 1 {
+                            // Интересуют EV_KEY (t == 1), нажатие (1) и отпускание (0);
+                            // автоповтор (2) игнорируем — удержание ведёт сам автомат.
+                            if t != 1 || (value != 0 && value != 1) {
                                 continue;
                             }
-                            let ev = if code == action_key || code == KEY_VOICECOMMAND {
-                                Some(ButtonEvent::Action)
-                            } else if code == KEY_VOLUMEUP {
-                                Some(ButtonEvent::VolumeUp)
-                            } else if code == KEY_VOLUMEDOWN {
-                                Some(ButtonEvent::VolumeDown)
-                            } else if code == KEY_MUTE {
-                                Some(ButtonEvent::Mute(true))
-                            } else {
-                                None
+                            let Some(key) = map_key(code, action_key) else {
+                                continue;
                             };
-                            if let Some(ev) = ev {
-                                if ev == ButtonEvent::Action
-                                    && !accept_action(&mut last_action, std::time::Instant::now())
-                                {
-                                    continue;
-                                }
+                            for ev in gestures.on_key(key, value == 1, now) {
                                 if tx.send(ev).is_err() {
                                     return;
                                 }
@@ -182,7 +438,7 @@ pub fn start_mute(gpio: Option<u32>, tx: UnboundedSender<ButtonEvent>) -> Option
     initial
 }
 
-fn accept_action(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+fn accept_action(last: &mut Option<Instant>, now: Instant) -> bool {
     if last.is_some_and(|t| now.saturating_duration_since(t) < ACTION_DEBOUNCE) {
         return false;
     }
@@ -221,12 +477,12 @@ H: Handlers=event3
 
     #[test]
     fn rapid_action_presses_are_ignored() {
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let mut last = None;
         assert!(accept_action(&mut last, t0));
         assert!(!accept_action(&mut last, t0 + Duration::from_millis(100)));
-        assert!(!accept_action(&mut last, t0 + Duration::from_millis(500)));
-        assert!(accept_action(&mut last, t0 + Duration::from_millis(700)));
+        assert!(!accept_action(&mut last, t0 + Duration::from_millis(300)));
+        assert!(accept_action(&mut last, t0 + Duration::from_millis(400)));
     }
 
     #[test]
@@ -242,5 +498,82 @@ H: Handlers=event3
         b[off + 4..off + 8].copy_from_slice(&1i32.to_le_bytes());
         assert_eq!(parse_event(&b), Some((1, KEY_VOICECOMMAND, 1)));
         assert_eq!(parse_event(&b[..4]), None);
+    }
+
+    #[test]
+    fn center_short_press_emits_pause_and_long_hold_emits_assistant() {
+        let mut g = GestureRecognizer::new(550, 900);
+        let t0 = Instant::now();
+        assert!(g.on_key(TouchKey::Center, true, t0).is_empty());
+        assert_eq!(
+            g.on_key(TouchKey::Center, false, t0 + Duration::from_millis(180)),
+            vec![ButtonEvent::ActionShort]
+        );
+
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(g.on_key(TouchKey::Center, true, t1).is_empty());
+        assert!(g.tick(t1 + Duration::from_millis(400)).is_empty());
+        assert_eq!(
+            g.tick(t1 + Duration::from_millis(550)),
+            vec![ButtonEvent::ActionLong]
+        );
+        // Отпускание после длинного нажатия не должно повторно слать ActionShort.
+        assert!(g
+            .on_key(TouchKey::Center, false, t1 + Duration::from_millis(700))
+            .is_empty());
+    }
+
+    #[test]
+    fn swipe_right_and_left_across_three_buttons_suppress_volume() {
+        let mut g = GestureRecognizer::new(550, 900);
+        let t0 = Instant::now();
+        // Свайп вправо: Left -> Center -> Right
+        assert!(g.on_key(TouchKey::Left, true, t0).is_empty());
+        assert!(g
+            .on_key(TouchKey::Left, false, t0 + Duration::from_millis(70))
+            .is_empty());
+        assert!(g
+            .on_key(TouchKey::Center, true, t0 + Duration::from_millis(130))
+            .is_empty());
+        assert!(g
+            .on_key(TouchKey::Center, false, t0 + Duration::from_millis(200))
+            .is_empty());
+        assert_eq!(
+            g.on_key(TouchKey::Right, true, t0 + Duration::from_millis(260)),
+            vec![ButtonEvent::SwipeRight]
+        );
+        assert!(g
+            .on_key(TouchKey::Right, false, t0 + Duration::from_millis(320))
+            .is_empty());
+
+        // Свайп влево: Right -> Center -> Left
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(g.on_key(TouchKey::Right, true, t1).is_empty());
+        assert!(g
+            .on_key(TouchKey::Center, true, t1 + Duration::from_millis(120))
+            .is_empty());
+        assert_eq!(
+            g.on_key(TouchKey::Left, true, t1 + Duration::from_millis(240)),
+            vec![ButtonEvent::SwipeLeft]
+        );
+    }
+
+    #[test]
+    fn single_and_rapid_volume_taps_still_work() {
+        let mut g = GestureRecognizer::new(550, 900);
+        let t0 = Instant::now();
+        assert!(g.on_key(TouchKey::Right, true, t0).is_empty());
+        assert!(g
+            .on_key(TouchKey::Right, false, t0 + Duration::from_millis(50))
+            .is_empty());
+        // Быстрое повторное нажатие сразу отдаёт первый шаг.
+        assert_eq!(
+            g.on_key(TouchKey::Right, true, t0 + Duration::from_millis(120)),
+            vec![ButtonEvent::VolumeUp]
+        );
+        assert_eq!(
+            g.tick(t0 + Duration::from_millis(500)),
+            vec![ButtonEvent::VolumeUp]
+        );
     }
 }

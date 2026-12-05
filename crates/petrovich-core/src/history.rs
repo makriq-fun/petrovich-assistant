@@ -36,6 +36,11 @@ impl ConversationHistory {
         }
     }
 
+    pub fn set_system_prompt(&mut self, system_prompt: impl Into<String>) {
+        let prompt = system_prompt.into();
+        self.system = (!prompt.trim().is_empty()).then(|| ChatMessage::system(prompt));
+    }
+
     pub fn push(&mut self, message: ChatMessage) -> &mut Self {
         self.chars += message.chars();
         self.messages.push(message);

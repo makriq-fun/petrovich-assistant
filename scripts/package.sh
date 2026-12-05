@@ -37,4 +37,17 @@ install -m644 LICENSE THIRD_PARTY_NOTICES.md README.md "$stage/$name/"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' \
   -czf "dist/${name}.tar.gz" -C "$stage" "$name"
 (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS)
+if [[ -n ${MINISIGN_KEY:-} && -f ${MINISIGN_KEY} ]]; then
+  if command -v minisign >/dev/null 2>&1; then
+    if [[ -n ${MINISIGN_PASSWORD:-} ]]; then
+      printf '%s\n' "$MINISIGN_PASSWORD" | minisign -Sm dist/SHA256SUMS -s "$MINISIGN_KEY" >/dev/null
+    else
+      minisign -Sm dist/SHA256SUMS -s "$MINISIGN_KEY" </dev/null >/dev/null
+    fi
+    echo "dist/SHA256SUMS.minisig"
+  else
+    echo "package.sh: MINISIGN_KEY задан, но minisign не установлен" >&2
+    exit 1
+  fi
+fi
 echo "dist/${name}.tar.gz"

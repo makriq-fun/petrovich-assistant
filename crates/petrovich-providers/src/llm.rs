@@ -19,12 +19,17 @@ use tokio::sync::mpsc;
 use crate::http::{backoff, endpoint, read_limited, read_prefix, redact, retry_after, SseDecoder};
 
 #[derive(Clone)]
-pub struct OpenAiLlm {
+struct LlmEndpoint {
     http: reqwest::Client,
     url: String,
     models: Vec<String>,
     keys: Vec<String>,
     next_key: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
+pub struct OpenAiLlm {
+    endpoints: Vec<LlmEndpoint>,
     temperature: f32,
     max_tokens: u32,
     retries: u8,
@@ -58,12 +63,43 @@ impl OpenAiLlm {
                 }
             }
         }
-        Ok(Self {
+        let mut endpoints = Vec::with_capacity(1 + cfg.fallbacks.len());
+        endpoints.push(LlmEndpoint {
             http: crate::http::client_with_ca_proxy(cfg.tls_ca_file.as_deref(), &cfg.proxy)?,
             url: endpoint(&cfg.base_url, "/chat/completions"),
             models,
             keys,
             next_key: Arc::new(AtomicUsize::new(0)),
+        });
+        for fb in &cfg.fallbacks {
+            let model = fb.model.trim();
+            if model.is_empty() {
+                continue;
+            }
+            let proxy = if fb.proxy.trim().is_empty() {
+                cfg.proxy.as_str()
+            } else {
+                fb.proxy.as_str()
+            };
+            let fb_keys = if fb.api_key_env.trim().is_empty() {
+                Vec::new()
+            } else {
+                secrets
+                    .get(fb.api_key_env.trim())
+                    .filter(|k| !k.is_empty())
+                    .map(|k| vec![k.to_owned()])
+                    .unwrap_or_default()
+            };
+            endpoints.push(LlmEndpoint {
+                http: crate::http::client_with_ca_proxy(fb.tls_ca_file.as_deref(), proxy)?,
+                url: endpoint(&fb.base_url, "/chat/completions"),
+                models: vec![model.to_owned()],
+                keys: fb_keys,
+                next_key: Arc::new(AtomicUsize::new(0)),
+            });
+        }
+        Ok(Self {
+            endpoints,
             temperature: cfg.temperature,
             max_tokens: cfg.max_tokens,
             retries: cfg.retries,
@@ -89,82 +125,96 @@ impl OpenAiLlm {
 
     async fn send(&self, messages: &[ChatMessage], tools: &[ToolDefinition]) -> Result<Response> {
         let mut last: Option<anyhow::Error> = None;
-        for (model_idx, model) in self.models.iter().enumerate() {
-            let has_next = model_idx + 1 < self.models.len();
-            let retries = self.retries.max(self.keys.len().saturating_sub(1) as u8);
-            for attempt in 0..=retries {
-                let mut retry_hint = None;
-                let body = self.body(model, messages, tools);
-                let mut req = self.http.post(&self.url).json(&body);
-                if !self.keys.is_empty() {
-                    let key =
-                        &self.keys[self.next_key.fetch_add(1, Ordering::Relaxed) % self.keys.len()];
-                    req = req.bearer_auth(key);
-                }
-                let result = tokio::time::timeout(self.timeout, req.send()).await;
-                match result {
-                    Ok(Ok(resp)) if resp.status().is_success() => {
-                        if model_idx > 0 {
-                            tracing::info!("LLM: ответ от резервной модели {model}");
-                        }
-                        return Ok(resp);
+        'endpoints: for (ep_idx, ep) in self.endpoints.iter().enumerate() {
+            let has_next_ep = ep_idx + 1 < self.endpoints.len();
+            for (model_idx, model) in ep.models.iter().enumerate() {
+                let has_next_model = model_idx + 1 < ep.models.len();
+                let retries = self.retries.max(ep.keys.len().saturating_sub(1) as u8);
+                for attempt in 0..=retries {
+                    let mut retry_hint = None;
+                    let body = self.body(model, messages, tools);
+                    let mut req = ep.http.post(&ep.url).json(&body);
+                    if !ep.keys.is_empty() {
+                        let key =
+                            &ep.keys[ep.next_key.fetch_add(1, Ordering::Relaxed) % ep.keys.len()];
+                        req = req.bearer_auth(key);
                     }
-                    Ok(Ok(resp)) => {
-                        let wait = retry_after(&resp);
-                        let status = resp.status();
-                        let text = read_prefix(resp, 64 * 1024).await;
-                        retry_hint = wait;
-                        let transient = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                            || status.is_server_error();
-                        // Смена модели полезна не только при лимите: облачные
-                        // шлюзы отвергают вызовы инструментов конкретной
-                        // модели, хотя другая модель понимает ту же схему.
-                        let switch = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                            || status == reqwest::StatusCode::NOT_FOUND
-                            || is_tool_schema_failure(status, &text);
-                        let err = anyhow::anyhow!("LLM: {model}: HTTP {status}: {text}");
-                        let key_limit = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                            || status == reqwest::StatusCode::UNAUTHORIZED;
-                        if key_limit && self.keys.len() > 1 && attempt < retries {
-                            tracing::warn!(
-                                "LLM: {model}: {}; пробую следующий ключ",
-                                short_reason(status, &text)
-                            );
-                            last = Some(err);
-                        } else if switch && has_next {
-                            tracing::warn!(
-                                "LLM: модель {model}: {}; пробую {}",
-                                short_reason(status, &text),
-                                self.models[model_idx + 1]
-                            );
-                            last = Some(err);
-                            break;
-                        } else if !transient || attempt == retries {
-                            if transient && has_next {
+                    let result = tokio::time::timeout(self.timeout, req.send()).await;
+                    match result {
+                        Ok(Ok(resp)) if resp.status().is_success() => {
+                            if ep_idx > 0 {
+                                tracing::info!(
+                                    "LLM: ответ от резервного провайдера {} ({model})",
+                                    ep.url
+                                );
+                            } else if model_idx > 0 {
+                                tracing::info!("LLM: ответ от резервной модели {model}");
+                            }
+                            return Ok(resp);
+                        }
+                        Ok(Ok(resp)) => {
+                            let wait = retry_after(&resp);
+                            let status = resp.status();
+                            let text = read_prefix(resp, 64 * 1024).await;
+                            retry_hint = wait;
+                            let transient = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                                || status.is_server_error();
+                            let switch_model = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                                || status == reqwest::StatusCode::NOT_FOUND
+                                || is_tool_schema_failure(status, &text);
+                            let auth_err = status == reqwest::StatusCode::UNAUTHORIZED
+                                || status == reqwest::StatusCode::FORBIDDEN;
+                            let err = anyhow::anyhow!("LLM: {model}: HTTP {status}: {text}");
+                            let key_limit = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                                || status == reqwest::StatusCode::UNAUTHORIZED;
+                            if key_limit && ep.keys.len() > 1 && attempt < retries {
+                                tracing::warn!(
+                                    "LLM: {model}: {}; пробую следующий ключ",
+                                    short_reason(status, &text)
+                                );
+                                last = Some(err);
+                            } else if auth_err && has_next_ep {
+                                tracing::warn!(
+                                    "LLM: endpoint {}: {}; переключаюсь на резервный endpoint",
+                                    ep.url,
+                                    short_reason(status, &text),
+                                );
+                                last = Some(err);
+                                continue 'endpoints;
+                            } else if switch_model && (has_next_model || has_next_ep) {
+                                tracing::warn!(
+                                    "LLM: модель {model}: {}; переключаюсь на резерв",
+                                    short_reason(status, &text),
+                                );
                                 last = Some(err);
                                 break;
+                            } else if !transient || attempt == retries {
+                                if transient && (has_next_model || has_next_ep) {
+                                    last = Some(err);
+                                    break;
+                                }
+                                return Err(err);
+                            } else {
+                                last = Some(err);
                             }
-                            return Err(err);
-                        } else {
-                            last = Some(err);
                         }
+                        Ok(Err(e)) if attempt == retries => {
+                            last = Some(anyhow::Error::from(e).context("LLM: запрос"));
+                            continue 'endpoints;
+                        }
+                        Ok(Err(e)) => last = Some(anyhow::Error::from(e)),
+                        Err(_) if attempt == retries => {
+                            last = Some(anyhow::anyhow!(
+                                "LLM: {model}: тайм-аут {} мс",
+                                self.timeout.as_millis()
+                            ));
+                            break;
+                        }
+                        Err(_) => last = Some(anyhow::anyhow!("LLM: {model}: тайм-аут")),
                     }
-                    Ok(Err(e)) if attempt == retries => {
-                        last = Some(anyhow::Error::from(e).context("LLM: запрос"));
-                        break;
-                    }
-                    Ok(Err(e)) => last = Some(anyhow::Error::from(e)),
-                    Err(_) if attempt == retries => {
-                        last = Some(anyhow::anyhow!(
-                            "LLM: {model}: тайм-аут {} мс",
-                            self.timeout.as_millis()
-                        ));
-                        break;
-                    }
-                    Err(_) => last = Some(anyhow::anyhow!("LLM: {model}: тайм-аут")),
+                    tracing::warn!("LLM: {model}: повтор {}/{}", attempt + 1, retries);
+                    tokio::time::sleep(retry_hint.unwrap_or_else(|| backoff(attempt))).await;
                 }
-                tracing::warn!("LLM: {model}: повтор {}/{}", attempt + 1, retries);
-                tokio::time::sleep(retry_hint.unwrap_or_else(|| backoff(attempt))).await;
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("LLM: нет ответа")))

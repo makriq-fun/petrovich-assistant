@@ -22,6 +22,7 @@ use anyhow::{bail, Context, Result};
 use futures_util::stream::{self, StreamExt};
 use petrovich_core::chat::ToolDefinition;
 use petrovich_core::config::{parse_ipv4_subnet, SmartHomeConfig};
+use petrovich_core::memory::SharedMemory;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -37,6 +38,8 @@ pub struct SmartHome {
 struct Inner {
     store: store::Store,
     cfg: SmartHomeConfig,
+    prefs: RwLock<store::Preferences>,
+    memory: RwLock<Option<SharedMemory>>,
     records: RwLock<Vec<DeviceRecord>>,
     scan_gate: tokio::sync::Mutex<()>,
     last_scan: Mutex<HashMap<String, Instant>>,
@@ -85,15 +88,23 @@ struct Request {
     fan_speed: Option<String>,
     #[serde(default)]
     position: Option<u8>,
+    /// Псевдоним для `action = "set_alias"` (например, "лампа").
+    #[serde(default)]
+    alias: Option<String>,
+    /// Категория для `action = "set_default"` (например, "light").
+    #[serde(default)]
+    category: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 enum Action {
     List,
     State,
     Set,
     Adjust,
+    SetAlias,
+    SetDefault,
 }
 
 #[derive(Clone, Debug)]
@@ -121,16 +132,136 @@ impl SmartHome {
             bail!("сессия Tuya повреждена; выполните вход заново");
         }
         let records = store.load_devices()?;
+        let prefs = store.load_preferences().unwrap_or_default();
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
                 cfg,
+                prefs: RwLock::new(prefs),
+                memory: RwLock::new(None),
                 records: RwLock::new(records),
                 scan_gate: tokio::sync::Mutex::new(()),
                 last_scan: Mutex::new(HashMap::new()),
                 proxy: proxy.trim().to_owned(),
             }),
         })
+    }
+
+    /// Подключает долговременную память: псевдонимы и основное устройство,
+    /// запомненные в разговоре («лампа — это A61»), автоматически применяются.
+    pub fn attach_memory(&self, memory: SharedMemory) {
+        if let Ok(mut guard) = self.inner.memory.write() {
+            *guard = Some(memory);
+        }
+    }
+
+    /// Возвращает актуальные псевдонимы и настройки по умолчанию.
+    pub fn preferences(&self) -> store::Preferences {
+        self.inner
+            .prefs
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    /// Сохраняет псевдоним (например, «лампа» → «A61») в preferences.json и в память.
+    pub fn set_alias(&self, alias: &str, target: &str) -> Result<String> {
+        let alias = alias.trim();
+        let target = target.trim();
+        if alias.is_empty() || target.is_empty() {
+            bail!("нужны и псевдоним, и название устройства");
+        }
+        let key = resolve::normalize(alias);
+        let mut prefs = self
+            .inner
+            .prefs
+            .write()
+            .map_err(|_| anyhow::anyhow!("блокировка настроек повреждена"))?;
+        prefs.aliases.insert(key.clone(), target.to_owned());
+        self.inner.store.save_preferences(&prefs)?;
+        drop(prefs);
+        if let Ok(guard) = self.inner.memory.read() {
+            if let Some(mem) = guard.as_ref() {
+                if let Ok(mut m) = mem.write() {
+                    let _ = m.add_pinned(&format!("Умный дом: {key} -> {target}"), true);
+                }
+            }
+        }
+        Ok(format!("Запомнил: «{alias}» — это {target}."))
+    }
+
+    /// Задаёт устройство по умолчанию (для всех запросов или для категории вроде light).
+    pub fn set_default(&self, target: &str, category: Option<&str>) -> Result<String> {
+        let target = target.trim();
+        if target.is_empty() {
+            bail!("не указано устройство по умолчанию");
+        }
+        let mut prefs = self
+            .inner
+            .prefs
+            .write()
+            .map_err(|_| anyhow::anyhow!("блокировка настроек повреждена"))?;
+        let msg = if let Some(cat) = category.map(str::trim).filter(|c| !c.is_empty()) {
+            let cat_key = resolve::normalize(cat);
+            prefs
+                .default_by_category
+                .insert(cat_key.clone(), target.to_owned());
+            format!("Устройство по умолчанию для «{cat_key}»: {target}.")
+        } else {
+            prefs.default_device = Some(target.to_owned());
+            format!("Основное устройство умного дома: {target}.")
+        };
+        self.inner.store.save_preferences(&prefs)?;
+        drop(prefs);
+        if let Ok(guard) = self.inner.memory.read() {
+            if let Some(mem) = guard.as_ref() {
+                if let Ok(mut m) = mem.write() {
+                    let _ = m.add_pinned(&format!("Устройство по умолчанию: {target}"), true);
+                }
+            }
+        }
+        Ok(msg)
+    }
+
+    /// Быстрое включение/выключение устройства (используется локальным роутером команд).
+    pub async fn quick_power(&self, target: Option<&str>, power: bool) -> Result<String> {
+        let mut args = json!({
+            "action": "set",
+            "power": power,
+        });
+        if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
+            args["target"] = json!(t);
+        }
+        self.execute(&args).await
+    }
+
+    /// Собирает конфиг с учётом config.toml, preferences.json и памяти.
+    fn effective_config(&self) -> SmartHomeConfig {
+        let mut cfg = self.inner.cfg.clone();
+        if let Ok(guard) = self.inner.memory.read() {
+            if let Some(mem) = guard.as_ref() {
+                if let Ok(m) = mem.read() {
+                    for (k, v) in m.smart_home_aliases() {
+                        cfg.aliases.insert(k, v);
+                    }
+                    if cfg.default_device.is_none() {
+                        cfg.default_device = m.default_smart_home_device();
+                    }
+                }
+            }
+        }
+        if let Ok(prefs) = self.inner.prefs.read() {
+            for (k, v) in &prefs.aliases {
+                cfg.aliases.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &prefs.default_by_category {
+                cfg.default_by_category.insert(k.clone(), v.clone());
+            }
+            if let Some(dev) = &prefs.default_device {
+                cfg.default_device = Some(dev.clone());
+            }
+        }
+        cfg
     }
 
     pub fn session_present(state_dir: impl AsRef<Path>) -> bool {
@@ -270,14 +401,37 @@ impl SmartHome {
         } else {
             truncate_words(&groups.join("; "), 1_200)
         };
+        let eff = self.effective_config();
+        let mut hints = String::new();
+        if !eff.aliases.is_empty() {
+            let pairs: Vec<String> = eff
+                .aliases
+                .iter()
+                .take(12)
+                .map(|(k, v)| format!("«{k}» → {v}"))
+                .collect();
+            hints.push_str(&format!(" Псевдонимы: {}.", pairs.join(", ")));
+        }
+        if let Some(def) = &eff.default_device {
+            hints.push_str(&format!(" Основное устройство: {def}."));
+        }
+        if !eff.default_by_category.is_empty() {
+            let pairs: Vec<String> = eff
+                .default_by_category
+                .iter()
+                .map(|(k, v)| format!("{k} → {v}"))
+                .collect();
+            hints.push_str(&format!(" По умолчанию: {}.", pairs.join(", ")));
+        }
         let description = format!(
-            "Управление умным домом Tuya по локальной сети. Комнаты и устройства: {summary}. \\
-             action=list — список; state — состояние; set — включить/выключить, яркость, цвет, \\
-             температура, режим; adjust — изменить на delta (теплее/холоднее, ярче/тусклее). \\
-             В target используй точное название устройства, в room — точное название комнаты. \\
-             Группы: «весь свет», «розетки», «лампа». Если устройств с похожим названием \\
-             несколько и пользователь не назвал комнату — уточни у пользователя, перечислив \\
-             варианты с комнатами. Неизвестные, запрещённые и критичные устройства недоступны."
+            "Управление умным домом Tuya по локальной сети. Комнаты и устройства: {summary}.{hints} \
+             action=list — список; state — состояние; set — включить/выключить, яркость, цвет, \
+             температура, режим; adjust — изменить на delta (теплее/холоднее, ярче/тусклее); \
+             set_alias — запомнить псевдоним (alias + target, например «лампа» → «A61»); \
+             set_default — назначить основное устройство (target + опционально category). \
+             В target используй точное название устройства, псевдоним или «лампа»/«свет». \
+             Если задан псевдоним или основное устройство — сразу применяй его без уточнений. \
+             Неизвестные, запрещённые и критичные устройства недоступны."
         );
         ToolDefinition::new(
             "smart_home",
@@ -285,9 +439,11 @@ impl SmartHome {
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "state", "set", "adjust"]},
+                    "action": {"type": "string", "enum": ["list", "state", "set", "adjust", "set_alias", "set_default"]},
                     "target": {"type": "string", "maxLength": 120},
                     "room": {"type": "string", "maxLength": 80},
+                    "alias": {"type": "string", "maxLength": 80},
+                    "category": {"type": "string", "maxLength": 40},
                     "power": {"type": "boolean"},
                     "brightness": {"type": "integer", "minimum": 0, "maximum": 100},
                     "brightness_delta": {"type": "integer", "minimum": -100, "maximum": 100},
@@ -322,6 +478,24 @@ impl SmartHome {
             Action::List => Ok(self.list_text()),
             Action::State => self.state_text(&request).await,
             Action::Set | Action::Adjust => self.apply_text(&request).await,
+            Action::SetAlias => {
+                let alias = request
+                    .alias
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("smart_home: для set_alias нужен alias"))?;
+                let target = request
+                    .target
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("smart_home: для set_alias нужен target"))?;
+                self.set_alias(alias, target)
+            }
+            Action::SetDefault => {
+                let target = request
+                    .target
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("smart_home: для set_default нужен target"))?;
+                self.set_default(target, request.category.as_deref())
+            }
         }
     }
 
@@ -415,6 +589,7 @@ impl SmartHome {
     }
 
     async fn apply_text(&self, request: &Request) -> Result<String> {
+        let eff = self.effective_config();
         if request
             .target
             .as_deref()
@@ -427,6 +602,7 @@ impl SmartHome {
                 .map(str::trim)
                 .unwrap_or_default()
                 .is_empty()
+            && eff.default_device.is_none()
         {
             bail!("не указано устройство или комната");
         }
@@ -607,10 +783,11 @@ impl SmartHome {
         request: &Request,
         mode: SelectMode,
     ) -> Result<Selection> {
+        let eff = self.effective_config();
         select(
             records,
             policies,
-            &self.inner.cfg,
+            &eff,
             request.target.as_deref(),
             request.room.as_deref(),
             mode,
@@ -1211,6 +1388,34 @@ fn validate_request(request: &Request) -> Result<()> {
                 || request.temperature.is_some() && request.temperature_delta.is_some()
             {
                 bail!("нельзя одновременно задавать значение и delta для одного параметра");
+            }
+        }
+        Action::SetAlias => {
+            if request
+                .alias
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+                || request
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                bail!("для action=set_alias нужны alias и target");
+            }
+        }
+        Action::SetDefault => {
+            if request
+                .target
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                bail!("для action=set_default нужен target");
             }
         }
     }

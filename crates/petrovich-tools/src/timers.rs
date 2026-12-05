@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::Instant;
 
+/// Максимальный шаг сна таймеров/будильников: при скачке системного времени
+/// после синхронизации NTP (например, 1970 → 2026) задача пересчитает остаток
+/// не позже чем через 30 секунд.
+const CLOCK_CHECK_STEP: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug)]
 pub struct TimerFired {
     pub id: u64,
@@ -36,7 +41,6 @@ pub struct TimerInfo {
 struct Entry {
     label: String,
     deadline: SystemTime,
-    end: Instant,
     cancel: oneshot::Sender<()>,
 }
 
@@ -169,13 +173,12 @@ impl TimerManager {
             tracing::warn!("таймер {id}: слишком большой срок");
             return;
         };
-        let (cancel, cancelled) = oneshot::channel();
+        let (cancel, mut cancelled) = oneshot::channel();
         map.insert(
             id,
             Entry {
                 label: label.clone(),
                 deadline,
-                end,
                 cancel,
             },
         );
@@ -187,9 +190,19 @@ impl TimerManager {
 
         let timers = self.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep_until(end) => {}
-                _ = cancelled => return,
+            loop {
+                let wait = deadline
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default();
+                if wait.is_zero() {
+                    break;
+                }
+                let step = wait.min(CLOCK_CHECK_STEP);
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    _ = tokio::time::sleep(step) => {}
+                }
             }
             let entry = timers.inner.lock().await.remove(&id);
             let Some(entry) = entry else { return };
@@ -232,14 +245,14 @@ impl TimerManager {
     }
 
     pub async fn list(&self) -> Vec<TimerInfo> {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let map = self.inner.lock().await;
         let mut out: Vec<TimerInfo> = map
             .iter()
             .map(|(id, e)| TimerInfo {
                 id: *id,
                 label: e.label.clone(),
-                remaining_s: e.end.saturating_duration_since(now).as_secs(),
+                remaining_s: e.deadline.duration_since(now).unwrap_or_default().as_secs(),
             })
             .collect();
         out.sort_by_key(|t| t.remaining_s);
@@ -495,13 +508,19 @@ impl AlarmManager {
         let mut deadline = entry.deadline;
         tokio::spawn(async move {
             loop {
-                let wait = deadline
-                    .duration_since(SystemTime::now())
-                    .unwrap_or_default();
-                tokio::select! {
-                    biased;
-                    _ = &mut cancelled => return,
-                    _ = tokio::time::sleep(wait) => {}
+                loop {
+                    let wait = deadline
+                        .duration_since(SystemTime::now())
+                        .unwrap_or_default();
+                    if wait.is_zero() {
+                        break;
+                    }
+                    let step = wait.min(CLOCK_CHECK_STEP);
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancelled => return,
+                        _ = tokio::time::sleep(step) => {}
+                    }
                 }
                 let alarm = {
                     let mut map = alarms.inner.lock().await;

@@ -6,6 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["spotify", "youtube", "byedpi", "web-ui"]
+spotify = ["dep:librespot"]
+youtube = ["dep:symphonia"]
+byedpi = []
+web-ui = []
+
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -22,13 +29,13 @@ petrovich-providers = { workspace = true }
 petrovich-tools = { workspace = true }
 libc = { workspace = true }
 petrovich-wakeword = { workspace = true }
-librespot = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks", "blocking"] }
-symphonia = { version = "0.6", default-features = false, features = ["aac", "isomp4"] }
+symphonia = { version = "0.6", default-features = false, features = ["aac", "isomp4"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
 webpki-roots = "1"
 url = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "process", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "process", "fs", "net", "io-util"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

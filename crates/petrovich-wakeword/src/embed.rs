@@ -45,6 +45,7 @@ struct Stage {
 
 pub struct EmbedNet {
     stages: Vec<Stage>,
+    scratch: Vec<f32>,
 }
 
 impl EmbedNet {
@@ -130,7 +131,10 @@ impl EmbedNet {
         if width != 1 || channels != EMB_DIM {
             bail!("выход сети {width}x{channels}, нужно 1x{EMB_DIM}");
         }
-        let mut net = Self { stages };
+        let mut net = Self {
+            stages,
+            scratch: Vec::with_capacity(MAX_ROWS_IN * 16 * 96),
+        };
         net.reset();
         Ok(net)
     }
@@ -146,7 +150,9 @@ impl EmbedNet {
     /// Подаёт `rows` мел-кадров (row-major, 32 значения), возвращает
     /// завершённые эмбеддинги в ряд.
     pub fn push(&mut self, input: &[f32], rows: usize) -> Vec<f32> {
-        let mut current = input[..rows * super::mel::MEL_BINS].to_vec();
+        let mut current = std::mem::take(&mut self.scratch);
+        current.clear();
+        current.extend_from_slice(&input[..rows * super::mel::MEL_BINS]);
         let mut cur_rows = rows;
         for idx in 0..self.stages.len() {
             let (kind, w, cin, nbuf) = {
@@ -193,6 +199,7 @@ impl EmbedNet {
                 .copy_within((total - keep_rows) * row..total * row, 0);
             stage.nbuf = keep_rows;
             if new_rows == 0 {
+                self.scratch = current;
                 return Vec::new();
             }
             let (ow, oc) = out_geometry;
@@ -201,7 +208,9 @@ impl EmbedNet {
             current.extend_from_slice(&stage.out[..out_len]);
             cur_rows = new_rows;
         }
-        current
+        let result = current.clone();
+        self.scratch = current;
+        result
     }
 }
 
@@ -221,15 +230,12 @@ fn apply_conv(c: &Conv, input: &[f32], h: usize, w: usize, out: &mut [f32], act:
                 for x in x0..x1 {
                     let src = &input[((y + ky) * w + (x + kx - pad)) * c.ci..][..c.ci];
                     let dst = &mut out[(y * w + x) * c.co..][..c.co];
-                    for ci in 0..c.ci {
-                        let s = src[ci];
+                    for (ci, &s) in src.iter().enumerate() {
                         if s == 0.0 {
                             continue;
                         }
                         let wr = &wt[ci * c.co..][..c.co];
-                        for co in 0..c.co {
-                            dst[co] += s * wr[co];
-                        }
+                        fmac_row(dst, wr, s);
                     }
                 }
             }
@@ -240,6 +246,58 @@ fn apply_conv(c: &Conv, input: &[f32], h: usize, w: usize, out: &mut [f32], act:
             if *v < 0.0 {
                 *v = (*v * 0.2).max(-0.4);
             }
+        }
+    }
+}
+
+/// Векторизованное `dst[i] += s * wr[i]`. На AArch64 использует NEON `vmlaq_f32`;
+/// на ARMv7 (+neon) и x86_64 развёрнуто по 8 для автовекторизации LLVM без
+/// проверки границ внутри цикла.
+#[inline]
+fn fmac_row(dst: &mut [f32], wr: &[f32], s: f32) {
+    debug_assert_eq!(dst.len(), wr.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{vdupq_n_f32, vld1q_f32, vmlaq_f32, vst1q_f32};
+        let mut i = 0usize;
+        let len = dst.len();
+        // SAFETY: i + 4 <= len гарантирует валидность чтения/записи 4 f32.
+        unsafe {
+            let sv = vdupq_n_f32(s);
+            while i + 4 <= len {
+                let d = vld1q_f32(dst.as_ptr().add(i));
+                let w = vld1q_f32(wr.as_ptr().add(i));
+                let r = vmlaq_f32(d, w, sv);
+                vst1q_f32(dst.as_mut_ptr().add(i), r);
+                i += 4;
+            }
+        }
+        while i < len {
+            dst[i] += s * wr[i];
+            i += 1;
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut d_chunks = dst.chunks_exact_mut(8);
+        let mut w_chunks = wr.chunks_exact(8);
+        for (dc, wc) in d_chunks.by_ref().zip(w_chunks.by_ref()) {
+            dc[0] += s * wc[0];
+            dc[1] += s * wc[1];
+            dc[2] += s * wc[2];
+            dc[3] += s * wc[3];
+            dc[4] += s * wc[4];
+            dc[5] += s * wc[5];
+            dc[6] += s * wc[6];
+            dc[7] += s * wc[7];
+        }
+        for (d, w) in d_chunks
+            .into_remainder()
+            .iter_mut()
+            .zip(w_chunks.remainder())
+        {
+            *d += s * *w;
         }
     }
 }

@@ -75,6 +75,44 @@ class Tests(unittest.TestCase):
         self.assertIn('assets = "/data/petrovich/assets/oww.bin"', updated)
         self.assertNotIn("wakeword.json", updated)
 
+    def test_pick_release_assets_and_verify_sha256(self):
+        import hashlib
+        import tempfile
+
+        release = {
+            "tag_name": "v0.4.0",
+            "assets": [
+                {
+                    "name": "petrovich-assistant-0.4.0-armv7.tar.gz",
+                    "browser_download_url": "https://example.invalid/petrovich-assistant-0.4.0-armv7.tar.gz",
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://example.invalid/SHA256SUMS",
+                },
+                {
+                    "name": "SHA256SUMS.minisig",
+                    "browser_download_url": "https://example.invalid/SHA256SUMS.minisig",
+                },
+            ],
+        }
+        ver, tar_url, sums_url, sig_url = ji.pick_release_assets(release, "armv7")
+        self.assertEqual(ver, "0.4.0")
+        self.assertTrue(tar_url.endswith(".tar.gz"))
+        self.assertTrue(sums_url.endswith("SHA256SUMS"))
+        self.assertTrue(sig_url.endswith(".minisig"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "petrovich-assistant-0.4.0-armv7.tar.gz"
+            p.write_bytes(b"release-bytes")
+            good = hashlib.sha256(b"release-bytes").hexdigest()
+            self.assertEqual(
+                ji.verify_sha256_file(p, f"{good}  petrovich-assistant-0.4.0-armv7.tar.gz\n"),
+                good,
+            )
+            with self.assertRaises(ji.InstallError):
+                ji.verify_sha256_file(p, f"{'0' * 64}  petrovich-assistant-0.4.0-armv7.tar.gz\n")
+
 
 if __name__ == "__main__":
     unittest.main()

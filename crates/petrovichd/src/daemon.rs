@@ -6,11 +6,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use petrovich_audio::frontend::{AudioEngine, AudioInput, PlaybackHandle};
+use petrovich_audio::frontend::{AudioEngine, PlaybackHandle};
 use petrovich_audio::spotter::{Command, CommandSpotter};
 use petrovich_audio::LocalChime;
 use petrovich_core::chat::ChatMessage;
-use petrovich_core::config::{Config, DialogConfig, LoadedConfig};
+use petrovich_core::config::{Config, DialogConfig, LoadedConfig, VadMode};
 use petrovich_core::events::{UiAlert, UiEvent, UiNotice, VoiceState};
 use petrovich_core::history::ConversationHistory;
 use petrovich_core::memory::{inject_shared, Memory, SharedMemory};
@@ -29,11 +29,19 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "byedpi")]
 use crate::byedpi::ByeDpi;
+use crate::detector_worker::{self, AnalyzedAudio, DetectStage, DetectorControl};
+use crate::ipc::{self, ControlCommand, ControlRequest, ControlResponse};
 use crate::music::CommandMusic;
+#[cfg(feature = "spotify")]
 use crate::netbridge::HttpConnectBridge;
+#[cfg(feature = "spotify")]
 use crate::spotify::start_resilient;
-use crate::turn::{run_turn, speak_text, NoRequest, TurnContext, TurnOutcome};
+use crate::turn::{
+    run_text_turn, run_turn, speak_text, NoRequest, TurnContext, TurnOutcome, TurnTimings,
+};
+#[cfg(feature = "youtube")]
 use crate::youtube::YouTubePlayer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +106,9 @@ struct VolumeUpdate {
 }
 
 struct App {
+    config_path: PathBuf,
     dialog: DialogConfig,
+    vad_follow_up_bonus_db: f32,
     mode: Mode,
     muted: bool,
     follow_deadline: Option<tokio::time::Instant>,
@@ -117,6 +127,7 @@ struct App {
     task: Option<JoinHandle<()>>,
     ui: mpsc::UnboundedSender<UiEvent>,
     playback: PlaybackHandle,
+    #[cfg(feature = "youtube")]
     youtube: Option<Arc<YouTubePlayer>>,
     alarms: AlarmManager,
     /// Звук до активации: «Петрович, какая погода?» без паузы после имени.
@@ -125,8 +136,7 @@ struct App {
     volume_requests: mpsc::Sender<i32>,
     music: Option<Arc<dyn MusicControl>>,
     chime: Arc<LocalChime>,
-    commands: Option<CommandSpotter>,
-    wake: Option<WakeWord>,
+    detect_ctrl: Arc<DetectorControl>,
     vad: petrovich_audio::vad::Vad,
     /// Есть ли эхоподавление (VQE или NLMS) у последнего кадра. Обработка
     /// идёт в потоке захвата, демону приходит готовый признак.
@@ -150,16 +160,13 @@ struct App {
     ringing_alarm: Option<AlarmFired>,
     /// Последний озвученный ответ: локальная команда «повтори».
     last_answer: String,
+    /// Тайминги последнего хода диалога (для `petrovichctl live` и Web UI).
+    last_timings: Option<TurnTimings>,
 }
 
 pub async fn run(loaded: LoadedConfig) -> Result<()> {
+    let config_path = loaded.path.clone();
     let cfg = loaded.config;
-    // Демон часто запускают из SSH или руками. Закрытие терминала не должно
-    // выключать помощника: штатная остановка — SIGTERM/SIGINT.
-    // SAFETY: SIG_IGN не разыменовывает указатели и действует на весь процесс.
-    unsafe {
-        libc::signal(libc::SIGHUP, libc::SIG_IGN);
-    }
     if let Some(tz) = &cfg.daemon.timezone {
         std::env::set_var("TZ", tz);
     }
@@ -248,6 +255,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     )?
     .with_fetch_client_proxy(cfg.tools.web_timeout_ms, cfg.network.proxy.trim())?
     .with_search_api(search_key.clone());
+    #[cfg(feature = "spotify")]
     let mut spotify_bridge = None;
     let command_music = || {
         CommandMusic::new(cfg.tools.music_command.clone()).map(|m| {
@@ -257,44 +265,52 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         })
     };
     let music: Option<Arc<dyn MusicControl>> = if cfg.modules.spotify {
-        let mut scfg = cfg.spotify.clone();
-        if scfg.cache_dir.is_none() {
-            scfg.cache_dir = Some(cfg.spotify_cache_dir());
-        }
-        if scfg.proxy.trim().is_empty() {
-            scfg.proxy = cfg.network.proxy.clone();
-        }
-        // librespot умеет только HTTP CONNECT. Для SOCKS5 поднимаем
-        // локальный мост в этом же процессе и отдаём librespot его URL.
-        if scfg.proxy.starts_with("socks5://") || scfg.proxy.starts_with("socks5h://") {
-            match HttpConnectBridge::start(&scfg.proxy).await {
-                Ok(bridge) => {
-                    tracing::info!(
-                        "Spotify: SOCKS5 через локальный HTTP CONNECT {}",
-                        bridge.url()
-                    );
-                    scfg.proxy = bridge.url().to_owned();
-                    spotify_bridge = Some(bridge);
-                }
-                Err(e) => tracing::warn!("Spotify: SOCKS5-мост не запущен: {e:#}"),
-            }
-        }
-        // Демон стартует раньше hysteria2: первая попытка может не пройти.
-        // Тогда музыкальный backend остаётся доступен и подключается в фоне.
-        match start_resilient(
-            scfg,
-            loaded.secrets.clone(),
-            cfg.audio.playback_pcm.clone(),
-            Some(cfg.daemon.state_dir.join("spotify.json")),
-            search_key.clone(),
-        )
-        .await
+        #[cfg(feature = "spotify")]
         {
-            Some(spotify) => Some(spotify),
-            None => {
-                tracing::warn!("Spotify включён, но нет учётных данных; модуль не запущен");
-                command_music()
+            let mut scfg = cfg.spotify.clone();
+            if scfg.cache_dir.is_none() {
+                scfg.cache_dir = Some(cfg.spotify_cache_dir());
             }
+            if scfg.proxy.trim().is_empty() {
+                scfg.proxy = cfg.network.proxy.clone();
+            }
+            // librespot умеет только HTTP CONNECT. Для SOCKS5 поднимаем
+            // локальный мост в этом же процессе и отдаём librespot его URL.
+            if scfg.proxy.starts_with("socks5://") || scfg.proxy.starts_with("socks5h://") {
+                match HttpConnectBridge::start(&scfg.proxy).await {
+                    Ok(bridge) => {
+                        tracing::info!(
+                            "Spotify: SOCKS5 через локальный HTTP CONNECT {}",
+                            bridge.url()
+                        );
+                        scfg.proxy = bridge.url().to_owned();
+                        spotify_bridge = Some(bridge);
+                    }
+                    Err(e) => tracing::warn!("Spotify: SOCKS5-мост не запущен: {e:#}"),
+                }
+            }
+            // Демон стартует раньше hysteria2: первая попытка может не пройти.
+            // Тогда музыкальный backend остаётся доступен и подключается в фоне.
+            match start_resilient(
+                scfg,
+                loaded.secrets.clone(),
+                cfg.audio.playback_pcm.clone(),
+                Some(cfg.daemon.state_dir.join("spotify.json")),
+                search_key.clone(),
+            )
+            .await
+            {
+                Some(spotify) => Some(spotify),
+                None => {
+                    tracing::warn!("Spotify включён, но нет учётных данных; модуль не запущен");
+                    command_music()
+                }
+            }
+        }
+        #[cfg(not(feature = "spotify"))]
+        {
+            tracing::warn!("Spotify включён в конфиге, но бинарник собран без feature `spotify`");
+            command_music()
         }
     } else {
         tracing::info!("Spotify выключен в конфигурации");
@@ -302,6 +318,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     };
     // Мост должен жить столько же, сколько демон: librespot держит
     // постоянные TCP-соединения к Spotify.
+    #[cfg(feature = "spotify")]
     let _spotify_bridge = spotify_bridge;
     let app_music = music.clone();
     let commands = if cfg.commands.enabled {
@@ -321,8 +338,11 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "youtube")]
     let youtube_on = cfg.modules.youtube && cfg.tools.enabled.iter().any(|t| t == "youtube");
+    #[allow(unused_mut)]
     let mut tools_cfg = cfg.tools.clone();
+    #[cfg(all(feature = "youtube", feature = "byedpi"))]
     let byedpi = if youtube_on && cfg.modules.byedpi && cfg.tools.youtube_proxy.trim().is_empty() {
         match ByeDpi::start(&cfg.byedpi, cfg.byedpi_state_path()).await {
             Ok(b) => Some(b),
@@ -337,17 +357,14 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         }
         None
     };
+    #[cfg(all(feature = "youtube", feature = "byedpi"))]
     if let Some(b) = &byedpi {
-        // Прокси ставится всегда, включая passthrough: локальный SOCKS
-        // тогда просто прозрачно пересылает пакеты. Если оставить прямой
-        // путь (как было раньше), сохранённый passthrough навсегда
-        // отключал обход — и проверка стратегий, и само воспроизведение
-        // шли мимо byedpi до перезапуска демона.
         if b.is_direct() {
             tracing::info!("YouTube: выбран passthrough, прокси прозрачен");
         }
         tools_cfg.youtube_proxy = b.proxy_url();
     }
+    #[cfg(feature = "youtube")]
     let youtube = if youtube_on {
         Some(
             YouTubePlayer::new(&tools_cfg, cfg.audio.playback_pcm.clone())?
@@ -357,6 +374,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         tracing::info!("YouTube выключен в конфигурации");
         None
     };
+    #[cfg(all(feature = "youtube", feature = "byedpi"))]
     if let (Some(bp), Some(yt)) = (byedpi.clone(), youtube.clone()) {
         let tools = tools_cfg.clone();
         let video = bp.probe_video().to_owned();
@@ -412,6 +430,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         cfg.hardware.volume_step,
     )
     .with_volume_chimes(cfg.dialog.state_chimes);
+    #[cfg(feature = "youtube")]
     if let Some(yt) = &youtube {
         tools = tools.with_youtube(yt.clone());
     }
@@ -507,15 +526,22 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     let hardware = petrovich_hw::start(profile, &hw_cfg, &indication, ui_rx);
     let mut buttons = hardware.buttons;
 
+    let tts_cache = crate::tts_cache::TtsCache::with_disk(
+        cfg.tts.cache_max_entries,
+        cfg.tts_cache_dir(),
+        cfg.tts.cache_disk_max_bytes,
+    );
     let turn = TurnContext {
         llm,
         stt,
         tts,
-        tts_cache: crate::tts_cache::TtsCache::default(),
+        tts_cache,
         tools,
         playback: playback.clone(),
         speech_started: None,
         max_tool_rounds: cfg.dialog.max_tool_rounds,
+        local_intents: cfg.dialog.local_intents,
+        follow_up_after_command: cfg.dialog.follow_up_after_command,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mut vad = petrovich_audio::vad::Vad::new(
@@ -531,10 +557,35 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         cfg.vad.absolute_db,
     );
     vad.set_activation_boost(cfg.vad.activation_boost_db, cfg.vad.activation_boost_ms);
+    if cfg.vad.mode == VadMode::Tflite {
+        if let Some(model_path) = &cfg.vad.tflite_model {
+            match petrovich_audio::tflite_vad::TfliteVad::load(model_path, cfg.vad.tflite_threshold)
+            {
+                Ok(tf) => {
+                    tracing::info!(
+                        "VAD: нейросетевой TFLite ({}, порог {:.2})",
+                        model_path.display(),
+                        tf.threshold()
+                    );
+                    vad = vad.with_tflite(tf);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "VAD: TFLite недоступен ({e:#}); используется энергетический VAD"
+                    );
+                }
+            }
+        }
+    }
     tracing::info!(
-        "VAD: стартовый порог {:.1} dBFS, шумовая полка {:.1} dBFS",
+        "VAD: стартовый порог {:.1} dBFS, шумовая полка {:.1} dBFS, режим={}",
         vad.threshold_db(),
-        vad.noise_db()
+        vad.noise_db(),
+        if vad.uses_tflite() {
+            "tflite"
+        } else {
+            "energy"
+        }
     );
     let history = ConversationHistory::new(
         cfg.llm.system_prompt.clone(),
@@ -542,12 +593,37 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         cfg.dialog.history_chars,
         Duration::from_secs(cfg.dialog.history_ttl_s),
     );
+    let started = Instant::now();
+    let detect_ctrl = DetectorControl::new(started, cfg.dialog.barge_in);
+    let mut analyzed = detector_worker::spawn(capture, wake, commands, detect_ctrl.clone())?;
+    let (ipc_tx, mut ipc_rx) = mpsc::channel::<ControlRequest>(16);
+    let _ipc_guard = match ipc::start(&cfg.control_socket_path(), ipc_tx.clone()) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            tracing::warn!("IPC-сокет не запущен: {e:#}");
+            None
+        }
+    };
+    #[cfg(feature = "web-ui")]
+    let _webui_guard = if cfg.modules.web_ui {
+        match crate::webui::start(&cfg.web_ui, &loaded.secrets, ipc_tx.clone()).await {
+            Ok(g) => Some(g),
+            Err(e) => {
+                tracing::warn!("Web UI не запущен: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let (task_tx, mut task_rx) = mpsc::channel(4);
     let (speech_tx, mut speech_rx) = mpsc::unbounded_channel();
     let (volume_requests, mut volume_results) = volume_worker(volume);
     let heartbeat = heartbeat_path(&cfg.daemon.pid_file);
     let mut app = App {
+        config_path,
         dialog: cfg.dialog.clone(),
+        vad_follow_up_bonus_db: cfg.vad.follow_up_margin_bonus_db,
         mode: Mode::Idle,
         muted: hardware.initial_mute.unwrap_or(false),
         follow_deadline: None,
@@ -563,6 +639,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         task: None,
         ui: ui_tx,
         playback,
+        #[cfg(feature = "youtube")]
         youtube,
         alarms: app_alarms,
         pre_roll: VecDeque::new(),
@@ -571,8 +648,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         volume_requests,
         music: app_music,
         chime,
-        commands,
-        wake,
+        detect_ctrl,
         vad,
         echo_cancelled: false,
         history,
@@ -580,22 +656,24 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         turn,
         task_tx,
         speech_tx,
-        started: Instant::now(),
+        started,
         heartbeat: heartbeat.clone(),
         announcement: None,
         pending_alerts: VecDeque::new(),
         volume_step: cfg.hardware.volume_step,
         ringing_alarm: None,
         last_answer: String::new(),
+        last_timings: None,
     };
+    app.detect_ctrl.set_muted(app.muted);
     let _ = app.ui.send(UiEvent::Muted(app.muted));
     app.enter_idle();
 
-    let mut capture = capture;
     let mut have_buttons = true;
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sigterm = signal(SignalKind::terminate()).context("SIGTERM")?;
+    let mut sighup = signal(SignalKind::hangup()).context("SIGHUP")?;
     let shutdown = async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
@@ -609,6 +687,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     tracing::info!("petrovichd {} готов", petrovich_core::VERSION);
     loop {
         app.start_next_alert();
+        app.sync_detector_state();
         let deadline = match (app.follow_deadline, app.hard_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -625,6 +704,16 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                 tracing::info!("остановка по сигналу");
                 break;
             }
+            _ = sighup.recv() => {
+                tracing::info!("SIGHUP: перечитываю конфигурацию");
+                match app.reload_config() {
+                    Ok(msg) => tracing::info!("перезагрузка конфига: {msg}"),
+                    Err(e) => tracing::warn!("перезагрузка конфига не удалась: {e:#}"),
+                }
+            }
+            Some(req) = ipc_rx.recv() => {
+                app.on_control(req).await;
+            }
             _ = ticker.tick() => {
                 app.tick();
                 if app.ringing_alarm.as_ref().is_some_and(|alarm| !alarm.is_active()) {
@@ -634,7 +723,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             _ = follow => {
                 app.on_listen_timeout();
             }
-            block = capture.recv() => {
+            block = analyzed.recv() => {
                 match block {
                     Some(b) => app.on_block(b),
                     None => break,
@@ -686,6 +775,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     app.abort_turn();
     app.stop_announcement();
     app.playback.stop();
+    #[cfg(feature = "youtube")]
     if let Some(yt) = &app.youtube {
         yt.stop_playback();
     }
@@ -760,21 +850,291 @@ fn error_reason(error: &str) -> Option<&'static str> {
 }
 
 impl App {
+    fn sync_detector_state(&self) {
+        let stage = match self.mode {
+            Mode::Idle => DetectStage::Idle,
+            Mode::Listening if self.follow_up => DetectStage::ListeningFollowUp,
+            Mode::Listening => DetectStage::Listening,
+            Mode::Thinking => DetectStage::Thinking,
+        };
+        self.detect_ctrl.set_stage(stage);
+        self.detect_ctrl.set_muted(self.muted);
+        self.detect_ctrl
+            .set_announcement(self.announcement.is_some());
+        self.detect_ctrl.set_barge_in(self.dialog.barge_in);
+        self.detect_ctrl.set_playback_state(
+            self.playback.is_playing(),
+            self.media_playing(),
+            self.vad.in_speech(),
+        );
+    }
+
+    fn reload_config(&mut self) -> Result<String> {
+        let loaded = Config::load(&self.config_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cfg = loaded.config;
+        let mut stt_cfg = cfg.stt.clone();
+        stt_cfg.proxy = cfg.proxy_for(&stt_cfg.proxy).to_owned();
+        let mut tts_cfg = cfg.tts.clone();
+        tts_cfg.proxy = cfg.proxy_for(&tts_cfg.proxy).to_owned();
+        let mut llm_cfg = cfg.llm.clone();
+        llm_cfg.proxy = cfg.proxy_for(&llm_cfg.proxy).to_owned();
+        let stt = Arc::from(stt_from_config(&stt_cfg, &loaded.secrets)?);
+        let tts = Arc::from(tts_from_config(&tts_cfg, &loaded.secrets)?);
+        let llm = Arc::new(OpenAiLlm::new(&llm_cfg, &loaded.secrets)?);
+        self.turn.stt = stt;
+        self.turn.tts = tts;
+        self.turn.llm = llm;
+        self.turn.max_tool_rounds = cfg.dialog.max_tool_rounds;
+        self.turn.local_intents = cfg.dialog.local_intents;
+        self.turn.follow_up_after_command = cfg.dialog.follow_up_after_command;
+        self.dialog = cfg.dialog.clone();
+        self.vad_follow_up_bonus_db = cfg.vad.follow_up_margin_bonus_db;
+        self.max_utterance_ms = cfg.vad.max_utterance_ms.max(1_000);
+        self.volume_step = cfg.hardware.volume_step;
+        self.vad.update_params(
+            cfg.vad.min_speech_ms,
+            cfg.vad.silence_ms,
+            cfg.vad.short_silence_ms,
+            cfg.vad.short_utterance_ms,
+            cfg.vad.resume_pause_ms,
+            cfg.vad.max_utterance_ms,
+            cfg.vad.energy_margin_db,
+            cfg.vad.absolute_db,
+            cfg.vad.activation_boost_db,
+            cfg.vad.activation_boost_ms,
+        );
+        self.history.set_system_prompt(cfg.llm.system_prompt);
+        if let Some(memory) = &self.memory {
+            if let Ok(mut guard) = memory.write() {
+                guard.update_limits(
+                    cfg.memory.max_entries,
+                    cfg.memory.max_chars,
+                    cfg.memory.prompt_chars,
+                );
+            }
+        }
+        self.detect_ctrl.set_barge_in(self.dialog.barge_in);
+        Ok(format!(
+            "конфигурация обновлена (LLM {}, STT {:?}, TTS {:?})",
+            cfg.llm.model, cfg.stt.provider, cfg.tts.provider
+        ))
+    }
+
+    async fn on_control(&mut self, req: ControlRequest) {
+        let resp = match req.command {
+            ControlCommand::Status => {
+                let (mem_pinned, mem_facts) = self
+                    .memory
+                    .as_ref()
+                    .and_then(|m| m.read().ok())
+                    .map(|m| (m.pinned().len(), m.facts().len()))
+                    .unwrap_or((0, 0));
+                let timers = self.turn.tools.timer_manager().count().await;
+                let alarms = self.alarms.count().await;
+                ControlResponse::ok_data(serde_json::json!({
+                    "version": petrovich_core::VERSION,
+                    "mode": format!("{:?}", self.mode),
+                    "uptime_s": self.started.elapsed().as_secs(),
+                    "muted": self.muted,
+                    "follow_up": self.follow_up,
+                    "media_playing": self.media_playing(),
+                    "vad_noise_db": (self.vad.noise_db() * 10.0).round() / 10.0,
+                    "vad_threshold_db": (self.vad.threshold_db() * 10.0).round() / 10.0,
+                    "vad_tflite": self.vad.uses_tflite(),
+                    "timers": timers,
+                    "alarms": alarms,
+                    "memory_pinned": mem_pinned,
+                    "memory_facts": mem_facts,
+                    "last_timings": self.last_timings,
+                }))
+            }
+            ControlCommand::Say { text } => {
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    ControlResponse::err("пустой текст для озвучки")
+                } else {
+                    self.announce(text, None, AfterAnnouncement::Idle);
+                    ControlResponse::ok_msg("поставлено в озвучку")
+                }
+            }
+            ControlCommand::Ask { text, speak } => {
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    ControlResponse::err("пустой вопрос")
+                } else {
+                    self.history.expire_if_idle();
+                    let mut snapshot = self.history.snapshot();
+                    if let Some(memory) = &self.memory {
+                        inject_shared(memory, &mut snapshot);
+                    }
+                    let mut ctx = self.turn.clone();
+                    ctx.cancelled = Arc::default();
+                    ctx.playback = self.playback.for_current_generation();
+                    match run_text_turn(&ctx, snapshot, text, speak).await {
+                        Ok(outcome) => {
+                            self.last_timings = Some(outcome.timings.clone());
+                            if !outcome.spoken.is_empty() {
+                                let user = outcome.messages.first().cloned();
+                                if !self.history.push_turn(outcome.messages) {
+                                    if let Some(user) = user {
+                                        self.history.push_turn(vec![
+                                            user,
+                                            ChatMessage::assistant(&outcome.spoken),
+                                        ]);
+                                    }
+                                }
+                                self.last_answer = outcome.spoken.clone();
+                            }
+                            ControlResponse::ok_data(serde_json::json!({
+                                "answer": outcome.spoken,
+                                "timings": outcome.timings,
+                            }))
+                        }
+                        Err(e) => ControlResponse::err(format!("{e:#}")),
+                    }
+                }
+            }
+            ControlCommand::Reload => match self.reload_config() {
+                Ok(msg) => ControlResponse::ok_msg(msg),
+                Err(e) => ControlResponse::err(format!("{e:#}")),
+            },
+            ControlCommand::MemoryList => match &self.memory {
+                Some(m) => {
+                    let g = m.read().unwrap_or_else(|e| e.into_inner());
+                    ControlResponse::ok_data(serde_json::json!({
+                        "pinned": g.pinned(),
+                        "facts": g.facts(),
+                    }))
+                }
+                None => ControlResponse::err("память выключена"),
+            },
+            ControlCommand::MemoryAdd { text, pinned } => match &self.memory {
+                Some(m) => {
+                    let res = {
+                        let mut g = m.write().unwrap_or_else(|e| e.into_inner());
+                        g.add_pinned(&text, pinned)
+                    };
+                    match res {
+                        Ok(true) => ControlResponse::ok_msg("сохранено"),
+                        Ok(false) => ControlResponse::ok_msg("уже есть в памяти"),
+                        Err(e) => ControlResponse::err(e.to_string()),
+                    }
+                }
+                None => ControlResponse::err("память выключена"),
+            },
+            ControlCommand::MemoryForget { text } => match &self.memory {
+                Some(m) => {
+                    let res = {
+                        let mut g = m.write().unwrap_or_else(|e| e.into_inner());
+                        g.forget(&text)
+                    };
+                    match res {
+                        Ok(n) => ControlResponse::ok_msg(format!("удалено записей: {n}")),
+                        Err(e) => ControlResponse::err(e.to_string()),
+                    }
+                }
+                None => ControlResponse::err("память выключена"),
+            },
+            ControlCommand::MemoryPin { text, pinned } => match &self.memory {
+                Some(m) => {
+                    let res = {
+                        let mut g = m.write().unwrap_or_else(|e| e.into_inner());
+                        if pinned {
+                            g.pin(&text)
+                        } else {
+                            g.unpin(&text)
+                        }
+                    };
+                    match res {
+                        Ok(n) => ControlResponse::ok_msg(format!("обновлено записей: {n}")),
+                        Err(e) => ControlResponse::err(e.to_string()),
+                    }
+                }
+                None => ControlResponse::err("память выключена"),
+            },
+            ControlCommand::Timers => {
+                let timers: Vec<serde_json::Value> = self
+                    .turn
+                    .tools
+                    .timer_manager()
+                    .list()
+                    .await
+                    .into_iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "id": t.id,
+                            "label": t.label,
+                            "remaining_s": t.remaining_s,
+                        })
+                    })
+                    .collect();
+                let alarms: Vec<serde_json::Value> = self
+                    .alarms
+                    .list()
+                    .await
+                    .into_iter()
+                    .map(|a| {
+                        serde_json::json!({
+                            "id": a.id,
+                            "label": a.label,
+                            "hour": a.hour,
+                            "minute": a.minute,
+                            "repeat": a.repeat,
+                            "ringing": a.ringing,
+                        })
+                    })
+                    .collect();
+                ControlResponse::ok_data(serde_json::json!({
+                    "timers": timers,
+                    "alarms": alarms,
+                }))
+            }
+            ControlCommand::Logs { lines } => {
+                let log_path = self
+                    .config_path
+                    .parent()
+                    .unwrap_or(Path::new("/data/petrovich"))
+                    .join("log/petrovichd.log");
+                match std::fs::read_to_string(&log_path) {
+                    Ok(content) => {
+                        let all: Vec<&str> = content.lines().collect();
+                        let take = lines.clamp(1, 500);
+                        let start = all.len().saturating_sub(take);
+                        ControlResponse::ok_data(serde_json::json!({
+                            "path": log_path.display().to_string(),
+                            "lines": &all[start..],
+                        }))
+                    }
+                    Err(e) => ControlResponse::err(format!("{}: {e}", log_path.display())),
+                }
+            }
+        };
+        let _ = req.reply.send(resp);
+    }
+
     fn tick(&mut self) {
         write_heartbeat(&self.heartbeat);
         self.update_media_display();
     }
 
     fn update_media_display(&mut self) {
+        #[cfg(feature = "youtube")]
         let video = self.youtube.as_ref().filter(|yt| yt.is_playing());
+        #[cfg(not(feature = "youtube"))]
+        let video: Option<&()> = None;
         let music = self
             .music
             .as_ref()
             .filter(|music| music.is_playing().unwrap_or(false));
         // Одно достоверное состояние плеера вместо событий от разных инструментов.
-        let position = if let Some(video) = video {
-            self.last_playback_video = true;
-            video.position_now()
+        let position = if let Some(_video) = video {
+            #[cfg(feature = "youtube")]
+            {
+                self.last_playback_video = true;
+                _video.position_now()
+            }
+            #[cfg(not(feature = "youtube"))]
+            None
         } else if let Some(music) = music {
             self.last_playback_video = false;
             music.position().ok().flatten()
@@ -796,14 +1156,13 @@ impl App {
 
     fn enter_idle(&mut self) {
         self.mode = Mode::Idle;
+        #[cfg(feature = "youtube")]
         if let Some(yt) = &self.youtube {
             yt.unduck();
         }
         self.release_music_duck();
         self.pre_roll.clear();
-        if let Some(wake) = self.wake.as_mut() {
-            wake.reset();
-        }
+        self.detect_ctrl.request_wake_reset();
         self.follow_deadline = None;
         self.hard_deadline = None;
         self.follow_up = false;
@@ -817,9 +1176,7 @@ impl App {
         self.hard_deadline = None;
         self.pre_roll.clear();
         self.vad.reset_utterance();
-        if let Some(wake) = self.wake.as_mut() {
-            wake.reset();
-        }
+        self.detect_ctrl.request_wake_reset();
         let _ = self.ui.send(UiEvent::State(VoiceState::Thinking));
     }
 
@@ -829,11 +1186,20 @@ impl App {
         if !preserve_utterance {
             self.vad.reset_utterance();
         }
-        self.vad.arm_activation_boost();
+        // После явной активации снижаем порог, чтобы не приходилось кричать.
+        // В пассивном follow-up, наоборот, НЕ снижаем порог и даём запас
+        // сверху, чтобы фоновый шум/ТВ не вызывали случайные реплики.
+        if follow_up {
+            self.vad.set_follow_up_bonus(self.vad_follow_up_bonus_db);
+        } else {
+            self.vad.set_follow_up_bonus(0.0);
+            self.vad.arm_activation_boost();
+        }
         tracing::info!(
-            "VAD: порог {:.1} dBFS (шум {:.1} dBFS)",
+            "VAD: порог {:.1} dBFS (шум {:.1} dBFS, follow_up={})",
             self.vad.threshold_db(),
-            self.vad.noise_db()
+            self.vad.noise_db(),
+            follow_up
         );
         let ms = if follow_up {
             self.dialog.follow_up_ms
@@ -848,9 +1214,7 @@ impl App {
             .saturating_add(self.max_utterance_ms)
             .saturating_add(1_000);
         self.hard_deadline = Some(now + Duration::from_millis(cap_ms));
-        if let Some(w) = self.wake.as_mut() {
-            w.reset();
-        }
+        self.detect_ctrl.request_wake_reset();
         let _ = self.ui.send(UiEvent::State(VoiceState::Listening));
     }
 
@@ -864,8 +1228,9 @@ impl App {
     fn play_feedback(&mut self, sound: ChimeSound) {
         match self.chime.play_timed(sound) {
             Ok(duration) => {
-                self.command_ignore_until =
-                    tokio::time::Instant::now() + duration + Duration::from_millis(120);
+                let ignore = duration + Duration::from_millis(120);
+                self.command_ignore_until = tokio::time::Instant::now() + ignore;
+                self.detect_ctrl.ignore_commands_for(ignore);
             }
             Err(e) => tracing::warn!("сигнал {sound:?}: {e}"),
         }
@@ -933,6 +1298,7 @@ impl App {
     }
 
     fn duck_for_listening(&mut self) {
+        #[cfg(feature = "youtube")]
         if let Some(yt) = &self.youtube {
             yt.duck();
         }
@@ -944,8 +1310,19 @@ impl App {
         }
     }
 
+    fn youtube_playing(&self) -> bool {
+        #[cfg(feature = "youtube")]
+        {
+            self.youtube.as_ref().is_some_and(|yt| yt.is_playing())
+        }
+        #[cfg(not(feature = "youtube"))]
+        {
+            false
+        }
+    }
+
     fn media_playing(&self) -> bool {
-        self.youtube.as_ref().is_some_and(|yt| yt.is_playing())
+        self.youtube_playing()
             || self
                 .music
                 .as_ref()
@@ -975,38 +1352,24 @@ impl App {
         }
     }
 
-    fn on_block(&mut self, input: AudioInput) {
-        let AudioInput {
+    fn on_block(&mut self, input: AnalyzedAudio) {
+        let AnalyzedAudio {
             frames,
             echo_cancelled,
         } = input;
         self.echo_cancelled = echo_cancelled;
-        let now = self.started.elapsed().as_millis() as u64;
-        for frame in frames {
+        for item in frames {
             if self.muted {
                 continue;
             }
+            let frame = item.frame;
             let media_playing = self.media_playing();
-            let capturing = self.mode == Mode::Listening
-                && !(self.follow_up && media_playing && !self.vad.in_speech());
-            let commands = if !capturing && tokio::time::Instant::now() >= self.command_ignore_until
-            {
-                match self.commands.as_mut() {
-                    Some(spotter) => spotter.feed(&frame.samples),
-                    None => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
-            for command in commands {
+            for command in item.commands {
                 if (self.mode == Mode::Listening || self.announcement.is_some())
                     && command != Command::Stop
                 {
                     continue;
                 }
-                // «Стоп» работает всегда: иначе ассистента не остановить
-                // голосом. Громкость и переключение из собственной озвучки
-                // или музыки без AEC — ложное срабатывание, их не пускаем.
                 if !accept_fast_command(
                     command,
                     self.playback.is_playing() || media_playing,
@@ -1019,9 +1382,6 @@ impl App {
                 }
                 self.on_command(command);
             }
-            // Пока звучит объявление (таймер, будильник), VAD и активация
-            // молчат: иначе собственный голос принимается за запрос, а
-            // «стоп» уже обработан выше.
             if self.announcement.is_some() {
                 continue;
             }
@@ -1036,19 +1396,12 @@ impl App {
                         self.vad.observe_background(&frame.samples);
                     }
                     self.remember_pre_roll(&frame.samples);
-                    let hits = self
-                        .wake
-                        .as_mut()
-                        .map(|w| w.push(&frame.samples, now))
-                        .unwrap_or_default();
-                    if let Some(d) = hits.first() {
+                    if let Some(d) = item.wake_hit {
                         tracing::info!("слово активации: score {:.4}", d.score);
                         self.activate(true);
                     }
                 }
                 Mode::Listening => {
-                    // С AEC можно продолжать фразу поверх сигнала активации.
-                    // Без AEC ждём только пока слышен сам сигнал.
                     if self.playback.is_playing() && !self.echo_cancelled {
                         continue;
                     }
@@ -1057,28 +1410,19 @@ impl App {
                         .ceil()
                         .clamp(0.0, 4.0) as u8;
                     let _ = self.ui.send(UiEvent::InputLevel(level));
-                    // В follow-up окно открыто без слова активации, но
-                    // человек всё равно может начать с «Петрович». Раньше
-                    // wakeword здесь не работал: имя уходило в STT, после
-                    // strip оставалась пустая фраза, и окно закрывалось.
-                    if self.follow_up {
-                        let hit = self
-                            .wake
-                            .as_mut()
-                            .is_some_and(|w| !w.push(&frame.samples, now).is_empty());
-                        if hit {
-                            tracing::info!("слово активации в follow-up: продлеваю окно");
-                            let now = tokio::time::Instant::now();
-                            let ms = self.dialog.follow_up_ms;
-                            self.follow_deadline = Some(now + Duration::from_millis(ms));
-                            self.hard_deadline = Some(
-                                now + Duration::from_millis(
-                                    ms.saturating_add(self.max_utterance_ms)
-                                        .saturating_add(1_000),
-                                ),
-                            );
-                            self.vad.arm_activation_boost();
-                        }
+                    if self.follow_up && item.wake_hit.is_some() {
+                        tracing::info!("слово активации в follow-up: продлеваю окно");
+                        let now = tokio::time::Instant::now();
+                        let ms = self.dialog.follow_up_ms;
+                        self.follow_deadline = Some(now + Duration::from_millis(ms));
+                        self.hard_deadline = Some(
+                            now + Duration::from_millis(
+                                ms.saturating_add(self.max_utterance_ms)
+                                    .saturating_add(1_000),
+                            ),
+                        );
+                        self.vad.set_follow_up_bonus(0.0);
+                        self.vad.arm_activation_boost();
                     }
                     let was_in_speech = self.vad.in_speech();
                     let utts = self.vad.push(&frame.samples);
@@ -1110,9 +1454,6 @@ impl App {
                     if !self.dialog.barge_in {
                         continue;
                     }
-                    // Голос поверх ответа: останавливаем озвучку сразу, не
-                    // дожидаясь конца фразы. Дальше VAD в Listening завершит
-                    // запись, и локальная команда «стоп» уйдёт без LLM.
                     if self.dialog.barge_in_voice
                         && self.playback.is_playing()
                         && self.echo_cancelled
@@ -1130,11 +1471,7 @@ impl App {
                     if self.playback.is_playing() && !self.echo_cancelled {
                         continue;
                     }
-                    let hit = self
-                        .wake
-                        .as_mut()
-                        .is_some_and(|w| !w.push(&frame.samples, now).is_empty());
-                    if hit {
+                    if item.wake_hit.is_some() {
                         tracing::info!("бардж-ин");
                         self.abort_turn();
                         self.playback.stop();
@@ -1189,12 +1526,16 @@ impl App {
         self.task = None;
         match ev.result {
             Ok(outcome) => {
+                self.last_timings = Some(outcome.timings.clone());
                 if outcome.no_request == Some(NoRequest::WakeOnly) {
                     self.enter_listening(self.follow_up, false);
                     return;
                 }
                 if outcome.no_request == Some(NoRequest::Unclear) {
-                    if std::mem::take(&mut self.retry_available) {
+                    // В пассивном окне follow-up шум или тишина означают, что
+                    // человек закончил разговор: тихо выходим в Idle, а НЕ
+                    // переспрашиваем «Не расслышал» из ниоткуда.
+                    if !self.follow_up && std::mem::take(&mut self.retry_available) {
                         self.announce(
                             "Не расслышал. Повтори, пожалуйста.",
                             None,
@@ -1217,11 +1558,15 @@ impl App {
                     self.last_answer = outcome.spoken.clone();
                 }
                 if outcome.spoken.is_empty() && outcome.control.is_none() {
-                    self.announce(
-                        "Не получилось ответить. Скажи «Петрович» и попробуй ещё раз.",
-                        None,
-                        AfterAnnouncement::Idle,
-                    );
+                    if self.follow_up {
+                        self.enter_idle();
+                    } else {
+                        self.announce(
+                            "Не получилось ответить. Скажи «Петрович» и попробуй ещё раз.",
+                            None,
+                            AfterAnnouncement::Idle,
+                        );
+                    }
                     return;
                 }
                 match outcome.control {
@@ -1245,9 +1590,18 @@ impl App {
                         self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
                         self.enter_idle();
                     }
+                    Some(ControlAction::EndDialog) => {
+                        self.playback.stop();
+                        let _ = self.ui.send(UiEvent::Notice(UiNotice::Done));
+                        self.enter_idle();
+                    }
                     None => {
                         let _ = self.ui.send(UiEvent::Notice(UiNotice::Done));
-                        self.listen_after_answer();
+                        if outcome.keep_listening {
+                            self.listen_after_answer();
+                        } else {
+                            self.enter_idle();
+                        }
                     }
                 }
             }
@@ -1513,7 +1867,7 @@ impl App {
         tracing::info!("быстрая команда: {command:?}");
         match command {
             Command::Next | Command::Previous => {
-                if !self.youtube.as_ref().is_some_and(|yt| yt.is_playing()) {
+                if !self.youtube_playing() {
                     if command == Command::Next {
                         self.music_call(|m| m.next());
                     } else {
@@ -1522,6 +1876,7 @@ impl App {
                 }
             }
             Command::Play => {
+                #[cfg(feature = "youtube")]
                 if let Some(yt) = &self.youtube {
                     if yt.is_playing() {
                         return;
@@ -1577,7 +1932,7 @@ impl App {
             self.enter_idle();
             return;
         }
-        let youtube_playing = self.youtube.as_ref().is_some_and(|y| y.is_playing());
+        let youtube_playing = self.youtube_playing();
         let music_playing = self
             .music
             .as_ref()
@@ -1610,6 +1965,7 @@ impl App {
                         }
                     }
                 }
+                #[cfg(feature = "youtube")]
                 if youtube_playing {
                     if let Some(yt) = &self.youtube {
                         if let Err(e) = yt.pause_playback() {
@@ -1631,11 +1987,35 @@ impl App {
         }
     }
 
+    fn toggle_media_pause(&mut self) {
+        if self.media_playing() {
+            self.global_stop();
+            return;
+        }
+        #[cfg(feature = "youtube")]
+        if let Some(yt) = &self.youtube {
+            if self.last_playback_video && yt.is_paused() {
+                if let Err(e) = yt.resume_playback() {
+                    tracing::warn!("кнопка паузы: YouTube: {e:#}");
+                }
+                self.update_media_display();
+                return;
+            }
+        }
+        if let Some(music) = self.music.clone() {
+            tokio::spawn(async move {
+                if let Err(e) = music.resume_checked().await {
+                    tracing::warn!("кнопка паузы: музыка: {e:#}");
+                }
+            });
+        }
+    }
+
     fn on_button(&mut self, ev: ButtonEvent) {
         match ev {
-            ButtonEvent::Action => {
-                // Кнопка во время звонка будильника/таймера выключает звук,
-                // а не начинает новый диалог.
+            // Короткое нажатие центральной кнопки: выключить звонящее оповещение /
+            // прервать ассистента / поставить или снять медиа с паузы.
+            ButtonEvent::ActionShort => {
                 let ringing = self.mode == Mode::Idle
                     && self
                         .ringing_alarm
@@ -1650,7 +2030,7 @@ impl App {
                     return;
                 }
                 match self.mode {
-                    Mode::Idle => self.activate(false),
+                    Mode::Idle => self.toggle_media_pause(),
                     Mode::Listening => {
                         self.playback.stop();
                         self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
@@ -1662,6 +2042,29 @@ impl App {
                         self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
                         self.enter_idle();
                     }
+                }
+            }
+            // Удержание центральной кнопки: вызов ассистента.
+            ButtonEvent::ActionLong => {
+                self.stop_foreground_announcement();
+                if self.mode == Mode::Thinking {
+                    self.abort_turn();
+                    self.playback.stop();
+                }
+                self.activate(false);
+            }
+            // Свайп влево по трём кнопкам: предыдущий трек.
+            ButtonEvent::SwipeLeft => {
+                tracing::info!("жест: свайп влево (предыдущий трек)");
+                if !self.youtube_playing() {
+                    self.music_call(|m| m.previous());
+                }
+            }
+            // Свайп вправо по трём кнопкам: следующий трек.
+            ButtonEvent::SwipeRight => {
+                tracing::info!("жест: свайп вправо (следующий трек)");
+                if !self.youtube_playing() {
+                    self.music_call(|m| m.next());
                 }
             }
             ButtonEvent::VolumeUp | ButtonEvent::VolumeDown => {
@@ -1677,6 +2080,7 @@ impl App {
                     return;
                 }
                 self.muted = m;
+                self.detect_ctrl.set_muted(m);
                 let _ = self.ui.send(UiEvent::Muted(m));
                 if self
                     .announcement
@@ -1890,8 +2294,11 @@ mod deadline_tests {
         let alarms = AlarmManager::new(ui.clone(), alarms_tx);
         let (task_tx, _) = mpsc::channel(1);
         let (speech_tx, _) = mpsc::unbounded_channel();
+        let started = Instant::now();
         App {
+            config_path: PathBuf::new(),
             dialog: DialogConfig::default(),
+            vad_follow_up_bonus_db: 2.5,
             mode: Mode::Idle,
             muted: false,
             follow_deadline: None,
@@ -1907,6 +2314,7 @@ mod deadline_tests {
             task: None,
             ui,
             playback,
+            #[cfg(feature = "youtube")]
             youtube: None,
             alarms,
             pre_roll: VecDeque::new(),
@@ -1914,8 +2322,7 @@ mod deadline_tests {
             volume_requests: mpsc::channel(1).0,
             music: None,
             chime,
-            commands: None,
-            wake: None,
+            detect_ctrl: DetectorControl::new(started, true),
             vad: petrovich_audio::vad::Vad::new(
                 16_000, 250, 800, 450, 1_500, 700, 12_000, 6.0, 200, -55.0,
             ),
@@ -1925,13 +2332,14 @@ mod deadline_tests {
             turn,
             task_tx,
             speech_tx,
-            started: Instant::now(),
+            started,
             heartbeat: PathBuf::new(),
             announcement: None,
             pending_alerts: VecDeque::new(),
             volume_step: 5,
             ringing_alarm: None,
             last_answer: String::new(),
+            last_timings: None,
         }
     }
 
@@ -1943,6 +2351,8 @@ mod deadline_tests {
                 spoken: String::new(),
                 control,
                 no_request: not_heard.then_some(NoRequest::Unclear),
+                keep_listening: true,
+                timings: TurnTimings::default(),
             }),
         });
     }
@@ -1983,6 +2393,8 @@ mod deadline_tests {
                 spoken: String::new(),
                 control: None,
                 no_request: Some(NoRequest::WakeOnly),
+                keep_listening: false,
+                timings: TurnTimings::default(),
             }),
         });
         assert_eq!(app.mode, Mode::Listening);
@@ -2027,7 +2439,7 @@ mod deadline_tests {
         assert!(app.muted);
         assert_eq!(app.generation, generation);
         assert_eq!(app.pending_alerts.len(), 1);
-        app.on_button(ButtonEvent::Action);
+        app.on_button(ButtonEvent::ActionShort);
         app.start_next_alert();
         assert!(app.generation > generation);
         assert!(app.pending_alerts.is_empty());
@@ -2142,5 +2554,51 @@ mod deadline_tests {
             Some("Сервис не ответил вовремя.")
         );
         assert_eq!(error_reason("поручение отменено"), None);
+    }
+
+    #[tokio::test]
+    async fn follow_up_unclear_noise_goes_idle_silently_without_nagging() {
+        let mut app = test_app();
+        app.follow_up = true;
+        app.retry_available = true;
+        simulated_outcome(&mut app, true, None);
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(
+            app.announcement.is_none(),
+            "в follow-up шум не должен вызывать «Не расслышал»"
+        );
+    }
+
+    #[tokio::test]
+    async fn end_dialog_and_completed_command_return_straight_to_idle() {
+        let mut app = test_app();
+        app.dialog.state_chimes = false;
+        simulated_outcome(&mut app, false, Some(ControlAction::EndDialog));
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(app.announcement.is_none());
+
+        app.on_turn(TurnEvent {
+            generation: app.generation,
+            result: Ok(TurnOutcome {
+                messages: vec![ChatMessage::user("включи лампу")],
+                spoken: "Включил.".into(),
+                control: None,
+                no_request: None,
+                keep_listening: false,
+                timings: TurnTimings::default(),
+            }),
+        });
+        assert_eq!(app.mode, Mode::Idle);
+    }
+
+    #[tokio::test]
+    async fn long_press_invokes_assistant_while_short_press_does_not() {
+        let mut app = test_app();
+        app.dialog.wake_chime = false;
+        app.on_button(ButtonEvent::ActionShort);
+        assert_eq!(app.mode, Mode::Idle);
+
+        app.on_button(ButtonEvent::ActionLong);
+        assert_eq!(app.mode, Mode::Listening);
     }
 }

@@ -148,6 +148,25 @@ jobs:
             test -f "petrovich-assistant-${version}-${arch}.tar.gz"
           done
           ls -lh
+      - name: Подпись выпуска (minisign, если задан секрет)
+        if: env.HAS_MINISIGN == 'true'
+        env:
+          HAS_MINISIGN: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz \
+            | tar -xz -C /tmp
+          key=$(mktemp)
+          chmod 600 "$key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          if [ -n "${MINISIGN_PASSWORD:-}" ]; then
+            printf '%s\n' "$MINISIGN_PASSWORD" | /tmp/minisign-linux/x86_64/minisign -Sm dist/SHA256SUMS -s "$key"
+          else
+            /tmp/minisign-linux/x86_64/minisign -Sm dist/SHA256SUMS -s "$key" </dev/null
+          fi
       - uses: softprops/action-gh-release@v2
         with:
           name: Петрович ${{ github.ref_name }}
@@ -155,3 +174,4 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS
+            dist/SHA256SUMS.minisig

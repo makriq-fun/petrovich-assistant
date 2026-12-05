@@ -117,10 +117,72 @@ pub trait Tts: Send + Sync {
 }
 
 pub fn from_config(cfg: &TtsConfig, secrets: &Secrets) -> Result<Box<dyn Tts>> {
+    let primary = single_from_config(cfg, secrets)?;
+    let Some(fb) = &cfg.fallback else {
+        return Ok(primary);
+    };
+    let fb_cfg = TtsConfig {
+        provider: fb.provider,
+        base_url: fb.base_url.clone(),
+        model: fb.model.clone(),
+        voice: fb.voice.clone(),
+        api_key_env: fb.api_key_env.clone(),
+        format: fb.format,
+        sample_rate: fb.sample_rate,
+        timeout_ms: fb.timeout_ms,
+        retries: 1,
+        max_bytes: cfg.max_bytes,
+        command: fb.command.clone(),
+        tls_ca_file: fb.tls_ca_file.clone(),
+        proxy: if fb.proxy.trim().is_empty() {
+            cfg.proxy.clone()
+        } else {
+            fb.proxy.clone()
+        },
+        fallback: None,
+        cache_dir: None,
+        cache_max_entries: 0,
+        cache_disk_max_bytes: 0,
+    };
+    let fallback = single_from_config(&fb_cfg, secrets)?;
+    Ok(Box::new(FallbackTts { primary, fallback }))
+}
+
+fn single_from_config(cfg: &TtsConfig, secrets: &Secrets) -> Result<Box<dyn Tts>> {
     match cfg.provider {
         TtsProvider::Openai => Ok(Box::new(OpenAiTts::new(cfg, secrets)?)),
         TtsProvider::Fish => Ok(Box::new(FishTts::new(cfg, secrets)?)),
         TtsProvider::Command => Ok(Box::new(CommandTts::new(cfg)?)),
+    }
+}
+
+struct FallbackTts {
+    primary: Box<dyn Tts>,
+    fallback: Box<dyn Tts>,
+}
+
+#[async_trait]
+impl Tts for FallbackTts {
+    async fn synthesize(&self, text: &str) -> Result<AudioStream> {
+        match self.primary.synthesize(text).await {
+            Ok(stream) => Ok(stream),
+            Err(primary_err) => {
+                tracing::warn!(
+                    "TTS: сбой основного провайдера ({primary_err:#}); пробую резервный"
+                );
+                self.fallback.synthesize(text).await.map_err(|fb_err| {
+                    anyhow::anyhow!("TTS: основной: {primary_err:#}; резервный: {fb_err:#}")
+                })
+            }
+        }
+    }
+
+    fn audio_format(&self) -> TtsFormat {
+        self.primary.audio_format()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.primary.sample_rate()
     }
 }
 

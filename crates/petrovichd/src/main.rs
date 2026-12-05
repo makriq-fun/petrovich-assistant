@@ -1,15 +1,25 @@
 //! petrovichd — независимый голосовой помощник для Яндекс Станций.
 
+#[cfg(feature = "byedpi")]
 mod byedpi;
 mod daemon;
+mod detector_worker;
+mod ipc;
+mod local_intent;
 mod music;
+#[cfg(feature = "spotify")]
 mod netbridge;
+#[cfg(feature = "spotify")]
 mod spotify;
 mod tts_cache;
 mod turn;
+#[cfg(feature = "web-ui")]
+mod webui;
+#[cfg(feature = "youtube")]
 mod youtube;
 
 use std::path::PathBuf;
+#[cfg(feature = "youtube")]
 use std::time::Duration;
 
 use anyhow::Result;
@@ -44,29 +54,44 @@ async fn main() -> Result<()> {
     if args.check_config {
         return daemon::check(&loaded);
     }
-    if let Some(q) = args.youtube_test {
-        println!("{}", youtube::check(&loaded.config.tools, &q).await?);
-        return Ok(());
+    if let Some(_q) = args.youtube_test {
+        #[cfg(feature = "youtube")]
+        {
+            println!("{}", youtube::check(&loaded.config.tools, &_q).await?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "youtube"))]
+        anyhow::bail!("сборка без поддержки YouTube (feature `youtube`)");
     }
-    if let Some(u) = args.http_test {
-        println!("{}", youtube::http_check(&loaded.config.tools, &u).await?);
-        return Ok(());
+    if let Some(_u) = args.http_test {
+        #[cfg(feature = "youtube")]
+        {
+            println!("{}", youtube::http_check(&loaded.config.tools, &_u).await?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "youtube"))]
+        anyhow::bail!("сборка без поддержки YouTube (feature `youtube`)");
     }
-    if let Some(q) = args.youtube_play {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-            )
-            .with_writer(std::io::stderr)
-            .init();
-        let p = youtube::YouTubePlayer::new(
-            &loaded.config.tools,
-            loaded.config.audio.playback_pcm.clone(),
-        )?;
-        println!("{}", p.play_impl(&q).await?);
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        p.stop_playback();
-        return Ok(());
+    if let Some(_q) = args.youtube_play {
+        #[cfg(feature = "youtube")]
+        {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                )
+                .with_writer(std::io::stderr)
+                .init();
+            let p = youtube::YouTubePlayer::new(
+                &loaded.config.tools,
+                loaded.config.audio.playback_pcm.clone(),
+            )?;
+            println!("{}", p.play_impl(&_q).await?);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            p.stop_playback();
+            return Ok(());
+        }
+        #[cfg(not(feature = "youtube"))]
+        anyhow::bail!("сборка без поддержки YouTube (feature `youtube`)");
     }
     let filter = std::env::var("RUST_LOG")
         .ok()

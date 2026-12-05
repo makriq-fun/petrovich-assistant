@@ -10,6 +10,9 @@ if [[ $target == host ]]; then
   cargo build --locked --release -p petrovichd -p petrovichctl
   bin=target/release
 else
+  if [[ $target == armv7-* && -z ${RUSTFLAGS:-} ]]; then
+    export RUSTFLAGS="-C target-feature=+neon"
+  fi
   if command -v cross >/dev/null 2>&1; then
     cross build --locked --release --target "$target" -p petrovichd -p petrovichctl
   else

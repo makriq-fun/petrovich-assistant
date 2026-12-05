@@ -26,6 +26,8 @@ use crate::web::Web;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlAction {
     StopSpeaking,
+    /// Естественное завершение разговора (прощание/благодарность): тихо вернуться в Idle.
+    EndDialog,
     ResetDialog,
     /// Повторить последний ответ без обращения к LLM.
     RepeatLast,
@@ -123,6 +125,9 @@ impl ToolContext {
     }
 
     pub fn with_smart_home(mut self, smart_home: Arc<SmartHome>) -> Self {
+        if let Some(memory) = &self.memory {
+            smart_home.attach_memory(memory.clone());
+        }
         self.smart_home = Some(smart_home);
         self
     }
@@ -139,8 +144,35 @@ impl ToolContext {
     }
 
     pub fn with_memory(mut self, memory: SharedMemory) -> Self {
+        if let Some(smart_home) = &self.smart_home {
+            smart_home.attach_memory(memory.clone());
+        }
         self.memory = Some(memory);
         self
+    }
+
+    pub fn smart_home(&self) -> Option<&Arc<SmartHome>> {
+        self.smart_home.as_ref()
+    }
+
+    pub fn timer_manager(&self) -> &TimerManager {
+        &self.timers
+    }
+
+    pub fn alarm_manager(&self) -> &AlarmManager {
+        &self.alarms
+    }
+
+    pub fn volume(&self) -> &Arc<dyn VolumeControl> {
+        &self.volume
+    }
+
+    pub fn memory(&self) -> Option<&SharedMemory> {
+        self.memory.as_ref()
+    }
+
+    pub fn is_tool_enabled(&self, name: &str) -> bool {
+        self.enabled(name) && self.available(name)
     }
 
     /// Переключение источника. Spotify и YouTube не должны звучать
@@ -364,9 +396,12 @@ impl ToolContext {
             "smart_home" => return self.smart_home.as_ref().map(|s| s.definition()),
             "remember" => ToolDefinition::new(
                 "remember",
-                "Запомнить факт о пользователе надолго: имя, город, предпочтения, договорённости. Не сохраняй пароли, ключи и другие секреты",
+                "Сохранить факт о пользователе в долговременную память (имя, город, предпочтения, привычки, любимые устройства умного дома вроде «Умный дом: лампа -> A61»). Вызывай проактивно, когда пользователь упоминает что-то полезное для будущих разговоров. Для важных постоянных фактов ставь pinned=true. Не сохраняй пароли и ключи",
                 obj(
-                    json!({"text":{"type":"string","minLength":1,"maxLength":500}}),
+                    json!({
+                        "text":{"type":"string","minLength":1,"maxLength":500},
+                        "pinned":{"type":"boolean"}
+                    }),
                     json!(["text"]),
                 ),
             ),
@@ -393,7 +428,7 @@ impl ToolContext {
             ),
             "stop" => ToolDefinition::new(
                 "stop",
-                "Прекратить текущий ответ и слушать",
+                "Завершить разговор или прекратить текущий ответ и вернуться в режим ожидания (вызывай при «стоп», «хватит», «спасибо, всё», «пока», «отбой»)",
                 obj(json!({}), json!([])),
             ),
             _ => return None,
@@ -1106,10 +1141,13 @@ impl ToolContext {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("память не настроена"))?;
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let pinned = args.get("pinned").and_then(Value::as_bool);
                 let added = {
                     let mut memory = memory.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(city) = petrovich_core::memory::extract_city(text) {
                         memory.set_city(&city)?
+                    } else if let Some(pin) = pinned {
+                        memory.add_pinned(text, pin)?
                     } else {
                         memory.add(text)?
                     }

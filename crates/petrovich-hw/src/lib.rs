@@ -36,7 +36,13 @@ pub fn start(
             .input_device
             .clone()
             .unwrap_or_else(|| profile.input_device.to_owned());
-        buttons::start_buttons(Some(&device), cfg.action_key, btn_tx.clone());
+        buttons::start_buttons(
+            Some(&device),
+            cfg.action_key,
+            cfg.long_press_ms,
+            cfg.swipe_window_ms,
+            btn_tx.clone(),
+        );
     }
     let initial_mute = buttons::start_mute(cfg.mic_mute_gpio.or(profile.mute_gpio), btn_tx);
     let hardware = Hardware {

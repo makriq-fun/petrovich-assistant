@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1071,6 +1073,129 @@ def install_byedpi(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Обновление выпуска с GitHub Releases (SHA-256 + опциональная подпись minisign)
+
+
+DEFAULT_REPO = "makriq-fun/petrovich-assistant"
+
+
+def verify_sha256_file(tar_path: Path, sums_text: str) -> str:
+    """Проверяет SHA-256 архива по содержимому SHA256SUMS; возвращает хэш."""
+    expected = None
+    target_name = tar_path.name
+    for line in sums_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and Path(parts[1].lstrip("*")).name == target_name:
+            expected = parts[0].lower()
+            break
+    if not expected:
+        raise InstallError(f"в SHA256SUMS нет записи для {target_name}")
+    digest = hashlib.sha256(tar_path.read_bytes()).hexdigest().lower()
+    if digest != expected:
+        raise InstallError(
+            f"SHA-256 не совпал для {target_name}: получено {digest}, ожидалось {expected}"
+        )
+    return digest
+
+
+def verify_minisign(sums_path: Path, sig_path: Path, pubkey: str) -> None:
+    """Проверяет подпись minisign для SHA256SUMS."""
+    argv = ["minisign", "-Vm", str(sums_path), "-x", str(sig_path)]
+    if Path(pubkey).is_file():
+        argv += ["-p", pubkey]
+    else:
+        argv += ["-P", pubkey]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    except FileNotFoundError as exc:
+        raise InstallError("указан --minisign-pubkey, но утилита minisign не установлена") from exc
+    if proc.returncode != 0:
+        raise InstallError(
+            f"подпись minisign не прошла проверку: {(proc.stderr or proc.stdout).strip()}"
+        )
+
+
+def pick_release_assets(release: dict, arch: str) -> tuple[str, str, str, str | None]:
+    """Выбирает версию, URL архива, SHA256SUMS и опциональной подписи .minisig."""
+    tag = str(release.get("tag_name") or "").strip()
+    version = tag.lstrip("v")
+    if not version:
+        raise InstallError("в ответе GitHub Releases нет tag_name")
+    assets = {a.get("name"): a.get("browser_download_url") for a in release.get("assets", [])}
+    tar_name = f"petrovich-assistant-{version}-{arch}.tar.gz"
+    tar_url = assets.get(tar_name)
+    sums_url = assets.get("SHA256SUMS")
+    if not tar_url:
+        raise InstallError(f"в выпуске {tag} нет архива {tar_name}")
+    if not sums_url:
+        raise InstallError(f"в выпуске {tag} нет SHA256SUMS")
+    sig_url = assets.get("SHA256SUMS.minisig")
+    return version, tar_url, sums_url, sig_url
+
+
+def _download(url: str, dest: Path) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": "petrovich-installer"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            dest.write_bytes(resp.read())
+    except urllib.error.URLError as exc:
+        raise InstallError(f"скачивание {url}: {exc}") from exc
+
+
+def update(args) -> int:
+    """Скачивает выпуск с GitHub, проверяет SHA-256/minisign и ставит атомарно."""
+    repo = args.repo
+    if args.release_version:
+        tag = args.release_version if args.release_version.startswith("v") else f"v{args.release_version}"
+        api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    else:
+        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "petrovich-installer",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, json.JSONDecodeError) as exc:
+        raise InstallError(f"не удалось получить список выпусков {api_url}: {exc}") from exc
+
+    version, tar_url, sums_url, sig_url = pick_release_assets(release, args.arch)
+    print(f"Найден выпуск {version} ({args.arch})")
+    with tempfile.TemporaryDirectory(prefix="petrovich-update-") as tmpdir:
+        tmp = Path(tmpdir)
+        tar_path = tmp / Path(tar_url).name
+        sums_path = tmp / "SHA256SUMS"
+        _download(sums_url, sums_path)
+        pubkey = args.minisign_pubkey or os.environ.get("PETROVICH_MINISIGN_PUBKEY")
+        if pubkey:
+            if not sig_url:
+                raise InstallError("в выпуске нет SHA256SUMS.minisig, а проверка подписи включена")
+            sig_path = tmp / "SHA256SUMS.minisig"
+            _download(sig_url, sig_path)
+            verify_minisign(sums_path, sig_path, pubkey)
+            print("Подпись minisign подтверждена.")
+        _download(tar_url, tar_path)
+        digest = verify_sha256_file(tar_path, sums_path.read_text(encoding="utf-8"))
+        print(f"SHA-256 подтверждён: {digest[:16]}…")
+        args.artifact = str(tar_path)
+        args.version = version
+        args.petrovichctl = None
+        args.config = None
+        args.secrets = None
+        args.wakeword_model = None
+        args.pc_ssh_bin = None
+        args.pc_key = None
+        args.pc_known_hosts = None
+        args.always_backup = True
+        args.allow_unknown_model = False
+        return install(args)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Установщик petrovichd")
     p.add_argument("--transport", choices=["auto", "adb", "ssh"], default="auto")
@@ -1095,6 +1220,12 @@ def main(argv=None) -> int:
         s.add_argument("--always-backup", action="store_true")
         s.add_argument("--allow-unknown-model", action="store_true")
         s.set_defaults(func=install)
+    s = sub.add_parser("update", help="скачать выпуск с GitHub, проверить SHA-256/подпись и обновить")
+    s.add_argument("--repo", default=DEFAULT_REPO)
+    s.add_argument("--arch", default="armv7")
+    s.add_argument("--release-version", help="конкретная версия (например v0.3.16); по умолчанию latest")
+    s.add_argument("--minisign-pubkey", help="публичный ключ или путь .pub для проверки SHA256SUMS.minisig")
+    s.set_defaults(func=update)
     s = sub.add_parser("rollback")
     s.add_argument("--release")
     s.set_defaults(func=rollback)
