@@ -4,10 +4,11 @@
 //! Подход и обработка ошибок совпадают с pulsar-alsa (AGPL-3.0-only,
 //! Morvex885/pulsar), но здесь оставлен только нужный минимум.
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -17,6 +18,10 @@ const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_STREAM_CAPTURE: c_int = 1;
 const SND_PCM_FORMAT_S16_LE: c_int = 2;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+
+/// Кэш загруженных библиотек по пути: dlopen один раз на процесс.
+static LIBASOUND: LazyLock<Mutex<HashMap<String, Arc<Alsa>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 type PcmOpen = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
 type PcmClose = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -47,24 +52,24 @@ struct Alsa {
 }
 
 impl Alsa {
-    fn load(path: Option<&Path>) -> Result<Self> {
-        let mut errors = Vec::new();
-        let mut lib = None;
-        let candidates: Vec<String> = match path {
-            Some(p) if !p.as_os_str().is_empty() => vec![p.display().to_string()],
-            _ => vec!["libasound.so.2".into()],
+    /// Загружает libasound и кэширует по пути. `Pcm::open` вызывается
+    /// на каждый ролик YouTube и каждый тест звука: повторные dlopen и
+    /// десяток dlsym там не нужны.
+    fn load(path: Option<&Path>) -> Result<Arc<Self>> {
+        let candidate = match path {
+            Some(p) if !p.as_os_str().is_empty() => p.display().to_string(),
+            _ => "libasound.so.2".into(),
         };
-        for name in candidates {
-            // SAFETY: загрузка библиотеки без вызова её кода; символы проверяются ниже.
-            match unsafe { Library::new(&name) } {
-                Ok(l) => {
-                    lib = Some(l);
-                    break;
-                }
-                Err(e) => errors.push(format!("{name}: {e}")),
+        if let Ok(cache) = LIBASOUND.lock() {
+            if let Some(lib) = cache.get(&candidate) {
+                return Ok(lib.clone());
             }
         }
-        let lib = lib.ok_or_else(|| anyhow!("libasound не загружена: {}", errors.join("; ")))?;
+        // SAFETY: загрузка библиотеки без вызова её кода; символы проверяются ниже.
+        let lib = match unsafe { Library::new(&candidate) } {
+            Ok(l) => l,
+            Err(e) => bail!("libasound не загружена: {candidate}: {e}"),
+        };
         unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T> {
             // SAFETY: T — точный тип символа; библиотека живёт в Alsa.
             unsafe { lib.get::<T>(name) }
@@ -72,8 +77,8 @@ impl Alsa {
                 .map_err(|e| anyhow!("{}: {e}", String::from_utf8_lossy(name)))
         }
         // SAFETY: типы символов соответствуют документированным прототипам ALSA.
-        unsafe {
-            Ok(Self {
+        let loaded = unsafe {
+            Self {
                 open: sym(&lib, b"snd_pcm_open\0")?,
                 close: sym(&lib, b"snd_pcm_close\0")?,
                 set_params: sym(&lib, b"snd_pcm_set_params\0")?,
@@ -86,8 +91,13 @@ impl Alsa {
                 prepare: sym(&lib, b"snd_pcm_prepare\0")?,
                 strerror: sym(&lib, b"snd_strerror\0")?,
                 _lib: lib,
-            })
+            }
+        };
+        let loaded = Arc::new(loaded);
+        if let Ok(mut cache) = LIBASOUND.lock() {
+            cache.insert(candidate, loaded.clone());
         }
+        Ok(loaded)
     }
 
     fn text(&self, err: c_int) -> String {
@@ -123,7 +133,7 @@ impl Pcm {
         period_ms: u32,
         capture: bool,
     ) -> Result<Self> {
-        let alsa = Arc::new(Alsa::load(lib_path).context("загрузка libasound")?);
+        let alsa = Alsa::load(lib_path).context("загрузка libasound")?;
         let cname = CString::new(name).map_err(|_| anyhow!("NUL в имени PCM"))?;
         let stream = if capture {
             SND_PCM_STREAM_CAPTURE
@@ -358,7 +368,8 @@ fn stale_dmix_ids(shm_text: &str, sem_text: &str, alive: impl Fn(i32) -> bool) -
         .skip(1)
         .filter_map(|line| {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 5 {
+            // key shmid perms size cpid lpid nattch ...: nattch — 7-й столбец.
+            if f.len() < 7 {
                 return None;
             }
             Some(Shm {

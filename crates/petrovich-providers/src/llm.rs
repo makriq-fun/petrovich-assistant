@@ -474,6 +474,82 @@ async fn parse_full(resp: Response, tx: mpsc::Sender<LlmEvent>, idle: Duration) 
         .await;
 }
 
+/// Достаёт из ошибки Groq (`tool_use_failed`) сгенерированный вызов
+/// инструмента и приводит его к схеме, которую принимает реестр. Модель
+/// иногда пишет `music.play`, `youtube.search` или `web_find`; это не
+/// повод терять ход диалога. Возвращает `None`, если ошибка не про
+/// вызов инструмента или имя не входит в `allowed`.
+pub fn repair_failed_tool_call(error: &str, allowed: &[ToolDefinition]) -> Option<ToolCall> {
+    if allowed.is_empty()
+        || (!error.contains("tool_use_failed") && !error.contains("did not match schema"))
+    {
+        return None;
+    }
+    let start = error.find('{')?;
+    let body: Value = serde_json::from_str(error[start..].trim()).ok()?;
+    let generated = body
+        .pointer("/error/failed_generation")
+        .or_else(|| body.get("failed_generation"))?;
+    let generated: Value = match generated {
+        Value::String(s) => serde_json::from_str(s).ok()?,
+        v => v.clone(),
+    };
+    let raw_name = generated.get("name")?.as_str()?;
+    let raw_args = generated
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (name, args) = normalize_tool_call(raw_name, raw_args)?;
+    if !allowed.iter().any(|t| t.function.name == name) {
+        return None;
+    }
+    Some(ToolCall {
+        id: format!("repair_{name}"),
+        kind: "function".into(),
+        function: FunctionCall {
+            name,
+            arguments: args.to_string(),
+        },
+    })
+}
+
+/// Приводит имя и аргументы к точной схеме инструмента. Поддерживаются
+/// только известные синонимы, чтобы ошибка модели не превратилась в
+/// неожиданное действие.
+fn normalize_tool_call(raw_name: &str, raw_args: Value) -> Option<(String, Value)> {
+    let args = match raw_args {
+        Value::String(s) => serde_json::from_str(&s).ok()?,
+        v => v,
+    };
+    let mut map = args.as_object()?.clone();
+    let (base, suffix) = raw_name.split_once('.').unwrap_or((raw_name, ""));
+    let name = match base {
+        "spotify" | "music" => "music",
+        "youtube" => "youtube",
+        "web_find" => "web_search",
+        _ => base,
+    };
+    if name == "web_search" && !map.contains_key("query") {
+        for key in ["pattern", "q", "text", "search"] {
+            if let Some(v) = map.remove(key) {
+                map.insert("query".into(), v);
+                break;
+            }
+        }
+    }
+    if (name == "music" || name == "youtube") && !map.contains_key("action") {
+        let action = if !suffix.is_empty() {
+            suffix
+        } else if name == "music" {
+            "play"
+        } else {
+            "search"
+        };
+        map.insert("action".into(), json!(action));
+    }
+    Some((name.to_owned(), Value::Object(map)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +563,46 @@ mod tests {
             retries: 0,
             ..LlmConfig::default()
         }
+    }
+
+    fn tool_defs() -> Vec<ToolDefinition> {
+        vec![
+            ToolDefinition::new("music", "", json!({})),
+            ToolDefinition::new("youtube", "", json!({})),
+            ToolDefinition::new("web_search", "", json!({})),
+        ]
+    }
+
+    #[test]
+    fn repairs_music_and_youtube_tool_names() {
+        let error = r#"LLM: gpt: HTTP 400 Bad Request: {"error":{"code":"tool_use_failed","failed_generation":"{\"name\": \"music.play\", \"arguments\": {\"query\":\"Битые огурцы\"}}"}}"#;
+        let call = repair_failed_tool_call(error, &tool_defs()).expect("music.play");
+        assert_eq!(call.function.name, "music");
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args["action"], "play");
+        assert_eq!(args["query"], "Битые огурцы");
+
+        let error = r#"LLM: gpt: HTTP 400 Bad Request: {"error":{"code":"tool_use_failed","failed_generation":"{\"name\": \"youtube.search\", \"arguments\": {\"query\":\"подкаст\",\"limit\":5}}"}}"#;
+        let call = repair_failed_tool_call(error, &tool_defs()).expect("youtube.search");
+        assert_eq!(call.function.name, "youtube");
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args["action"], "search");
+        assert_eq!(args["limit"], 5);
+    }
+
+    #[test]
+    fn repairs_web_find_without_executing_unknown_tool() {
+        let error = r#"LLM: gpt: HTTP 400 Bad Request: {"error":{"code":"tool_use_failed","failed_generation":"{\"name\": \"web_find\", \"arguments\": {\"pattern\":\"Тихорецк\"}}"}}"#;
+        let call = repair_failed_tool_call(error, &tool_defs()).expect("web_find");
+        assert_eq!(call.function.name, "web_search");
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args["query"], "Тихорецк");
+
+        assert!(repair_failed_tool_call(
+            r#"{"error":{"code":"tool_use_failed","failed_generation":"{\"name\":\"run_code\",\"arguments\":{}}"}}"#,
+            &tool_defs()
+        )
+        .is_none());
     }
 
     fn secrets_with(pairs: &[(&str, &str)]) -> Secrets {

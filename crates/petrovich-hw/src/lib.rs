@@ -56,21 +56,36 @@ pub fn start(
     let light_sensor = cfg.light_sensor.clone();
     let night_brightness = cfg.night_brightness;
     let indication = indication.clone();
-    tokio::spawn(async move {
-        run_ui(
-            profile,
-            leds_on,
-            clock_on,
-            led_brightness,
-            clock_brightness,
-            auto_brightness,
-            light_sensor,
-            night_brightness,
-            indication,
-            ui,
-        )
-        .await
-    });
+    // Светодиоды и часы — синхронные записи в sysfs каждые 20 мс. На
+    // слабом ARM они не должны занимать потоки общего рантайма демона:
+    // индикация живёт в собственном потоке с однопоточным рантаймом.
+    if let Err(e) = std::thread::Builder::new()
+        .name("petrovich-ui".into())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    rt.block_on(run_ui(
+                        profile,
+                        leds_on,
+                        clock_on,
+                        led_brightness,
+                        clock_brightness,
+                        auto_brightness,
+                        light_sensor,
+                        night_brightness,
+                        indication,
+                        ui,
+                    ));
+                }
+                Err(e) => tracing::warn!("индикация: рантайм потока: {e:#}"),
+            }
+        })
+    {
+        tracing::warn!("индикация: поток не запущен: {e:#}");
+    }
     hardware
 }
 

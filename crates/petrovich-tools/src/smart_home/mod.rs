@@ -235,44 +235,49 @@ impl SmartHome {
     /// идентификаторов и ключей. Схема не содержит device_id и raw DP.
     pub fn definition(&self) -> ToolDefinition {
         let records = self.inner.records.read().ok();
-        let mut devices = Vec::new();
-        let mut rooms = Vec::new();
+        // Комнаты с устройствами: «спальня: Лампа (свет), Торшер (свет)».
+        // Плоский список обрывался лимитом символов посередине названия,
+        // и модель не видела часть устройств; группировка по комнатам
+        // короче и подсказывает правильный `room`.
+        let mut rooms: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut orphans: Vec<String> = Vec::new();
         if let Some(records) = records.as_deref() {
             for record in records {
                 if !is_visible(record) {
                     continue;
                 }
                 let name = catalog::display_name(record);
-                let kind = kind_of(record);
-                devices.push(format!("{name} ({})", kind.label()));
-                if let Some(room) = &record.room {
-                    if !room.name.is_empty() {
-                        rooms.push(room.name.clone());
-                    }
+                let kind = kind_of(record).label();
+                let room = record.room.as_ref().map(|r| r.name.trim());
+                match room {
+                    Some(room) if !room.is_empty() => rooms
+                        .entry(room.to_owned())
+                        .or_default()
+                        .push(format!("{name} ({kind})")),
+                    _ => orphans.push(format!("{name} ({kind})")),
                 }
             }
         }
-        rooms.sort();
-        rooms.dedup();
-        let summary = if devices.is_empty() {
+        let mut groups: Vec<String> = rooms
+            .into_iter()
+            .map(|(room, devices)| format!("{room}: {}", devices.join(", ")))
+            .collect();
+        if !orphans.is_empty() {
+            groups.push(format!("Без комнаты: {}", orphans.join(", ")));
+        }
+        let summary = if groups.is_empty() {
             "Сейчас нет разрешённых устройств.".to_owned()
         } else {
-            format!(
-                "Устройства: {}. Комнаты: {}.",
-                truncate(&devices.join(", "), 900),
-                if rooms.is_empty() {
-                    "не указаны".to_owned()
-                } else {
-                    truncate(&rooms.join(", "), 200)
-                }
-            )
+            truncate_words(&groups.join("; "), 1_200)
         };
         let description = format!(
-            "Управление умным домом Tuya по локальной сети. {summary} \
-             action=list — список; state — состояние; set — включить/выключить, яркость, цвет, \
-             температура, режим; adjust — изменить на delta (теплее/холоднее, ярче/тусклее). \
-             target — название или группа: «весь свет», «розетки», «лампа»; room — комната. \
-             Неизвестные, запрещённые и критичные устройства недоступны."
+            "Управление умным домом Tuya по локальной сети. Комнаты и устройства: {summary}. \\
+             action=list — список; state — состояние; set — включить/выключить, яркость, цвет, \\
+             температура, режим; adjust — изменить на delta (теплее/холоднее, ярче/тусклее). \\
+             В target используй точное название устройства, в room — точное название комнаты. \\
+             Группы: «весь свет», «розетки», «лампа». Если устройств с похожим названием \\
+             несколько и пользователь не назвал комнату — уточни у пользователя, перечислив \\
+             варианты с комнатами. Неизвестные, запрещённые и критичные устройства недоступны."
         );
         ToolDefinition::new(
             "smart_home",
@@ -1066,6 +1071,32 @@ fn truncate(value: &str, max: usize) -> String {
         return value.to_owned();
     }
     let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Как `truncate`, но не режет название посередине: убирает целые
+/// группы устройств, пока не уложится в лимит.
+fn truncate_words(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_owned();
+    }
+    let mut out = String::new();
+    for part in value.split(';') {
+        let candidate = if out.is_empty() {
+            part.trim().to_owned()
+        } else {
+            format!("{out}; {}", part.trim())
+        };
+        if candidate.chars().count() > max.saturating_sub(1) {
+            break;
+        }
+        out = candidate;
+    }
+    if out.is_empty() {
+        // Даже первая группа не влезла: режем по символам.
+        return truncate(value, max);
+    }
     out.push('…');
     out
 }

@@ -212,8 +212,16 @@ impl PlaybackHandle {
     }
 }
 
+/// Обработанный блок распознавания: 16 кГц моно-кадры и признак
+/// эхоподавления. Вся тяжёлая обработка (VQE/DSP) уже сделана в потоке
+/// захвата — циклу событий демона остаются только лёгкие решения.
+pub struct AudioInput {
+    pub frames: Vec<PcmFrame>,
+    pub echo_cancelled: bool,
+}
+
 pub struct AudioEngine {
-    pub capture: mpsc::Receiver<CaptureBlock>,
+    pub capture: mpsc::Receiver<AudioInput>,
     pub playback: PlaybackHandle,
     pub volume: Arc<crate::volume::AmixerVolume>,
 }
@@ -243,27 +251,43 @@ impl AudioEngine {
             false,
         )
         .with_context(|| format!("вывод {} @ {} Гц", cfg.playback_pcm, cfg.playback_rate))?;
+        let mut frontend = AudioFrontend::new(cfg)?;
+        tracing::info!(
+            "аудио: канал распознавания 16 кГц, VQE={}",
+            if frontend.uses_vqe() {
+                "прошивка"
+            } else {
+                "собственный DSP"
+            }
+        );
 
-        let (capture_tx, capture_rx) = mpsc::channel::<CaptureBlock>(8);
+        let (capture_tx, capture_rx) = mpsc::channel::<AudioInput>(8);
         let capture_channels = cfg.capture_channels as usize;
         let capture_rate = cfg.capture_rate;
         let mut capture_pcm = capture;
         thread::Builder::new()
             .name("petrovich-capture".into())
             .spawn(move || {
-                let frames = capture_pcm.frames_per_period();
-                let mut buf = vec![0i16; frames * capture_channels];
+                let frames_per_period = capture_pcm.frames_per_period();
+                let mut buf = vec![0i16; frames_per_period * capture_channels];
                 loop {
                     match capture_pcm.read(&mut buf) {
                         Ok(0) => thread::sleep(Duration::from_millis(10)),
                         Ok(n) => {
-                            let samples = buf[..n * capture_channels].to_vec();
+                            let block = CaptureBlock {
+                                samples: buf[..n * capture_channels].to_vec(),
+                                frames: n,
+                                channels: capture_channels,
+                                rate: capture_rate,
+                            };
+                            // VQE/FIR+NLMS — самая тяжёлая работа на кадр,
+                            // и она не должна занимать цикл событий демона.
+                            let echo_cancelled = frontend.echo_cancelled();
+                            let frames = frontend.push(&block);
                             if capture_tx
-                                .blocking_send(CaptureBlock {
-                                    samples,
-                                    frames: n,
-                                    channels: capture_channels,
-                                    rate: capture_rate,
+                                .blocking_send(AudioInput {
+                                    frames,
+                                    echo_cancelled,
                                 })
                                 .is_err()
                             {

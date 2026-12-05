@@ -136,10 +136,12 @@ impl Api {
             client: {
                 let mut b = reqwest::Client::builder().timeout(Duration::from_secs(12));
                 if !cfg.proxy.trim().is_empty() {
-                    b = b.proxy(
-                        reqwest::Proxy::all(cfg.proxy.trim())
-                            .with_context(|| format!("Spotify API: прокси {}", cfg.proxy))?,
-                    );
+                    b = b.proxy(reqwest::Proxy::all(cfg.proxy.trim()).with_context(|| {
+                        format!(
+                            "Spotify API: прокси {}",
+                            petrovich_core::config::redact_proxy(cfg.proxy.trim())
+                        )
+                    })?);
                 }
                 b.build().context("Spotify API: клиент")?
             },
@@ -505,6 +507,8 @@ pub struct Spotify {
     duck_depth: Arc<Mutex<u32>>,
     saved: Arc<Mutex<Option<SavedSession>>>,
     saved_path: Option<std::path::PathBuf>,
+    /// Выполняющаяся задача таймера сна: повторный вызов отменяет её.
+    sleep_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Задача Connect завершилась: канал команд закрыт, сессия мертва.
     /// Сторож перезапускает модуль, иначе Spotify молчит до перезапуска
     /// демона.
@@ -639,6 +643,7 @@ impl Spotify {
             duck_depth,
             saved: Arc::new(Mutex::new(saved)),
             saved_path,
+            sleep_task: Mutex::new(None),
             dead: AtomicBool::new(false),
             session: session_health,
         });
@@ -870,7 +875,13 @@ impl MusicControl for Spotify {
             if st.playing { "" } else { "Пауза. " },
             st.title,
             if dur > 0 {
-                format!(", {pos}:{:02} из {}:{:02}", pos % 60, dur / 60, dur % 60)
+                format!(
+                    ", {}:{:02} из {}:{:02}",
+                    pos / 60,
+                    pos % 60,
+                    dur / 60,
+                    dur % 60
+                )
             } else {
                 String::new()
             }
@@ -959,11 +970,21 @@ impl MusicControl for Spotify {
     fn sleep_timer(&self, minutes: u64) -> petrovich_core::Result<()> {
         let spirc = self.spirc.clone();
         let minutes = minutes.clamp(1, 24 * 60);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
-            tracing::info!("spotify: таймер сна на {minutes} мин");
-            let _ = spirc.pause();
-        });
+        // Повторный таймер заменяет предыдущий, а не копится: раньше
+        // оба доигрывали до конца и «выключи через десять минут» после
+        // «через час» останавливал музыку в первый же срок.
+        if let Ok(mut task) = self.sleep_task.lock() {
+            if let Some(old) = task.take() {
+                old.abort();
+                tracing::info!("spotify: прежний таймер сна отменён");
+            }
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
+                tracing::info!("spotify: таймер сна на {minutes} мин");
+                let _ = spirc.pause();
+            });
+            *task = Some(handle);
+        }
         Ok(())
     }
 
