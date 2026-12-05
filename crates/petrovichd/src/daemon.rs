@@ -6,9 +6,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use petrovich_audio::frontend::{AudioEngine, CaptureBlock, PlaybackHandle};
+use petrovich_audio::frontend::{AudioEngine, AudioInput, PlaybackHandle};
 use petrovich_audio::spotter::{Command, CommandSpotter};
-use petrovich_audio::{AudioFrontend, LocalChime};
+use petrovich_audio::LocalChime;
 use petrovich_core::chat::ChatMessage;
 use petrovich_core::config::{Config, DialogConfig, LoadedConfig};
 use petrovich_core::events::{UiAlert, UiEvent, UiNotice, VoiceState};
@@ -128,7 +128,9 @@ struct App {
     commands: Option<CommandSpotter>,
     wake: Option<WakeWord>,
     vad: petrovich_audio::vad::Vad,
-    frontend: AudioFrontend,
+    /// Есть ли эхоподавление (VQE или NLMS) у последнего кадра. Обработка
+    /// идёт в потоке захвата, демону приходит готовый признак.
+    echo_cancelled: bool,
     history: ConversationHistory,
     memory: Option<SharedMemory>,
     turn: TurnContext,
@@ -202,15 +204,6 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         playback,
         volume,
     } = audio;
-    let frontend = AudioFrontend::new(&cfg.audio)?;
-    tracing::info!(
-        "аудио: канал распознавания 16 кГц, VQE={}",
-        if frontend.uses_vqe() {
-            "прошивка"
-        } else {
-            "собственный DSP"
-        }
-    );
 
     // Явный proxy компонента важнее общего `[network] proxy`.
     let mut stt_cfg = cfg.stt.clone();
@@ -345,11 +338,15 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         None
     };
     if let Some(b) = &byedpi {
+        // Прокси ставится всегда, включая passthrough: локальный SOCKS
+        // тогда просто прозрачно пересылает пакеты. Если оставить прямой
+        // путь (как было раньше), сохранённый passthrough навсегда
+        // отключал обход — и проверка стратегий, и само воспроизведение
+        // шли мимо byedpi до перезапуска демона.
         if b.is_direct() {
-            tracing::info!("YouTube: стратегия не нужна, прямое подключение");
-        } else {
-            tools_cfg.youtube_proxy = b.proxy_url();
+            tracing::info!("YouTube: выбран passthrough, прокси прозрачен");
         }
+        tools_cfg.youtube_proxy = b.proxy_url();
     }
     let youtube = if youtube_on {
         Some(
@@ -577,7 +574,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         commands,
         wake,
         vad,
-        frontend,
+        echo_cancelled: false,
         history,
         memory,
         turn,
@@ -978,8 +975,12 @@ impl App {
         }
     }
 
-    fn on_block(&mut self, block: CaptureBlock) {
-        let frames = self.frontend.push(&block);
+    fn on_block(&mut self, input: AudioInput) {
+        let AudioInput {
+            frames,
+            echo_cancelled,
+        } = input;
+        self.echo_cancelled = echo_cancelled;
         let now = self.started.elapsed().as_millis() as u64;
         for frame in frames {
             if self.muted {
@@ -1009,7 +1010,7 @@ impl App {
                 if !accept_fast_command(
                     command,
                     self.playback.is_playing() || media_playing,
-                    self.frontend.echo_cancelled(),
+                    self.echo_cancelled,
                 ) {
                     tracing::debug!(
                         "быстрая команда {command:?}: нет AEC, пропускаю во время звука"
@@ -1048,7 +1049,7 @@ impl App {
                 Mode::Listening => {
                     // С AEC можно продолжать фразу поверх сигнала активации.
                     // Без AEC ждём только пока слышен сам сигнал.
-                    if self.playback.is_playing() && !self.frontend.echo_cancelled() {
+                    if self.playback.is_playing() && !self.echo_cancelled {
                         continue;
                     }
                     let level_db = petrovich_audio::vad::dbfs(&frame.samples);
@@ -1114,7 +1115,7 @@ impl App {
                     // запись, и локальная команда «стоп» уйдёт без LLM.
                     if self.dialog.barge_in_voice
                         && self.playback.is_playing()
-                        && self.frontend.echo_cancelled()
+                        && self.echo_cancelled
                     {
                         let _ = self.vad.push(&frame.samples);
                         if self.vad.in_speech() {
@@ -1126,7 +1127,7 @@ impl App {
                             continue;
                         }
                     }
-                    if self.playback.is_playing() && !self.frontend.echo_cancelled() {
+                    if self.playback.is_playing() && !self.echo_cancelled {
                         continue;
                     }
                     let hit = self
@@ -1882,7 +1883,6 @@ mod deadline_tests {
     fn test_app() -> App {
         let turn = crate::turn::integration_tests::ctx("http://127.0.0.1:1".into());
         let playback = turn.playback.clone();
-        let audio = petrovich_core::config::AudioConfig::default();
         let volume = Arc::new(crate::turn::integration_tests::FakeVolume);
         let chime = Arc::new(LocalChime::new(playback.clone(), volume.clone()));
         let (ui, _) = mpsc::unbounded_channel();
@@ -1919,7 +1919,7 @@ mod deadline_tests {
             vad: petrovich_audio::vad::Vad::new(
                 16_000, 250, 800, 450, 1_500, 700, 12_000, 6.0, 200, -55.0,
             ),
-            frontend: AudioFrontend::new(&audio).unwrap(),
+            echo_cancelled: false,
             history: ConversationHistory::new("", 6, 6_000, Duration::from_secs(900)),
             memory: None,
             turn,

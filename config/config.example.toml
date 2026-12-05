@@ -64,8 +64,8 @@ model = "/system/vendor/quasar/spotter_models/command"
 
 [vad]
 min_speech_ms = 300
-silence_ms = 1600
-short_silence_ms = 1100
+silence_ms = 1000
+short_silence_ms = 700
 short_utterance_ms = 4000
 resume_pause_ms = 900
 max_utterance_ms = 12000

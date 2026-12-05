@@ -96,22 +96,6 @@ fn core_err(e: anyhow::Error) -> petrovich_core::Error {
     petrovich_core::Error::Hardware(format!("{e:#}"))
 }
 
-fn write_json_atomic<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let data = serde_json::to_vec_pretty(value)?;
-    let tmp = path.with_extension("json.tmp");
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    let mut f = options.open(&tmp)?;
-    f.write_all(&data)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 struct Session {
     title: String,
     video_id: String,
@@ -154,6 +138,8 @@ pub struct YouTubePlayer {
     ducked: Arc<AtomicBool>,
     session: Mutex<Option<Session>>,
     queue: Mutex<VecDeque<String>>,
+    /// Выполняющаяся задача таймера сна: повторный вызов отменяет её.
+    sleep_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     state_path: Option<PathBuf>,
     me: OnceLock<Weak<YouTubePlayer>>,
 }
@@ -168,6 +154,7 @@ impl YouTubePlayer {
             ducked: Arc::new(AtomicBool::new(false)),
             session: Mutex::new(None),
             queue: Mutex::new(VecDeque::new()),
+            sleep_task: Mutex::new(None),
             state_path: None,
             me: OnceLock::new(),
         });
@@ -585,7 +572,7 @@ impl YouTubePlayer {
                 duration_ms: s.duration_ms.load(Ordering::Relaxed),
             }
         };
-        if let Err(e) = write_json_atomic(path, &saved) {
+        if let Err(e) = petrovich_core::jsonfile::write_atomic(path, &saved) {
             tracing::warn!("youtube: позиция: {e:#}");
         }
     }
@@ -636,16 +623,24 @@ impl YouTubePlayer {
             bail!("youtube: плеер недоступен");
         };
         let minutes = minutes.clamp(1, 24 * 60);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
-            if let Some(player) = me.upgrade() {
-                tracing::info!("youtube: таймер сна на {minutes} мин");
-                player.stop_playback();
-                if let Ok(mut q) = player.queue.lock() {
-                    q.clear();
-                }
+        // Повторный таймер заменяет предыдущий, а не копится.
+        if let Ok(mut task) = self.sleep_task.lock() {
+            if let Some(old) = task.take() {
+                old.abort();
+                tracing::info!("youtube: прежний таймер сна отменён");
             }
-        });
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
+                if let Some(player) = me.upgrade() {
+                    tracing::info!("youtube: таймер сна на {minutes} мин");
+                    player.stop_playback();
+                    if let Ok(mut q) = player.queue.lock() {
+                        q.clear();
+                    }
+                }
+            });
+            *task = Some(handle);
+        }
         Ok(())
     }
 
@@ -721,7 +716,6 @@ impl YouTubePlayer {
     }
 }
 
-#[async_trait::async_trait]
 #[async_trait::async_trait]
 impl YouTubeControl for YouTubePlayer {
     async fn play(&self, query: &str) -> petrovich_core::Result<String> {
@@ -1854,7 +1848,10 @@ impl HttpRangeReader {
             .user_agent(IOS_UA)
             .http1_only()
             .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(15));
+            // Общий лимит запроса должен вмещать целый 512 КиБ-кусок:
+            // заблокированные каналы иногда отдают 30–50 КиБ/с, и 15 с
+            // рвали валидную загрузку на середине.
+            .timeout(Duration::from_secs(60));
         if !proxy.is_empty() {
             builder = builder.proxy(reqwest::Proxy::all(proxy).with_context(|| {
                 format!(

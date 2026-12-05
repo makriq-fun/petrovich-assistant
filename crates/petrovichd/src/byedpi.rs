@@ -33,7 +33,6 @@ pub enum Mode {
     Split(usize),
     Disorder(usize),
     Oob(usize),
-    FakeTtl(usize),
     /// Несколько разрезов ClientHello подряд: пресеты ByeByeDPI вида
     /// `-d1 -s1+s -s3+s ...`.
     Chain {
@@ -246,8 +245,10 @@ fn parse_strategy(raw: &str) -> Strategy {
     let symbolic = match low.as_str() {
         "split_sni" | "split" => Some(Mode::Split(0)),
         "disorder_sni" | "disorder" => Some(Mode::Disorder(0)),
+        // `fake` больше не отдельный режим: поверх TCP-сокета он
+        // гарантированно ломает поток (см. комментарий в parse_strategy).
+        "fake_ttl_sni" | "fake" => Some(Mode::Disorder(0)),
         "oob_sni" | "oob" => Some(Mode::Oob(0)),
-        "fake_ttl_sni" | "fake" => Some(Mode::FakeTtl(0)),
         "passthrough" | "none" | "direct" => Some(Mode::Passthrough),
         _ => None,
     };
@@ -345,12 +346,15 @@ fn parse_strategy(raw: &str) -> Strategy {
             parts,
             disorder_first,
         }
-    } else if simple.3 {
+    } else if simple.3 || simple.1 {
+        // `fake` (пакет-приманка с TTL 1) поверх обычного TCP-сокета
+        // невозможен: фейковые байты занимают место в потоке, ядро
+        // ретранслирует их с обычным TTL, и сервер получает мусор перед
+        // настоящим ClientHello. Сведём к disorder — единственному
+        // безопасному для потока способу с TTL 1.
         Mode::Disorder(simple.0.max(1))
     } else if simple.2 {
         Mode::Oob(simple.0)
-    } else if simple.1 {
-        Mode::FakeTtl(simple.0)
     } else if simple.0 > 0 {
         Mode::Split(simple.0)
     } else {
@@ -541,36 +545,29 @@ async fn send_desync(remote: &mut TcpStream, first: &[u8], mode: Mode) -> Result
             remote.write_all(&first[at..]).await?;
         }
         Mode::Disorder(n) => {
-            // Как ciadpi: сегмент с TTL 1 виден DPI, но не доходит до сервера,
-            // затем тот же ClientHello уходит целиком обычным TTL.
+            // Как ciadpi: сегмент с TTL 1 виден DPI, но не доходит до
+            // сервера. Записываем только вторую часть: первый сегмент
+            // ядро ретранслирует уже с обычным TTL, и поток на сервере
+            // собирается целиком и по порядку. Писать весь ClientHello
+            // после фейка нельзя — байты первой части продублируются.
             let at = split_at(first, n, sni);
             set_ttl(remote, 1);
             let _ = remote.write_all(&first[..at]).await;
             let _ = remote.flush().await;
-            tokio::time::sleep(Duration::from_millis(1)).await;
             set_ttl(remote, 64);
-            remote.write_all(first).await?;
+            remote.write_all(&first[at..]).await?;
         }
         Mode::Oob(n) => {
             let at = split_at(first, n, sni).clamp(1, first.len());
             remote.write_all(&first[..at - 1]).await?;
             remote.flush().await?;
             send_oob(remote, first[at - 1]).await;
-            // Байт остаётся и в обычном потоке: если TCP не поддерживает
-            // OOB, сервер всё равно получит целый TLS-рекорд.
+            // Urgent-байт не попадает в обычный поток получателя (без
+            // SO_OOBINLINE он читается отдельно), поэтому его нужно
+            // продублировать в потоке — иначе сервер потеряет байт и
+            // TLS-запись развалится. DPI без обработки URG видит
+            // искажённый ClientHello.
             remote.write_all(&first[at - 1..]).await?;
-        }
-        Mode::FakeTtl(n) => {
-            let at = split_at(first, n, sni);
-            let fake = fake_hello(first);
-            set_ttl(remote, 1);
-            let _ = remote.write_all(&fake).await;
-            let _ = remote.flush().await;
-            set_ttl(remote, 64);
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            remote.write_all(&first[..at]).await?;
-            remote.flush().await?;
-            remote.write_all(&first[at..]).await?;
         }
         Mode::Chain {
             parts,
@@ -613,22 +610,6 @@ async fn send_desync(remote: &mut TcpStream, first: &[u8], mode: Mode) -> Result
         Mode::Passthrough => remote.write_all(first).await?,
     }
     Ok(())
-}
-
-fn fake_hello(real: &[u8]) -> Vec<u8> {
-    let mut fake = real.to_vec();
-    if let Some(sni) = sni_offset(real) {
-        let name = b"example.com";
-        for (i, b) in fake[sni..].iter_mut().enumerate() {
-            if i < name.len() {
-                *b = name[i];
-            }
-        }
-    }
-    if fake.len() > 11 {
-        fake[11] ^= 0x5a;
-    }
-    fake
 }
 
 async fn send_oob(stream: &TcpStream, byte: u8) {
@@ -681,8 +662,10 @@ mod tests {
 
     #[test]
     fn parses_byebye_presets() {
-        assert_eq!(parse_strategy("-d 1 -f -1 -t 1").mode, Mode::FakeTtl(1));
+        // fake невозможен поверх TCP-сокета и сводится к disorder.
+        assert_eq!(parse_strategy("-d 1 -f -1 -t 1").mode, Mode::Disorder(1));
         assert_eq!(parse_strategy("-d -2 -f -1").mode, Mode::Disorder(2));
+        assert_eq!(parse_strategy("fake_ttl_sni").mode, Mode::Disorder(0));
         assert_eq!(parse_strategy("-d 4 -s 1").mode, Mode::Split(4));
         assert_eq!(parse_strategy("-d 1 -o 1").mode, Mode::Oob(1));
         assert_eq!(parse_strategy("split_sni").mode, Mode::Split(0));
@@ -779,21 +762,33 @@ mod tests {
     async fn desync_preserves_the_tcp_stream() {
         use tokio::io::AsyncReadExt;
         let payload: Vec<u8> = (0..=127u8).collect();
-        for mode in [Mode::Split(2), Mode::Oob(2)] {
+        // На loopback сегмент с TTL 1 доходит получателю, поэтому все
+        // режимы обязаны отдать серверу ровно исходные байты: без
+        // дублей и без потерь. В реальной сети TTL-1 сегмент гаснет
+        // и возвращается ретрансмитом с обычным TTL.
+        for mode in [
+            Mode::Split(2),
+            Mode::Oob(2),
+            Mode::Disorder(2),
+            Mode::Chain {
+                parts: vec![SplitPos::Absolute(3), SplitPos::Absolute(9)],
+                disorder_first: false,
+            },
+        ] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let addr = listener.local_addr().unwrap();
             let expected = payload.clone();
+            let logged_mode = mode.clone();
             let server = tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut got = vec![0u8; expected.len()];
                 sock.read_exact(&mut got).await.unwrap();
-                // Disorder шлёт копию с TTL 1; на loopback она доходит,
-                // в реальной сети гаснет. Поток сервера всегда заканчивается
-                // исходными байтами.
-                assert!(got.ends_with(&expected));
+                assert_eq!(got, expected, "режим {logged_mode:?} испортил поток");
             });
             let mut client = TcpStream::connect(addr).await.unwrap();
-            send_desync(&mut client, &payload, mode).await.unwrap();
+            send_desync(&mut client, &payload, mode.clone())
+                .await
+                .unwrap();
             server.await.unwrap();
         }
     }

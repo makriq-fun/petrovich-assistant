@@ -16,6 +16,9 @@ pub struct Web {
     search_client: reqwest::Client,
     search_api_key: String,
     allow_private: bool,
+    /// Клиент чтения ходит через прокси (например socks5h): DNS
+    /// разрешает прокси, и локальная проверка адреса невозможна.
+    fetch_via_proxy: bool,
     max_bytes: usize,
     max_chars: usize,
 }
@@ -41,6 +44,7 @@ impl Web {
     ) -> Result<Self> {
         let mut web = Self::with_search_proxy(timeout_ms, max_bytes, allow_private, "")?;
         if !proxy.trim().is_empty() {
+            web.fetch_via_proxy = true;
             web.client = reqwest::Client::builder()
                 .timeout(Duration::from_millis(timeout_ms))
                 .connect_timeout(Duration::from_secs(10))
@@ -56,6 +60,7 @@ impl Web {
     /// Прокси для чтения страниц, сохраняя отдельный клиент поиска.
     pub fn with_fetch_client_proxy(mut self, timeout_ms: u64, proxy: &str) -> Result<Self> {
         if !proxy.trim().is_empty() {
+            self.fetch_via_proxy = true;
             self.client = reqwest::Client::builder()
                 .timeout(Duration::from_millis(timeout_ms))
                 .connect_timeout(Duration::from_secs(10))
@@ -73,8 +78,9 @@ impl Web {
         Ok(self)
     }
 
-    /// `search_proxy` применяется только к Tavily: чтение страниц идёт
-    /// напрямую, чтобы прокси не влиял на проверку адресов.
+    /// `search_proxy` применяется только к Tavily. Клиент чтения
+    /// настраивается отдельно: без прокси — здесь, через
+    /// `with_fetch_client_proxy` — общим прокси сети.
     pub fn with_search_proxy(
         timeout_ms: u64,
         max_bytes: usize,
@@ -108,6 +114,7 @@ impl Web {
             search_client,
             search_api_key: String::new(),
             allow_private,
+            fetch_via_proxy: false,
             max_bytes,
             max_chars: 6000,
         })
@@ -208,6 +215,19 @@ impl Web {
         if !self.allow_private {
             if is_private_name(&host) {
                 bail!("web: частный адрес запрещён");
+            }
+            // IP-литерал проверяется без DNS в любом случае.
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_private_ip(ip) {
+                    bail!("web: {host} — частный адрес");
+                }
+                return Ok(url);
+            }
+            if self.fetch_via_proxy {
+                // Домен разрешает прокси (socks5h): локальный DNS здесь
+                // ничего не доказывает — он может не знать заблокированный
+                // домен или отдать другой адрес, чем прокси.
+                return Ok(url);
             }
             let port = url.port_or_known_default().unwrap_or(443);
             let addrs: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))

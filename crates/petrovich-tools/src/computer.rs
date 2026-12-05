@@ -131,6 +131,17 @@ impl Computer {
         Ok(())
     }
 
+    /// Dropbear-клиент `dbclient` понимает другой набор флагов, чем OpenSSH.
+    fn is_dropbear(&self) -> bool {
+        std::path::Path::new(&self.cfg.ssh_bin)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                let n = n.trim_end_matches(|c: char| c.is_ascii_digit());
+                n == "dbclient" || n.contains("dropbear")
+            })
+    }
+
     /// Проверка канала без побочных действий.
     pub async fn probe(&self) -> Result<String> {
         self.remote("probe").await
@@ -144,13 +155,22 @@ impl Computer {
             .arg("-p")
             .arg(self.cfg.ssh_port.to_string())
             .arg("-i")
-            .arg(&self.cfg.key)
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-o")
-            .arg("StrictHostKeyChecking=yes")
-            .arg("-I")
-            .arg(timeout.as_secs().clamp(1, 60).to_string())
+            .arg(&self.cfg.key);
+        // У Dropbear (dbclient) нет опций OpenSSH: `-o` ломает запуск,
+        // а хост-ключи без терминала принимаются только с `-y`.
+        if self.is_dropbear() {
+            command
+                .arg("-y")
+                .arg("-I")
+                .arg(timeout.as_secs().clamp(1, 60).to_string());
+        } else {
+            command
+                .arg("-o")
+                .arg("BatchMode=yes")
+                .arg("-o")
+                .arg("StrictHostKeyChecking=yes");
+        }
+        command
             .arg(format!("root@{}", self.cfg.host))
             .arg(action)
             .env("HOME", &self.cfg.home)

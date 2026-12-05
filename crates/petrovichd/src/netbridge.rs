@@ -79,8 +79,11 @@ impl ParsedProxy {
         }
         let host = url.host_str().context("SOCKS5: нет хоста")?.to_owned();
         let port = url.port().unwrap_or(1080);
-        let user = (!url.username().is_empty()).then(|| url.username().to_owned());
-        let password = url.password().map(str::to_owned);
+        // Логин и пароль в URL проходят percent-encoding: «p@ss:word»
+        // пишется как p%40ss%3Aword. Без раскодирования спецсимволы
+        // ломают SOCKS5-авторизацию.
+        let user = (!url.username().is_empty()).then(|| percent_decode(url.username()));
+        let password = url.password().map(percent_decode);
         Ok(Self {
             host,
             port,
@@ -88,6 +91,33 @@ impl ParsedProxy {
             password,
         })
     }
+}
+
+/// Раскодирует `%XX`-последовательности; `%` без двух hex-цифр остаётся как есть.
+fn percent_decode(value: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn handle(mut client: TcpStream, proxy: &ParsedProxy) -> Result<()> {
@@ -263,6 +293,17 @@ mod tests {
         assert_eq!(address_bytes("1.2.3.4"), vec![1, 1, 2, 3, 4]);
         assert_eq!(address_bytes("example.com")[0], 3);
         assert_eq!(address_bytes("::1")[0], 4);
+    }
+
+    #[test]
+    fn decodes_percent_encoded_proxy_credentials() {
+        let p = ParsedProxy::parse("socks5h://user%40ex.io:p%40ss%3Aword@127.0.0.1:1080").unwrap();
+        assert_eq!(p.user.as_deref(), Some("user@ex.io"));
+        assert_eq!(p.password.as_deref(), Some("p@ss:word"));
+        // «%» без hex-пары остаётся как есть.
+        let p = ParsedProxy::parse("socks5h://100%:x@127.0.0.1:1080").unwrap();
+        assert_eq!(p.user.as_deref(), Some("100%"));
+        assert_eq!(p.password.as_deref(), Some("x"));
     }
 
     #[tokio::test]

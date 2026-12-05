@@ -723,25 +723,7 @@ where
 }
 
 fn write_state<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
-    }
-    let data = serde_json::to_vec_pretty(value)?;
-    let tmp = path.with_extension("json.tmp");
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut f = options
-        .open(&tmp)
-        .with_context(|| tmp.display().to_string())?;
-    f.write_all(&data)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path).with_context(|| path.display().to_string())?;
+    petrovich_core::jsonfile::write_atomic(path, value)?;
     Ok(())
 }
 
