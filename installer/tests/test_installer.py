@@ -113,6 +113,39 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ji.InstallError):
                 ji.verify_sha256_file(p, f"{'0' * 64}  petrovich-assistant-0.4.0-armv7.tar.gz\n")
 
+    def test_update_extracts_binaries_from_archive(self):
+        # `update` скачивает tar.gz: без распаковки на колонку уезжает сам
+        # архив под именем petrovichd и проверка версии падает без вывода.
+        import io
+        import tarfile
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "petrovich-assistant-0.3.17-armv7.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                for name, body in (
+                    ("petrovich-assistant-0.3.17-armv7/bin/petrovichd", b"daemon"),
+                    ("petrovich-assistant-0.3.17-armv7/bin/petrovichctl", b"ctl"),
+                    ("petrovich-assistant-0.3.17-armv7/README.md", b"readme"),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(body)
+                    tar.addfile(info, io.BytesIO(body))
+
+            daemon_bin, ctl_bin = ji.extract_release_binaries(archive, root / "out")
+            self.assertEqual(daemon_bin.read_bytes(), b"daemon")
+            self.assertEqual(ctl_bin.read_bytes(), b"ctl")
+            self.assertTrue(daemon_bin.stat().st_mode & 0o111)
+
+            broken = root / "broken.tar.gz"
+            with tarfile.open(broken, "w:gz") as tar:
+                info = tarfile.TarInfo("pkg/bin/petrovichd")
+                info.size = 1
+                tar.addfile(info, io.BytesIO(b"x"))
+            with self.assertRaises(ji.InstallError):
+                ji.extract_release_binaries(broken, root / "out2")
+
 
 if __name__ == "__main__":
     unittest.main()

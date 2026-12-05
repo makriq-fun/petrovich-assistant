@@ -16,13 +16,14 @@ import os
 import shlex
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 DEVICE_ROOT = "/data/petrovich"
@@ -1143,6 +1144,39 @@ def _download(url: str, dest: Path) -> None:
         raise InstallError(f"скачивание {url}: {exc}") from exc
 
 
+def extract_release_binaries(archive: Path, dest: Path) -> tuple[Path, Path]:
+    """Распаковывает `bin/petrovichd` и `bin/petrovichctl` из выпуска.
+
+    Архив — не бинарник: без распаковки установщик загружает на колонку сам
+    tar.gz под именем `petrovichd`, и проверка версии падает без вывода.
+    """
+    wanted = {"petrovichd": None, "petrovichctl": None}
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar.getmembers():
+                if not member.isfile():
+                    continue
+                parts = PurePosixPath(member.name).parts
+                if len(parts) != 3 or parts[1] != "bin" or parts[2] not in wanted:
+                    continue
+                if wanted[parts[2]] is not None:
+                    raise InstallError(f"в архиве несколько «{parts[2]}»")
+                source = tar.extractfile(member)
+                if source is None:
+                    continue
+                target = dest / parts[2]
+                target.write_bytes(source.read())
+                target.chmod(0o755)
+                wanted[parts[2]] = target
+    except (tarfile.TarError, OSError) as exc:
+        raise InstallError(f"архив {archive.name} не читается: {exc}") from exc
+    missing = [name for name, path in wanted.items() if path is None]
+    if missing:
+        raise InstallError(f"в архиве {archive.name} нет: {', '.join(missing)}")
+    return wanted["petrovichd"], wanted["petrovichctl"]
+
+
 def update(args) -> int:
     """Скачивает выпуск с GitHub, проверяет SHA-256/minisign и ставит атомарно."""
     repo = args.repo
@@ -1182,9 +1216,10 @@ def update(args) -> int:
         _download(tar_url, tar_path)
         digest = verify_sha256_file(tar_path, sums_path.read_text(encoding="utf-8"))
         print(f"SHA-256 подтверждён: {digest[:16]}…")
-        args.artifact = str(tar_path)
+        daemon_bin, ctl_bin = extract_release_binaries(tar_path, tmp / "release")
+        args.artifact = str(daemon_bin)
         args.version = version
-        args.petrovichctl = None
+        args.petrovichctl = str(ctl_bin)
         args.config = None
         args.secrets = None
         args.wakeword_model = None
