@@ -251,6 +251,18 @@ pub fn select(
     }
 
     let target_norm = apply_alias(&target_norm, &config.aliases);
+    // Псевдоним и основное устройство можно задать ID: `smart-home alias лампа A61`
+    // сохраняет именно его, поэтому ID обязан резолвиться как имя.
+    if let Some(found) = candidates
+        .iter()
+        .copied()
+        .find(|i| id_matches(&records[*i], &target_norm))
+    {
+        return Ok(Selection {
+            indices: vec![found],
+            clarification: None,
+        });
+    }
     let group = group_of(&target_norm);
     let explicit_all = is_all(&target_norm);
 
@@ -465,6 +477,13 @@ fn find_named_candidate(
     if target_norm.is_empty() {
         return None;
     }
+    if let Some(found) = candidates
+        .iter()
+        .copied()
+        .find(|i| id_matches(&records[*i], target_norm))
+    {
+        return Some(found);
+    }
     let exact: Vec<usize> = candidates
         .iter()
         .copied()
@@ -504,6 +523,10 @@ fn apply_alias(target: &str, aliases: &BTreeMap<String, String>) -> String {
         }
     }
     target.to_owned()
+}
+
+fn id_matches(record: &DeviceRecord, target_norm: &str) -> bool {
+    !target_norm.is_empty() && normalize(&record.id) == target_norm
 }
 
 fn name_matches(name: &str, target: &str) -> bool {
@@ -768,5 +791,42 @@ mod tests {
         let s = select(&r, &p, &c, Some("лампа"), None, SelectMode::Control).unwrap();
         assert_eq!(s.indices, vec![0]);
         assert!(s.clarification.is_none());
+    }
+
+    #[test]
+    fn device_id_resolves_like_a_name() {
+        let (mut r, p, mut c) = setup();
+        r[0].id = "bfb344385ac8c7da5bhddj".into();
+        let s = select(
+            &r,
+            &p,
+            &c,
+            Some("bfb344385ac8c7da5bhddj"),
+            None,
+            SelectMode::Control,
+        )
+        .unwrap();
+        assert_eq!(s.indices, vec![0]);
+        // ID приходит из CLI: регистр не должен иметь значения.
+        let s = select(
+            &r,
+            &p,
+            &c,
+            Some("BFB344385AC8C7DA5BHDDJ"),
+            None,
+            SelectMode::Control,
+        )
+        .unwrap();
+        assert_eq!(s.indices, vec![0]);
+
+        // Псевдоним и основное устройство, сохранённые как ID, тоже работают.
+        c.aliases
+            .insert("лампа".into(), "bfb344385ac8c7da5bhddj".into());
+        let s = select(&r, &p, &c, Some("лампу"), None, SelectMode::Control).unwrap();
+        assert_eq!(s.indices, vec![0]);
+        c.aliases.clear();
+        c.default_device = Some("bfb344385ac8c7da5bhddj".into());
+        let s = select(&r, &p, &c, None, None, SelectMode::Control).unwrap();
+        assert_eq!(s.indices, vec![0]);
     }
 }
