@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use petrovich_audio::alsa::Pcm;
@@ -51,6 +51,12 @@ const IOS_CLIENT_NAME: &str = "5";
 const IOS_CLIENT_VERSION: &str = "20.49.6";
 const IOS_UA: &str =
     "com.google.ios.youtube/20.49.6 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)";
+/// Клиент visionOS (id 101): единственный из проверенных, который отдаёт
+/// HLS и длинным роликам. Без него DASH-файл открыт только на первые
+/// ~60 секунд — это и обрывало ролики.
+const VISIONOS_CLIENT_NAME: &str = "101";
+const VISIONOS_CLIENT_VERSION: &str = "1.02";
+const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const WEB_CLIENT_NAME: &str = "1";
 const WEB_CLIENT_VERSION: &str = "2.20260114.08.00";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
@@ -65,6 +71,10 @@ const CHUNK_MS: u32 = 100;
 const OUT_RATE: u32 = 48_000;
 const OUT_PERIOD_MS: u32 = 20;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(6);
+/// Длинные ролики приходят без HLS, а их DASH-URL отдаёт только первый
+/// мегабайт файла: дальше gvs отвечает 403/416. Дальше этой границы
+/// проверять бессмысленно, до неё — ищем точное окно.
+const DASH_PROBE_AT: u64 = 2 * 1024 * 1024;
 
 fn build_client(cfg: &ToolsConfig, tls12_only: bool) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
@@ -105,6 +115,10 @@ struct Session {
     stop: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
     user_paused: bool,
+    /// Сколько ролика реально отдаёт сервер: 0 — целиком.
+    limit_ms: u64,
+    /// Поток прервался ошибкой, а не дошёл до конца.
+    failed: Arc<AtomicBool>,
     /// Позиция и длительность в миллисекундах: обновляются потоком вывода.
     position_ms: Arc<AtomicU64>,
     duration_ms: Arc<AtomicU64>,
@@ -141,6 +155,9 @@ pub struct YouTubePlayer {
     /// Выполняющаяся задача таймера сна: повторный вызов отменяет её.
     sleep_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     state_path: Option<PathBuf>,
+    /// `visitorData` со страницы YouTube и время получения: без него
+    /// клиент visionOS отвечает LOGIN_REQUIRED.
+    visitor: Mutex<Option<(String, Instant)>>,
     me: OnceLock<Weak<YouTubePlayer>>,
 }
 
@@ -156,6 +173,7 @@ impl YouTubePlayer {
             queue: Mutex::new(VecDeque::new()),
             sleep_task: Mutex::new(None),
             state_path: None,
+            visitor: Mutex::new(None),
             me: OnceLock::new(),
         });
         let _ = player.me.set(Arc::downgrade(&player));
@@ -189,16 +207,49 @@ impl YouTubePlayer {
         }
     }
 
+    /// `visitorData` с главной страницы YouTube. Держим в памяти шесть
+    /// часов: страница весит около мегабайта.
+    async fn visitor_data(&self, client: &reqwest::Client) -> Option<String> {
+        const TTL: Duration = Duration::from_secs(6 * 60 * 60);
+        if let Ok(guard) = self.visitor.lock() {
+            if let Some((value, at)) = guard.as_ref() {
+                if at.elapsed() < TTL {
+                    return Some(value.clone());
+                }
+            }
+        }
+        let body = client
+            .get("https://www.youtube.com/")
+            .header(reqwest::header::USER_AGENT, VISIONOS_UA)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "ru,en;q=0.8")
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .text()
+            .await
+            .ok()?;
+        let value = find_visitor_data(&body)?;
+        if let Ok(mut guard) = self.visitor.lock() {
+            *guard = Some((value.clone(), Instant::now()));
+        }
+        tracing::info!("youtube: visitorData получен");
+        Some(value)
+    }
+
     async fn start_with(
         &self,
         client: &reqwest::Client,
         query: &str,
+        profile: ClientProfile,
+        visitor: Option<&str>,
     ) -> Result<(String, String, String, u64, Media)> {
         let (video_id, mut title, mut author) = match extract_video_id(query) {
             Some(id) => (id, String::new(), String::new()),
             None => search(client, query).await?,
         };
-        let (duration_ms, stream) = match video_info(client, &video_id).await {
+        let (duration_ms, stream) = match video_info(client, &video_id, profile, visitor).await {
             Ok(info) => {
                 if title.is_empty() {
                     title = info.title;
@@ -218,28 +269,44 @@ impl YouTubePlayer {
         Ok((video_id, title, author, duration_ms, media))
     }
 
-    /// Возвращает клиент, которым реально удалось разрешить видео:
-    /// если TLS 1.3 не проходит, весь запрос повторяется через TLS 1.2.
-    async fn start(
-        &self,
-        query: &str,
-    ) -> Result<(String, String, String, u64, Media, reqwest::Client)> {
+    /// Разрешает ролик: сначала visionOS с `visitorData` (он даёт HLS и
+    /// длинным роликам), потом IOS, затем то же через TLS 1.2, если
+    /// TLS 1.3 режут.
+    async fn start(&self, query: &str) -> Result<Resolved> {
         let primary = self.client.clone();
-        match self.start_with(&primary, query).await {
-            Ok((id, title, author, duration, media)) => {
-                Ok((id, title, author, duration, media, primary))
-            }
-            Err(e1) => {
-                tracing::info!("youtube: TLS 1.3 не сработал ({e1:#}), повторяю через TLS 1.2");
-                let fallback = self.tls12.clone();
-                match self.start_with(&fallback, query).await {
-                    Ok((id, title, author, duration, media)) => {
-                        Ok((id, title, author, duration, media, fallback))
-                    }
-                    Err(e2) => Err(e1.context(format!("TLS 1.2 тоже не сработал: {e2:#}"))),
+        let fallback = self.tls12.clone();
+        let visitor = self.visitor_data(&primary).await;
+        let attempts = [
+            (primary.clone(), ClientProfile::VisionOs, visitor.clone()),
+            (primary, ClientProfile::Ios, None),
+            (fallback.clone(), ClientProfile::VisionOs, visitor),
+            (fallback, ClientProfile::Ios, None),
+        ];
+        let mut last: Option<anyhow::Error> = None;
+        for (client, profile, visitor) in attempts {
+            match self
+                .start_with(&client, query, profile, visitor.as_deref())
+                .await
+            {
+                Ok((video_id, title, author, duration_ms, media)) => {
+                    return Ok(Resolved {
+                        video_id,
+                        title,
+                        author,
+                        duration_ms,
+                        media,
+                        client,
+                        profile,
+                        visitor,
+                    });
+                }
+                Err(e) => {
+                    tracing::info!("youtube: {profile:?} не сработал: {e:#}");
+                    last = Some(e);
                 }
             }
         }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("YouTube: не удалось разрешить ролик")))
     }
 }
 
@@ -253,7 +320,16 @@ impl YouTubePlayer {
     /// держит в памяти второй декодер.
     async fn play_impl_at(&self, query: &str, start_ms: u64) -> Result<String> {
         self.save_position();
-        let (video_id, title, author, reported_duration, media, client) = self.start(query).await?;
+        let Resolved {
+            video_id,
+            title,
+            author,
+            duration_ms: reported_duration,
+            media,
+            client,
+            profile,
+            visitor,
+        } = self.start(query).await?;
         match media {
             Media::Hls(segments) => {
                 let start = segments_after(&segments, start_ms);
@@ -285,21 +361,41 @@ impl YouTubePlayer {
                     query,
                     start_offset,
                     duration,
-                    move |tx, stop, position| {
+                    move |tx, stop, position, failed| {
                         tokio::spawn(async move {
-                            stream_hls(client, stream_id, segments, start, tx, stop, position)
-                                .await;
+                            stream_hls(
+                                client, stream_id, profile, visitor, segments, start, tx, stop,
+                                position, failed,
+                            )
+                            .await;
                         })
                     },
                 )
             }
             Media::Dash(dash) => {
+                // У роликов без HLS сервер отдаёт только начало файла:
+                // узнаём границу заранее, чтобы не обрываться молча. Дольше
+                // шести секунд не выясняем: старт важнее точности.
+                let window =
+                    tokio::time::timeout(Duration::from_secs(6), dash_window(&client, &dash))
+                        .await
+                        .unwrap_or(0);
+                let limit_ms = dash_limit_ms(&dash, reported_duration, window);
+                if limit_ms > 0 {
+                    tracing::warn!(
+                        "youtube: сервер отдаёт только {} из {}",
+                        human_limit(limit_ms),
+                        human_limit(reported_duration)
+                    );
+                }
                 self.start_dash_track(
                     title,
                     author,
                     video_id,
                     query.to_owned(),
                     reported_duration,
+                    limit_ms,
+                    window,
                     dash,
                     start_ms,
                 )
@@ -326,11 +422,18 @@ impl YouTubePlayer {
             mpsc::Sender<(u32, Vec<i16>)>,
             Arc<AtomicBool>,
             Arc<AtomicU64>,
+            Arc<AtomicBool>,
         ) -> tokio::task::JoinHandle<()>,
     {
         let (tx, paused, stop, ended, position) = self.prepare_audio(start_ms)?;
         self.drop_session();
-        let task = spawn(tx, Arc::clone(&stop), Arc::clone(&position));
+        let failed = Arc::new(AtomicBool::new(false));
+        let task = spawn(
+            tx,
+            Arc::clone(&stop),
+            Arc::clone(&position),
+            Arc::clone(&failed),
+        );
         paused.store(false, Ordering::Release);
         Ok(self.install_session(
             title,
@@ -339,9 +442,11 @@ impl YouTubePlayer {
             query,
             start_ms,
             duration_ms,
+            0,
             paused,
             stop,
             ended,
+            failed,
             position,
             task,
         ))
@@ -357,6 +462,8 @@ impl YouTubePlayer {
         video_id: String,
         query: String,
         duration_ms: u64,
+        limit_ms: u64,
+        window: u64,
         dash: DashAudio,
         start_ms: u64,
     ) -> Result<String> {
@@ -365,6 +472,8 @@ impl YouTubePlayer {
         let proxy = self.proxy.clone();
         let task_stop = Arc::clone(&stop);
         let position_task = Arc::clone(&position);
+        let failed = Arc::new(AtomicBool::new(false));
+        let task_failed = Arc::clone(&failed);
         let task = tokio::spawn(async move {
             let joined = tokio::task::spawn_blocking(move || {
                 decode_dash(
@@ -372,9 +481,11 @@ impl YouTubePlayer {
                     &dash.url,
                     dash.len,
                     start_ms,
+                    window,
                     tx,
                     &task_stop,
                     &position_task,
+                    &task_failed,
                     Some(ready_tx),
                 )
             })
@@ -404,9 +515,11 @@ impl YouTubePlayer {
             query,
             start_ms,
             duration_ms,
+            limit_ms,
             paused,
             stop,
             ended,
+            failed,
             position,
             task,
         ))
@@ -454,9 +567,11 @@ impl YouTubePlayer {
         query: String,
         start_ms: u64,
         duration_ms: u64,
+        limit_ms: u64,
         paused: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         ended: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
         position_ms: Arc<AtomicU64>,
         task: tokio::task::JoinHandle<()>,
     ) -> String {
@@ -469,6 +584,8 @@ impl YouTubePlayer {
                 stop,
                 ended: ended.clone(),
                 user_paused: false,
+                limit_ms,
+                failed: failed.clone(),
                 position_ms,
                 duration_ms: Arc::new(AtomicU64::new(duration_ms)),
                 task,
@@ -486,6 +603,12 @@ impl YouTubePlayer {
                 start_ms / 1000 % 60
             ));
         }
+        if limit_ms > 0 {
+            out.push_str(&format!(
+                ". Сервер отдаёт только первые {} — дальше ролик оборвётся",
+                human_limit(limit_ms)
+            ));
+        }
         out
     }
 
@@ -499,7 +622,7 @@ impl YouTubePlayer {
             loop {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let Some(player) = me.upgrade() else { return };
-                let (ended, stopped) = {
+                let (ended, stopped, failed) = {
                     let Ok(guard) = player.session.lock() else {
                         return;
                     };
@@ -510,6 +633,7 @@ impl YouTubePlayer {
                     (
                         s.ended.load(Ordering::Acquire),
                         s.stop.load(Ordering::Acquire),
+                        s.failed.load(Ordering::Acquire),
                     )
                 };
                 if stopped {
@@ -518,23 +642,51 @@ impl YouTubePlayer {
                 if !ended {
                     continue;
                 }
-                player.on_track_end().await;
+                if failed {
+                    player.on_track_failed();
+                } else {
+                    player.on_track_end().await;
+                }
                 return;
             }
         });
     }
 
     async fn on_track_end(&self) {
-        self.save_position();
+        let at_limit = self.ended_at_limit();
+        if !at_limit {
+            self.save_position();
+        }
         let next = self.queue.lock().ok().and_then(|mut q| q.pop_front());
         if let Some(next) = next {
             tracing::info!("youtube: очередь: {next}");
             if let Err(e) = self.play_impl(&next).await {
                 tracing::warn!("youtube: очередь: {e:#}");
             }
+        } else if at_limit {
+            self.drop_session();
         } else {
             self.stop_playback();
         }
+    }
+
+    /// Трек кончился там, где кончается серверное окно: сохранять такую
+    /// позицию нельзя, иначе «продолжи» сразу упрётся в тот же обрыв.
+    fn ended_at_limit(&self) -> bool {
+        let Ok(guard) = self.session.lock() else {
+            return false;
+        };
+        guard.as_ref().is_some_and(|s| {
+            s.limit_ms > 0
+                && s.position_ms.load(Ordering::Relaxed).saturating_add(2_000) >= s.limit_ms
+        })
+    }
+
+    /// Поток оборвался ошибкой. Позицию не сохраняем: иначе следующий
+    /// запуск начнётся ровно с битого места и оборвётся сразу же.
+    fn on_track_failed(&self) {
+        tracing::warn!("youtube: воспроизведение прервано, позиция не сохранена");
+        self.drop_session();
     }
 
     /// Играет ли видео прямо сейчас (не пауза и не конец). Нужно глобальной
@@ -695,10 +847,15 @@ impl YouTubePlayer {
         } else {
             String::new()
         };
-        if s.paused.load(Ordering::Acquire) {
-            Ok(format!("Пауза: {}{at}", s.title))
+        let limit = if s.limit_ms > 0 {
+            format!(", сервер отдаёт только {}", human_limit(s.limit_ms))
         } else {
-            Ok(format!("Играет: {}{at}", s.title))
+            String::new()
+        };
+        if s.paused.load(Ordering::Acquire) {
+            Ok(format!("Пауза: {}{at}{limit}", s.title))
+        } else {
+            Ok(format!("Играет: {}{at}{limit}", s.title))
         }
     }
 
@@ -841,18 +998,54 @@ struct VideoInfo {
     stream: Stream,
 }
 
-async fn innertube(client: &reqwest::Client, path: &str, body: Value, ios: bool) -> Result<Value> {
-    let (name, version, ua) = if ios {
-        (IOS_CLIENT_NAME, IOS_CLIENT_VERSION, IOS_UA)
-    } else {
-        (WEB_CLIENT_NAME, WEB_CLIENT_VERSION, WEB_UA)
-    };
+/// Разрешённый ролик: чем играть и каким клиентом его добыли (профиль нужен,
+/// чтобы перечитать HLS-плейлист тем же клиентом).
+struct Resolved {
+    video_id: String,
+    title: String,
+    author: String,
+    duration_ms: u64,
+    media: Media,
+    client: reqwest::Client,
+    profile: ClientProfile,
+    visitor: Option<String>,
+}
+
+/// Кто спрашивает InnerTube. visionOS отдаёт HLS любым роликам, но
+/// требует `visitorData` со страницы YouTube, иначе отвечает LOGIN_REQUIRED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientProfile {
+    Ios,
+    VisionOs,
+    Web,
+}
+
+fn profile_client(profile: ClientProfile) -> (&'static str, &'static str, &'static str) {
+    match profile {
+        ClientProfile::Ios => (IOS_CLIENT_NAME, IOS_CLIENT_VERSION, IOS_UA),
+        ClientProfile::VisionOs => (VISIONOS_CLIENT_NAME, VISIONOS_CLIENT_VERSION, VISIONOS_UA),
+        ClientProfile::Web => (WEB_CLIENT_NAME, WEB_CLIENT_VERSION, WEB_UA),
+    }
+}
+
+async fn innertube(
+    client: &reqwest::Client,
+    path: &str,
+    body: Value,
+    profile: ClientProfile,
+    visitor: Option<&str>,
+) -> Result<Value> {
+    let (name, version, ua) = profile_client(profile);
     let url = format!("{API}/{path}?prettyPrint=false");
-    let resp = client
+    let mut req = client
         .post(&url)
         .header("X-YouTube-Client-Name", name)
         .header("X-YouTube-Client-Version", version)
-        .header("User-Agent", ua)
+        .header("User-Agent", ua);
+    if let Some(visitor) = visitor {
+        req = req.header("X-Goog-Visitor-Id", visitor);
+    }
+    let resp = req
         .json(&body)
         .send()
         .await
@@ -878,7 +1071,7 @@ async fn search(client: &reqwest::Client, query: &str) -> Result<(String, String
         }},
         "query": query
     });
-    let v = innertube(client, "search", body, false).await?;
+    let v = innertube(client, "search", body, ClientProfile::Web, None).await?;
     first_video(&v).ok_or_else(|| anyhow::anyhow!("YouTube: ничего не найдено"))
 }
 
@@ -911,7 +1104,7 @@ async fn search_page(
             "query": query
         })
     };
-    let v = innertube(client, "search", body, false).await?;
+    let v = innertube(client, "search", body, ClientProfile::Web, None).await?;
     let mut renderers = Vec::new();
     collect_video_renderers(&v, 0, &mut renderers);
     let mut hits = Vec::with_capacity(renderers.len());
@@ -1102,7 +1295,7 @@ async fn fetch_details(client: &reqwest::Client, video_id: &str) -> Result<YouTu
         "contentCheckOk": true,
         "racyCheckOk": true
     });
-    let v = innertube(client, "player", body, true).await?;
+    let v = innertube(client, "player", body, ClientProfile::Ios, None).await?;
     let title = v
         .pointer("/videoDetails/title")
         .and_then(Value::as_str)
@@ -1190,7 +1383,7 @@ async fn fetch_comments(client: &reqwest::Client, video_id: &str) -> Result<Stri
         }},
         "videoId": video_id
     });
-    let mut v = innertube(client, "next", body, false).await?;
+    let mut v = innertube(client, "next", body, ClientProfile::Web, None).await?;
     let mut out = collect_comments(&v);
     if out.is_empty() {
         if let Some(token) = find_continuation(&v) {
@@ -1203,7 +1396,7 @@ async fn fetch_comments(client: &reqwest::Client, video_id: &str) -> Result<Stri
                 }},
                 "continuation": token
             });
-            v = innertube(client, "next", body, false).await?;
+            v = innertube(client, "next", body, ClientProfile::Web, None).await?;
             out = collect_comments(&v);
             if out.is_empty() {
                 if let Some(token) = find_continuation(&v) {
@@ -1216,7 +1409,7 @@ async fn fetch_comments(client: &reqwest::Client, video_id: &str) -> Result<Stri
                         }},
                         "continuation": token
                     });
-                    let page = innertube(client, "next", body, false).await?;
+                    let page = innertube(client, "next", body, ClientProfile::Web, None).await?;
                     out = collect_comments(&page);
                 }
             }
@@ -1270,9 +1463,43 @@ fn collect_comments(v: &Value) -> String {
     out.join(" | ")
 }
 
-async fn video_info(client: &reqwest::Client, video_id: &str) -> Result<VideoInfo> {
-    let body = json!({
-        "context": {"client": {
+/// Достаёт `visitorData` из HTML страницы YouTube: он лежит в `ytcfg`.
+fn find_visitor_data(body: &str) -> Option<String> {
+    for key in ["\"VISITOR_DATA\":\"", "\"visitorData\":\""] {
+        if let Some(start) = body.find(key) {
+            let rest = &body[start + key.len()..];
+            if let Some(end) = rest.find('"') {
+                let value = &rest[..end];
+                if !value.is_empty() {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Контекст клиента для запроса `player`.
+fn player_context(profile: ClientProfile, visitor: Option<&str>) -> Value {
+    match profile {
+        ClientProfile::VisionOs => {
+            let mut client = json!({
+                "clientName": "VISIONOS",
+                "clientVersion": VISIONOS_CLIENT_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471",
+                "hl": "en",
+                "gl": "US",
+                "userAgent": VISIONOS_UA
+            });
+            if let Some(visitor) = visitor {
+                client["visitorData"] = json!(visitor);
+            }
+            client
+        }
+        ClientProfile::Ios => json!({
             "clientName": "IOS",
             "clientVersion": IOS_CLIENT_VERSION,
             "deviceMake": "Apple",
@@ -1282,12 +1509,30 @@ async fn video_info(client: &reqwest::Client, video_id: &str) -> Result<VideoInf
             "hl": "en",
             "gl": "US",
             "userAgent": IOS_UA
-        }},
+        }),
+        ClientProfile::Web => json!({
+            "clientName": "WEB",
+            "clientVersion": WEB_CLIENT_VERSION,
+            "hl": "en",
+            "gl": "US",
+            "userAgent": WEB_UA
+        }),
+    }
+}
+
+async fn video_info(
+    client: &reqwest::Client,
+    video_id: &str,
+    profile: ClientProfile,
+    visitor: Option<&str>,
+) -> Result<VideoInfo> {
+    let body = json!({
+        "context": {"client": player_context(profile, visitor)},
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true
     });
-    let v = innertube(client, "player", body, true).await?;
+    let v = innertube(client, "player", body, profile, visitor).await?;
     let status = v
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
@@ -1467,17 +1712,114 @@ async fn fetch_segment(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// Один байт по нужному смещению: `Some(true)` — отдают, `Some(false)` —
+/// отказ (403/416), `None` — сеть не дала разобраться.
+async fn probe_range(client: &reqwest::Client, url: &str, at: u64) -> Option<bool> {
+    let req = client
+        .get(url)
+        .header(reqwest::header::RANGE, format!("bytes={at}-{at}"));
+    match tokio::time::timeout(MEDIA_TIMEOUT, req.send()).await {
+        Ok(Ok(resp)) => {
+            let code = resp.status().as_u16();
+            if resp.status().is_success() {
+                Some(true)
+            } else if code == 403 || code == 416 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Сколько байт файла реально отдаёт сервер: 0 — целиком или неизвестно.
+async fn dash_window(client: &reqwest::Client, dash: &DashAudio) -> u64 {
+    if dash.len <= DASH_PROBE_AT {
+        return 0;
+    }
+    match probe_range(client, &dash.url, DASH_PROBE_AT).await {
+        Some(true) => return 0,
+        // Не смогли выяснить — считаем, что файл полный: лучше попробовать
+        // играть, чем обрезать ролик по ошибке.
+        None => return 0,
+        Some(false) => {}
+    }
+    let (mut lo, mut hi) = (0u64, DASH_PROBE_AT);
+    // Четыре шага дают точность 128 КиБ — для оценки «сколько минут звука»
+    // этого хватает, а старт не ждёт лишних запросов.
+    for _ in 0..4 {
+        let mid = lo + (hi - lo) / 2;
+        match probe_range(client, &dash.url, mid).await {
+            Some(true) => lo = mid,
+            Some(false) => hi = mid,
+            None => return 0,
+        }
+    }
+    lo.max(1)
+}
+
+/// Сколько звука помещается в доступное окно файла.
+fn dash_limit_ms(dash: &DashAudio, duration_ms: u64, window: u64) -> u64 {
+    if window == 0 || duration_ms == 0 || dash.len == 0 || window >= dash.len {
+        return 0;
+    }
+    (window.saturating_mul(duration_ms) / dash.len).max(1_000)
+}
+
+/// «2 мин», «75 с» — для ответа ассистента.
+fn human_limit(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs >= 90 {
+        format!("{} мин", (secs + 30) / 60)
+    } else {
+        format!("{secs} с")
+    }
+}
+
+/// Свежий манифест того же видео: ссылки на сегменты живут около шести
+/// часов, поэтому после обрыва плейлист надо перечитать.
+async fn fresh_segments(
+    client: &reqwest::Client,
+    video_id: &str,
+    profile: ClientProfile,
+    visitor: Option<&str>,
+) -> Option<Vec<Segment>> {
+    match video_info(client, video_id, profile, visitor).await {
+        Ok(info) => match info.stream {
+            Stream::Hls(master) => match audio_segments(client, &master).await {
+                Ok(fresh) if !fresh.is_empty() => Some(fresh),
+                Ok(_) => None,
+                Err(e) => {
+                    tracing::warn!("youtube: HLS не обновился: {e:#}");
+                    None
+                }
+            },
+            Stream::Dash(_) => None,
+        },
+        Err(e) => {
+            tracing::warn!("youtube: видео не обновилось: {e:#}");
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_hls(
     client: reqwest::Client,
     video_id: String,
+    profile: ClientProfile,
+    visitor: Option<String>,
     mut segments: Vec<Segment>,
     mut index: usize,
     tx: mpsc::Sender<(u32, Vec<i16>)>,
     stop: Arc<AtomicBool>,
-    _position: Arc<AtomicU64>,
+    position: Arc<AtomicU64>,
+    failed: Arc<AtomicBool>,
 ) {
-    let mut refreshes = 0u8;
+    // Один битый сегмент не повод считать ролик законченным: пропускаем его
+    // и идём дальше, а плейлист перечитываем только после серии промахов.
+    let mut misses = 0u8;
     while index < segments.len() {
         if stop.load(Ordering::Acquire) {
             return;
@@ -1485,6 +1827,7 @@ async fn stream_hls(
         match fetch_segment(&client, &segments[index].url).await {
             Ok(bytes) => match tokio::task::spawn_blocking(move || decode_adts(&bytes)).await {
                 Ok(Ok((rate, mono))) => {
+                    misses = 0;
                     let per = (rate as usize * CHUNK_MS as usize / 1000).max(1);
                     for chunk in mono.chunks(per) {
                         if stop.load(Ordering::Acquire) {
@@ -1506,26 +1849,24 @@ async fn stream_hls(
                 }
             },
             Err(e) => {
-                if refreshes >= 2 {
-                    tracing::warn!("youtube: поток остановлен: {e:#}");
-                    return;
+                misses = misses.saturating_add(1);
+                tracing::warn!("youtube: сегмент {index} не взят: {e:#}");
+                if misses < 3 {
+                    index += 1;
+                    continue;
                 }
-                refreshes += 1;
                 tracing::info!("youtube: обновляю HLS после {e:#}");
-                match video_info(&client, &video_id).await {
-                    Ok(info) => match info.stream {
-                        Stream::Hls(master) => match audio_segments(&client, &master).await {
-                            Ok(fresh) if !fresh.is_empty() => segments = fresh,
-                            Ok(_) => return,
-                            Err(e) => {
-                                tracing::warn!("youtube: HLS не обновился: {e:#}");
-                                return;
-                            }
-                        },
-                        Stream::Dash(_) => return,
-                    },
-                    Err(e) => {
-                        tracing::warn!("youtube: видео не обновилось: {e:#}");
+                match fresh_segments(&client, &video_id, profile, visitor.as_deref()).await {
+                    Some(fresh) => {
+                        // Плейлист мог сдвинуться: продолжаем с текущей
+                        // позиции, а не с устаревшего индекса.
+                        index = segments_after(&fresh, position.load(Ordering::Relaxed));
+                        segments = fresh;
+                        misses = 0;
+                    }
+                    None => {
+                        failed.store(true, Ordering::Release);
+                        tracing::warn!("youtube: поток остановлен: {e:#}");
                         return;
                     }
                 }
@@ -1838,12 +2179,14 @@ struct HttpRangeReader {
     len: u64,
     buf: Vec<u8>,
     buf_pos: u64,
+    /// Текущее смещение наружу: по нему видно, где именно оборвалось чтение.
+    read_pos: Arc<AtomicU64>,
 }
 
 const DASH_CHUNK: u64 = 512 * 1024;
 
 impl HttpRangeReader {
-    fn new(proxy: &str, url: &str, len: u64) -> Result<Self> {
+    fn new(proxy: &str, url: &str, len: u64, read_pos: Arc<AtomicU64>) -> Result<Self> {
         let mut builder = reqwest::blocking::Client::builder()
             .user_agent(IOS_UA)
             .http1_only()
@@ -1884,21 +2227,26 @@ impl HttpRangeReader {
             len,
             buf: Vec::new(),
             buf_pos: 0,
+            read_pos,
         })
     }
 
     fn fill(&mut self) -> std::io::Result<()> {
         // byedpi иногда рвёт первую попытку range-запроса: без повтора
-        // DASH-поток начинается с тишины.
+        // DASH-поток начинается с тишины. Отказ 403/416 повторять
+        // бессмысленно: это не сеть, а граница доступного окна.
         let mut last = None;
         for attempt in 0..3 {
             match self.fill_once() {
                 Ok(()) => return Ok(()),
                 Err(e) => {
+                    let text = e.to_string();
+                    let denied = text.contains("HTTP 403") || text.contains("HTTP 416");
                     last = Some(e);
-                    if attempt < 2 {
-                        thread::sleep(Duration::from_millis(300));
+                    if denied || attempt == 2 {
+                        break;
                     }
+                    thread::sleep(Duration::from_millis(300));
                 }
             }
         }
@@ -1955,6 +2303,7 @@ impl Read for HttpRangeReader {
         let n = out.len().min(self.buf.len() - off);
         out[..n].copy_from_slice(&self.buf[off..off + n]);
         self.pos += n as u64;
+        self.read_pos.store(self.pos, Ordering::Relaxed);
         Ok(n)
     }
 }
@@ -1973,6 +2322,7 @@ impl Seek for HttpRangeReader {
             ));
         }
         self.pos = (target as u64).min(self.len);
+        self.read_pos.store(self.pos, Ordering::Relaxed);
         Ok(self.pos)
     }
 }
@@ -1987,8 +2337,8 @@ impl MediaSource for HttpRangeReader {
     }
 }
 
-fn open_dash(proxy: &str, dash: &DashAudio) -> Result<DashReader> {
-    let reader = HttpRangeReader::new(proxy, &dash.url, dash.len)?;
+fn open_dash(proxy: &str, dash: &DashAudio, read_pos: Arc<AtomicU64>) -> Result<DashReader> {
+    let reader = HttpRangeReader::new(proxy, &dash.url, dash.len, read_pos)?;
     let mss = MediaSourceStream::new(Box::new(reader), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("m4a");
@@ -2018,7 +2368,8 @@ fn open_dash(proxy: &str, dash: &DashAudio) -> Result<DashReader> {
 /// первый аудиопакет.
 async fn probe_dash(proxy: String, dash: DashAudio) -> Result<()> {
     let pcm = tokio::task::spawn_blocking(move || {
-        let (mut format, mut decoder, track_id) = open_dash(&proxy, &dash)?;
+        let read_pos = Arc::new(AtomicU64::new(0));
+        let (mut format, mut decoder, track_id) = open_dash(&proxy, &dash, read_pos)?;
         for _ in 0..64 {
             let packet = match format.next_packet() {
                 Ok(Some(p)) => p,
@@ -2056,12 +2407,16 @@ fn decode_dash(
     url: &str,
     len: u64,
     start_ms: u64,
+    window: u64,
     tx: mpsc::Sender<(u32, Vec<i16>)>,
     stop: &AtomicBool,
     position: &AtomicU64,
+    failed: &AtomicBool,
     mut ready: Option<tokio::sync::oneshot::Sender<Result<()>>>,
 ) -> Result<()> {
-    let result = decode_dash_inner(proxy, url, len, start_ms, tx, stop, position, &mut ready);
+    let result = decode_dash_inner(
+        proxy, url, len, start_ms, window, tx, stop, position, failed, &mut ready,
+    );
     if let Some(tx) = ready.take() {
         let _ = tx.send(match &result {
             Ok(()) => Ok(()),
@@ -2077,16 +2432,20 @@ fn decode_dash_inner(
     url: &str,
     len: u64,
     start_ms: u64,
+    window: u64,
     tx: mpsc::Sender<(u32, Vec<i16>)>,
     stop: &AtomicBool,
     position: &AtomicU64,
+    failed: &AtomicBool,
     ready: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
 ) -> Result<()> {
     let dash = DashAudio {
         url: url.to_owned(),
         len,
     };
-    let (mut format, mut decoder, track_id) = open_dash(proxy, &dash)?;
+    let read_pos = Arc::new(AtomicU64::new(0));
+    let read_watch = Arc::clone(&read_pos);
+    let (mut format, mut decoder, track_id) = open_dash(proxy, &dash, read_pos)?;
     if start_ms > 0 {
         use symphonia::core::formats::{SeekMode, SeekTo};
         use symphonia::core::units::Time;
@@ -2124,7 +2483,18 @@ fn decode_dash_inner(
                 if rate == 0 {
                     bail!("DASH: {e}");
                 }
-                break;
+                let at = read_watch.load(Ordering::Relaxed);
+                let text = e.to_string();
+                let denied = text.contains("HTTP 403") || text.contains("HTTP 416");
+                // Обрыв на границе известного окна — это всё, что дал сервер,
+                // а не ошибка сети. Всё остальное считаем сбоем.
+                let window_end = window > 0 && (denied || at + 64 * 1024 >= window);
+                if window_end {
+                    tracing::warn!("youtube: DASH: доступное окно исчерпано на {at} байте");
+                    break;
+                }
+                failed.store(true, Ordering::Release);
+                bail!("DASH: чтение оборвалось на {at} байте: {e}");
             }
         };
         if packet.track_id != track_id {
@@ -2133,7 +2503,10 @@ fn decode_dash_inner(
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(e) => bail!("DASH: декодирование: {e}"),
+            Err(e) => {
+                failed.store(true, Ordering::Release);
+                bail!("DASH: декодирование: {e}");
+            }
         };
         rate = decoded.spec().rate();
         let channels = decoded.spec().channels().count();
@@ -2167,6 +2540,7 @@ fn decode_dash_inner(
         }
     }
     if rate == 0 {
+        failed.store(true, Ordering::Release);
         bail!("DASH: пустой поток");
     }
     if !pending.is_empty() && tx.blocking_send((rate, pending)).is_err() {
@@ -2192,15 +2566,19 @@ pub async fn http_check(cfg: &ToolsConfig, url: &str) -> Result<String> {
 /// Проверка без звука: разрешение, источник и декодирование первого пакета.
 pub async fn check(cfg: &ToolsConfig, query: &str) -> Result<String> {
     let p = YouTubePlayer::new(cfg, String::new())?;
-    let (video_id, title, author, _duration, media, client) = p.start(query).await?;
-    let detail = match media {
+    let resolved = p.start(query).await?;
+    let video_id = resolved.video_id.clone();
+    let title = resolved.title.clone();
+    let author = resolved.author.clone();
+    let detail = match resolved.media {
         Media::Hls(segments) => {
-            let bytes = fetch_segment(&client, &segments[0].url).await?;
+            let bytes = fetch_segment(&resolved.client, &segments[0].url).await?;
             let (rate, pcm) = decode_adts(&bytes)?;
             format!(
-                "HLS: сегментов: {}, декодировано: {} сэмплов @ {rate} Гц",
+                "HLS: сегментов: {}, декодировано: {} сэмплов @ {rate} Гц (клиент {:?})",
                 segments.len(),
-                pcm.len()
+                pcm.len(),
+                resolved.profile
             )
         }
         Media::Dash(dash) => {
@@ -2300,7 +2678,9 @@ mod tests {
     async fn resolves_and_decodes_live_video() {
         let cfg = ToolsConfig::default();
         let p = YouTubePlayer::new(&cfg, "default".into()).unwrap();
-        let info = video_info(&p.client, "dQw4w9WgXcQ").await.unwrap();
+        let info = video_info(&p.client, "dQw4w9WgXcQ", ClientProfile::Ios, None)
+            .await
+            .unwrap();
         let Stream::Hls(master) = info.stream else {
             panic!("у Rick Astley ожидался HLS");
         };
@@ -2318,7 +2698,9 @@ mod tests {
         let cfg = ToolsConfig::default();
         let p = YouTubePlayer::new(&cfg, "default".into()).unwrap();
         // Подкаст «В два ствола»: у него нет HLS, только DASH-аудио.
-        let info = video_info(&p.client, "JXzxv5AmVB4").await.unwrap();
+        let info = video_info(&p.client, "JXzxv5AmVB4", ClientProfile::Ios, None)
+            .await
+            .unwrap();
         let Stream::Dash(dash) = info.stream else {
             panic!("у подкаста ожидался DASH");
         };
@@ -2330,12 +2712,15 @@ mod tests {
     async fn decodes_live_dash_audio() {
         let cfg = ToolsConfig::default();
         let p = YouTubePlayer::new(&cfg, "default".into()).unwrap();
-        let info = video_info(&p.client, "JXzxv5AmVB4").await.unwrap();
+        let info = video_info(&p.client, "JXzxv5AmVB4", ClientProfile::Ios, None)
+            .await
+            .unwrap();
         let Stream::Dash(dash) = info.stream else {
             panic!("у подкаста ожидался DASH");
         };
         let (rate, samples) = tokio::task::spawn_blocking(move || {
-            let (mut format, mut decoder, track_id) = open_dash("", &dash)?;
+            let (mut format, mut decoder, track_id) =
+                open_dash("", &dash, Arc::new(AtomicU64::new(0)))?;
             let mut rate = 0u32;
             let mut samples = 0usize;
             while samples < 96_000 {
@@ -2360,39 +2745,125 @@ mod tests {
         assert!(samples >= 96_000, "декодировано только {samples} сэмплов");
     }
 
+    #[test]
+    fn extracts_visitor_data() {
+        let html = r#"{"INNERTUBE_API_KEY":"x","VISITOR_DATA":"CgtBbGtleA%3D%3D","y":1}"#;
+        assert_eq!(find_visitor_data(html).as_deref(), Some("CgtBbGtleA%3D%3D"));
+        assert_eq!(
+            find_visitor_data(r#"{"visitorData":"CgstWTIz"}"#).as_deref(),
+            Some("CgstWTIz")
+        );
+        assert!(find_visitor_data("{}").is_none());
+    }
+
     #[tokio::test]
     #[ignore = "сеть: живой YouTube"]
-    async fn decodes_live_dash_across_ranges() {
+    async fn visionos_returns_hls_for_long_video() {
         let cfg = ToolsConfig::default();
-        let p = YouTubePlayer::new(&cfg, "default".into()).unwrap();
-        let info = video_info(&p.client, "JXzxv5AmVB4").await.unwrap();
-        let Stream::Dash(dash) = info.stream else {
-            panic!("у подкаста ожидался DASH");
+        let p = YouTubePlayer::new(&cfg, String::new()).unwrap();
+        let visitor = p.visitor_data(&p.client).await.expect("visitorData");
+        // 88-минутный фильм: у IOS здесь только DASH на минуту, у visionOS — HLS.
+        let info = video_info(
+            &p.client,
+            "GclsMoMb5ns",
+            ClientProfile::VisionOs,
+            Some(&visitor),
+        )
+        .await
+        .unwrap();
+        let Stream::Hls(master) = info.stream else {
+            panic!("visionOS должен отдавать HLS");
         };
-        // ~40 с AAC: больше одного 512-КиБ range-окна.
-        let (rate, samples) = tokio::task::spawn_blocking(move || {
-            let (mut format, mut decoder, track_id) = open_dash("", &dash)?;
-            let mut rate = 0u32;
-            let mut samples = 0usize;
-            while samples < 44_100 * 40 {
-                let packet = match format.next_packet() {
-                    Ok(Some(p)) => p,
-                    Ok(None) => break,
-                    Err(e) => bail!("DASH: {e}"),
-                };
-                if packet.track_id != track_id {
-                    continue;
+        let segments = audio_segments(&p.client, &master).await.unwrap();
+        let total: u64 = segments.iter().map(|s| s.duration_ms).sum();
+        assert!(total > 60 * 60 * 1000, "в плейлисте всего {total} мс");
+        // Сегмент из середины ролика должен скачиваться и декодироваться.
+        let middle = &segments[segments.len() / 2];
+        let bytes = fetch_segment(&p.client, &middle.url).await.unwrap();
+        let (rate, pcm) = decode_adts(&bytes).unwrap();
+        assert!(
+            rate > 0 && !pcm.is_empty(),
+            "середина ролика не декодируется"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "сеть: живой YouTube"]
+    async fn measures_live_dash_window() {
+        let cfg = ToolsConfig::default();
+        let p = YouTubePlayer::new(&cfg, String::new()).unwrap();
+        // Длинный документальный фильм: HLS у него нет, а DASH сервер режет
+        // после первого мегабайта — ровно то, из-за чего ролик обрывался.
+        let info = video_info(&p.client, "GclsMoMb5ns", ClientProfile::Ios, None)
+            .await
+            .unwrap();
+        let Stream::Dash(dash) = info.stream else {
+            panic!("у длинного ролика ожидался DASH");
+        };
+        let window = dash_window(&p.client, &dash).await;
+        assert!(window > 0, "окно не найдено при длине {}", dash.len);
+        assert!(window < dash.len, "окно {window} на весь файл {}", dash.len);
+        let limit = dash_limit_ms(&dash, info.duration_ms, window);
+        assert!(limit > 0 && limit < info.duration_ms, "лимит {limit}");
+    }
+
+    #[tokio::test]
+    #[ignore = "сеть: живой YouTube"]
+    async fn stops_cleanly_at_dash_window() {
+        let cfg = ToolsConfig::default();
+        let p = YouTubePlayer::new(&cfg, String::new()).unwrap();
+        let info = video_info(&p.client, "GclsMoMb5ns", ClientProfile::Ios, None)
+            .await
+            .unwrap();
+        let Stream::Dash(dash) = info.stream else {
+            panic!("у длинного ролика ожидался DASH");
+        };
+        let window = dash_window(&p.client, &dash).await;
+        assert!(window > 0, "окно не найдено");
+        let (tx, mut rx) = mpsc::channel::<(u32, Vec<i16>)>(64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let position = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let watch_failed = Arc::clone(&failed);
+        let (rate, samples, result) = tokio::task::spawn_blocking(move || {
+            // Приёмник обязан разбирать канал: иначе декодер встанет на send.
+            let consumer = std::thread::spawn(move || {
+                let mut rate = 0u32;
+                let mut samples = 0usize;
+                while let Some((r, chunk)) = rx.blocking_recv() {
+                    rate = r;
+                    samples += chunk.len();
                 }
-                let decoded = decoder.decode(&packet)?;
-                rate = decoded.spec().rate();
-                samples += decoded.frames();
-            }
-            Ok::<_, anyhow::Error>((rate, samples))
+                (rate, samples)
+            });
+            let result = decode_dash(
+                "", &dash.url, dash.len, 0, window, tx, &stop, &position, &failed, None,
+            );
+            let (rate, samples) = consumer.join().expect("приёмник");
+            (rate, samples, result)
         })
         .await
-        .unwrap()
         .unwrap();
-        assert!(rate > 0);
-        assert!(samples >= 44_100 * 40, "только {samples} сэмплов");
+        assert!(result.is_ok(), "обрыв окна не ошибка: {result:?}");
+        assert!(!watch_failed.load(Ordering::Acquire), "поток помечен сбоем");
+        assert!(rate > 0, "нет частоты дискретизации");
+        assert!(samples > 44_100, "декодировано только {samples} сэмплов");
+    }
+
+    #[test]
+    fn estimates_audio_inside_window() {
+        let dash = DashAudio {
+            url: String::new(),
+            len: 100 * 1024 * 1024,
+        };
+        // 1 МиБ из 100 МиБ при часовом ролике — около 36 с звука.
+        let limit = dash_limit_ms(&dash, 3_600_000, 1024 * 1024);
+        assert!((30_000..45_000).contains(&limit), "{limit}");
+        assert_eq!(human_limit(limit), "36 с");
+        assert_eq!(human_limit(3_600_000), "60 мин");
+        // Ограничения нет: файл отдаётся целиком.
+        assert_eq!(dash_limit_ms(&dash, 3_600_000, 0), 0);
+        assert_eq!(dash_limit_ms(&dash, 3_600_000, dash.len), 0);
+        assert_eq!(dash_limit_ms(&dash, 0, 1024 * 1024), 0);
     }
 }
