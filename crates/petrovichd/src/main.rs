@@ -76,9 +76,7 @@ async fn main() -> Result<()> {
         #[cfg(feature = "youtube")]
         {
             tracing_subscriber::fmt()
-                .with_env_filter(
-                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-                )
+                .with_env_filter(env_filter("info"))
                 .with_writer(std::io::stderr)
                 .init();
             let p = youtube::YouTubePlayer::new(
@@ -93,16 +91,25 @@ async fn main() -> Result<()> {
         #[cfg(not(feature = "youtube"))]
         anyhow::bail!("сборка без поддержки YouTube (feature `youtube`)");
     }
-    let filter = std::env::var("RUST_LOG")
-        .ok()
-        .and_then(|s| EnvFilter::try_new(s).ok())
-        .unwrap_or_else(|| {
-            EnvFilter::try_new(&loaded.config.daemon.log_level)
-                .unwrap_or_else(|_| EnvFilter::new("info"))
-        });
+    let filter = env_filter(&loaded.config.daemon.log_level);
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
     daemon::run(loaded).await
+}
+
+/// Цели, которые шумят на каждом HLS-сегменте: Symphonia сообщает о
+/// пропущенном ID3-теге в начале сегмента и оценивает длительность по
+/// битрейту. Это норма, а не сбои, поэтому без явного `RUST_LOG` такие
+/// сообщения скрыты. `RUST_LOG` по-прежнему главнее.
+const QUIET_TARGETS: &str = "symphonia_core=error,symphonia_codec_aac=error";
+
+fn env_filter(base: &str) -> EnvFilter {
+    if let Ok(custom) = std::env::var("RUST_LOG") {
+        if let Ok(filter) = EnvFilter::try_new(&custom) {
+            return filter;
+        }
+    }
+    EnvFilter::try_new(format!("{base},{QUIET_TARGETS}")).unwrap_or_else(|_| EnvFilter::new("info"))
 }
