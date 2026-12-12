@@ -16,6 +16,26 @@ use tokio::sync::{mpsc, oneshot};
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlCommand {
     Status,
+    History,
+    ClearHistory,
+    Routines,
+    EditRoutine {
+        id: Option<u64>,
+        text: Option<String>,
+    },
+    Settings,
+    ResetSettings,
+    Configure {
+        llm: String,
+        stt: String,
+        tts: String,
+        voice: String,
+        threshold: f32,
+    },
+    Execute {
+        tool: String,
+        args: serde_json::Value,
+    },
     Say {
         text: String,
     },
@@ -26,6 +46,11 @@ pub enum ControlCommand {
     },
     Reload,
     MemoryList,
+    EditFact {
+        old: String,
+        text: Option<String>,
+        pinned: bool,
+    },
     MemoryAdd {
         text: String,
         #[serde(default)]

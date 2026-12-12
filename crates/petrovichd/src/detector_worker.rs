@@ -39,6 +39,7 @@ impl DetectStage {
 
 /// Совместное управление потоком распознавания без мьютексов на горячем пути.
 pub struct DetectorControl {
+    pub threshold: std::sync::atomic::AtomicU32,
     stage: AtomicU8,
     muted: AtomicBool,
     announcement: AtomicBool,
@@ -54,6 +55,7 @@ pub struct DetectorControl {
 impl DetectorControl {
     pub fn new(started: Instant, barge_in: bool) -> Arc<Self> {
         Arc::new(Self {
+            threshold: Default::default(),
             stage: AtomicU8::new(DetectStage::Idle as u8),
             muted: AtomicBool::new(false),
             announcement: AtomicBool::new(false),
@@ -137,6 +139,13 @@ pub fn spawn(
         .spawn(move || {
             let mut seen_reset = control.reset_epoch.load(Ordering::Acquire);
             while let Some(input) = capture.blocking_recv() {
+                let threshold = f32::from_bits(control.threshold.load(Ordering::Acquire));
+                if let Some(detector) = wake
+                    .as_mut()
+                    .filter(|w| threshold > 0.0 && w.threshold() != threshold)
+                {
+                    detector.set_threshold(threshold);
+                }
                 let epoch = control.reset_epoch.load(Ordering::Acquire);
                 if epoch != seen_reset {
                     seen_reset = epoch;

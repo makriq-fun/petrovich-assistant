@@ -134,6 +134,7 @@ async fn run_ui(
         tracing::info!("часы не найдены; индикация времени отключена");
     }
 
+    let mut night = false;
     let mut sensor = if auto_brightness {
         light::LightSensor::open(light_sensor.as_deref())
     } else {
@@ -257,6 +258,7 @@ async fn run_ui(
                         }
                     }
                     Some(UiEvent::PlaybackStopped) => playback = None,
+                    Some(UiEvent::Night(active)) => night = active,
                     Some(UiEvent::Muted(m)) => muted = m,
                 }
                 continue;
@@ -345,7 +347,15 @@ async fn run_ui(
             }
         }
         if let Some(l) = leds.as_mut() {
-            l.set_brightness((led_brightness * light_factor).clamp(0.0, 1.0));
+            l.set_brightness(
+                (led_brightness
+                    * if night {
+                        night_brightness
+                    } else {
+                        light_factor
+                    })
+                .clamp(0.0, 1.0),
+            );
             let out: Vec<[u8; 3]> = shown
                 .iter()
                 .map(|p| {
@@ -363,7 +373,15 @@ async fn run_ui(
         }
 
         if let Some(c) = clock.as_mut().filter(|c| c.enabled()) {
-            c.set_brightness((clock_brightness * light_factor).clamp(0.0, 1.0));
+            c.set_brightness(
+                (clock_brightness
+                    * if night {
+                        night_brightness
+                    } else {
+                        light_factor
+                    })
+                .clamp(0.0, 1.0),
+            );
             let notice_masks = notice.and_then(|(n, at)| {
                 let masks = clock::notice_masks(n, now.duration_since(at).as_secs_f32());
                 (masks != [0; 4]).then_some(masks)

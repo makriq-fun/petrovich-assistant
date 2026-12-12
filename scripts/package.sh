@@ -31,7 +31,7 @@ install -m755 packaging/init.d/S99petrovich "$stage/$name/packaging/init.d/S99pe
 cp -r installer/. "$stage/$name/installer/"
 rm -rf "$stage/$name/installer/__pycache__" "$stage/$name/installer/tests/__pycache__"
 cp -r docs/. "$stage/$name/docs/"
-install -m644 LICENSE THIRD_PARTY_NOTICES.md README.md "$stage/$name/"
+install -m644 LICENSE THIRD_PARTY_NOTICES.md README.md Cargo.toml "$stage/$name/"
 # Воспроизводимый архив: одинаковые входы дают одинаковый tar.gz, поэтому
 # выпуск можно пересобрать и сверить SHA256SUMS.
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' \

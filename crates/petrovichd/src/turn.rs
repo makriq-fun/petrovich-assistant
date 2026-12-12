@@ -35,6 +35,9 @@ pub struct TurnTimings {
 
 #[derive(Clone)]
 pub struct TurnContext {
+    pub recent: crate::local_intent::Recent,
+    pub routines: crate::routines::Routines,
+    pub night: petrovich_core::config::NightConfig,
     pub llm: Arc<OpenAiLlm>,
     pub stt: Arc<dyn Stt>,
     pub tts: Arc<dyn Tts>,
@@ -148,7 +151,11 @@ async fn run_text_turn_inner(
             timings,
         });
     }
-    if is_farewell_phrase(&text) {
+    if ctx.cancelled.load(Ordering::Acquire) {
+        bail!("поручение отменено");
+    }
+    let routine = ctx.routines.voice(&text, &ctx.tools).await;
+    if routine.is_none() && is_farewell_phrase(&text) {
         tracing::info!("локальное завершение диалога: «{text}»");
         return Ok(TurnOutcome {
             messages: Vec::new(),
@@ -159,7 +166,7 @@ async fn run_text_turn_inner(
             timings,
         });
     }
-    if is_repeat_phrase(&text) {
+    if routine.is_none() && is_repeat_phrase(&text) {
         tracing::info!("локальная команда повтора");
         return Ok(TurnOutcome {
             messages: Vec::new(),
@@ -173,28 +180,44 @@ async fn run_text_turn_inner(
     if ctx.cancelled.load(Ordering::Acquire) {
         bail!("поручение отменено");
     }
-    if ctx.local_intents {
-        if let Some(local) = crate::local_intent::try_handle(&text, &ctx.tools).await {
-            timings.local_intent = true;
-            if speak {
-                let tts_start = Instant::now();
-                speak_text(ctx, &local.spoken).await?;
-                timings.tts_ttfa_ms = Some(tts_start.elapsed().as_millis() as u64);
-                timings.total_to_voice_ms = Some(turn_start.elapsed().as_millis() as u64);
-            }
-            log_timings(&timings);
-            return Ok(TurnOutcome {
-                messages: vec![
-                    ChatMessage::user(text),
-                    ChatMessage::assistant(&local.spoken),
-                ],
-                spoken: local.spoken,
-                control: None,
-                no_request: None,
-                keep_listening: ctx.follow_up_after_command && !local.is_command,
-                timings,
-            });
+    let local = if let Some(spoken) = routine {
+        ctx.recent.clear();
+        Some(crate::local_intent::LocalReply {
+            spoken,
+            is_command: true,
+            silent_at_night: false,
+        })
+    } else if ctx.local_intents {
+        crate::local_intent::try_handle(&text, &ctx.tools, &ctx.recent).await
+    } else {
+        None
+    };
+    if let Some(local) = local {
+        timings.local_intent = true;
+        let silent = ctx.night.active() && ctx.night.silent_lights && local.silent_at_night;
+        if speak && !silent {
+            let mut speech = Speech::new(ctx, turn_start);
+            speech
+                .play(futures_util::stream::iter([local.spoken.clone()]), true)
+                .await?;
+            ctx.playback.wait_idle().await?;
+            timings.tts_ttfa_ms = speech.first_tts_ms;
+            timings.total_to_voice_ms = speech.total_to_voice_ms;
         }
+        log_timings(&timings);
+        return Ok(TurnOutcome {
+            messages: vec![
+                ChatMessage::user(text),
+                ChatMessage::assistant(&local.spoken),
+            ],
+            control: None,
+            no_request: None,
+            keep_listening: ctx.follow_up_after_command
+                || !local.is_command
+                || local.spoken.ends_with('?'),
+            spoken: local.spoken,
+            timings,
+        });
     }
     let mut new_messages = vec![ChatMessage::user(text)];
     let mut messages = system_and_history;
@@ -637,20 +660,13 @@ impl<'a> Speech<'a> {
     ) -> Result<()> {
         let ctx = self.ctx;
         tokio::pin!(sentences);
-        let first_start = Instant::now();
+
         let mut pending = prepare_next(ctx, sentences.next(), cache).await?;
-        if pending.is_some() && self.first_tts_ms.is_none() {
-            self.first_tts_ms = Some(first_start.elapsed().as_millis() as u64);
-        }
-        while let Some((sentence, audio, capture)) = pending {
-            let was_started = self.started;
-            let (cached, prepared) = tokio::try_join!(
-                queue_speech(ctx, audio, capture, &mut self.started),
-                async { Ok(prepare_next(ctx, sentences.next(), cache).await) },
-            )?;
-            if !was_started && self.started && self.total_to_voice_ms.is_none() {
-                self.total_to_voice_ms = Some(self.turn_start.elapsed().as_millis() as u64);
-            }
+        while let Some((sentence, audio, capture, requested)) = pending {
+            let (cached, prepared) =
+                tokio::try_join!(queue_speech(self, audio, capture, requested), async {
+                    Ok(prepare_next(ctx, sentences.next(), cache).await)
+                },)?;
             if let Some(cached) = cached {
                 ctx.tts_cache.put(&sentence, cached).await;
             }
@@ -667,29 +683,36 @@ async fn prepare_next(
     ctx: &TurnContext,
     next: impl std::future::Future<Output = Option<String>>,
     cache: bool,
-) -> Result<Option<(String, AudioStream, bool)>> {
+) -> Result<Option<(String, AudioStream, bool, Instant)>> {
     let Some(sentence) = next.await else {
         return Ok(None);
     };
+    let requested = Instant::now();
     let use_cache = cache || sentence.chars().count() <= AUTO_CACHE_MAX_CHARS;
     if use_cache {
         if let Some(cached) = ctx.tts_cache.get(&sentence).await {
-            return Ok(Some((sentence, cached.to_stream(), false)));
+            return Ok(Some((sentence, cached.to_stream(), false, requested)));
         }
     }
     let audio = ctx.tts.synthesize(&sentence).await.context("TTS")?;
-    Ok(Some((sentence, audio, use_cache)))
+    Ok(Some((sentence, audio, use_cache, requested)))
 }
 
 // Кэшируем только короткие фразы. Обычные ответы не копируют поток в память.
 const MAX_CACHED_BYTES: usize = 256 * 1024;
 
 async fn queue_speech(
-    ctx: &TurnContext,
+    speech: &mut Speech<'_>,
     audio: AudioStream,
     capture: bool,
-    started: &mut bool,
+    requested: Instant,
 ) -> Result<Option<CachedAudio>> {
+    let ctx = speech.ctx;
+    let gain = if ctx.night.active() {
+        ctx.night.speech_percent
+    } else {
+        100
+    };
     let AudioStream {
         format,
         sample_rate,
@@ -721,12 +744,19 @@ async fn queue_speech(
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            let pcm = samples.by_ref().take(block).collect();
+            let mut pcm: Vec<_> = samples.by_ref().take(block).collect();
+            if gain < 100 {
+                for sample in &mut pcm {
+                    *sample = (i32::from(*sample) * i32::from(gain) / 100) as i16;
+                }
+            }
             if ctx.playback.play_pcm(pcm, sample_rate).is_zero() {
                 bail!("воспроизведение TTS: очередь ALSA закрыта");
             }
-            if !*started {
-                *started = true;
+            if !speech.started {
+                speech.started = true;
+                speech.first_tts_ms = Some(requested.elapsed().as_millis() as u64);
+                speech.total_to_voice_ms = Some(speech.turn_start.elapsed().as_millis() as u64);
                 if let Some((generation, tx)) = &ctx.speech_started {
                     let _ = tx.send(*generation);
                 }
@@ -1371,7 +1401,7 @@ pub(crate) mod integration_tests {
         let timers = TimerManager::new(ui.clone(), ann);
         let alarms = AlarmManager::new(ui.clone(), alarm_ann);
         let tools_cfg = ToolsConfig {
-            enabled: vec!["time".into()],
+            enabled: vec!["time".into(), "volume".into(), "timer".into()],
             ..ToolsConfig::default()
         };
         let tools = ToolContext::new(
@@ -1386,6 +1416,9 @@ pub(crate) mod integration_tests {
             5,
         );
         TurnContext {
+            recent: Default::default(),
+            routines: Default::default(),
+            night: Default::default(),
             llm,
             stt: Arc::new(FakeStt),
             tts: Arc::new(FakeTts),
@@ -1415,6 +1448,92 @@ pub(crate) mod integration_tests {
             assert_eq!(mono, [50, 200], "chunk size {size}");
             assert!(frames.pending.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn local_corrections_without_llm() {
+        let mut c = ctx("http://127.0.0.1:1".into());
+        c.local_intents = true;
+        let ask = |text: &str| run_text_turn(&c, vec![], text.to_owned(), false);
+        assert!(ask("Громкость тридцать процентов")
+            .await
+            .unwrap()
+            .spoken
+            .contains("30%"));
+        assert!(ask("Верни как было").await.unwrap().spoken.contains("50%"));
+        assert!(
+            ask("Не ставь таймер на 5 минут")
+                .await
+                .unwrap()
+                .timings
+                .local_intent
+        );
+        let timers = c.tools.timer_manager();
+        assert_eq!(timers.count().await, 0);
+        let first = ask("Поставь таймер на пять минут").await.unwrap();
+        assert!(first.keep_listening && first.timings.local_intent);
+        let id = timers.list().await[0].id;
+        assert!(ask("Ой, на десять")
+            .await
+            .unwrap()
+            .spoken
+            .contains("10 минут"));
+        let list = timers.list().await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert!((598..=600).contains(&list[0].remaining_s));
+        ask("Верни как было").await.unwrap();
+        assert!((296..=300).contains(&timers.list().await[0].remaining_s));
+        c.follow_up_after_command = false;
+        assert!(
+            !run_text_turn(&c, vec![], "Таймер на полчаса".into(), false)
+                .await
+                .unwrap()
+                .keep_listening
+        );
+    }
+
+    #[tokio::test]
+    async fn phrase_runs_before_farewell() {
+        let c = ctx("http://127.0.0.1:1".into());
+        let reply = run_text_turn(
+            &c,
+            vec![],
+            "Когда скажу спокойной ночи, скажи до завтра".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(reply.spoken.contains("Сохранил"));
+        let reply = run_text_turn(&c, vec![], "Спокойной ночи!".into(), false)
+            .await
+            .unwrap();
+        assert_eq!(reply.spoken, "до завтра");
+    }
+    #[tokio::test]
+    async fn latency_is_recorded_before_end_of_stream() {
+        let c = ctx("http://127.0.0.1:1".into());
+        let mut speech = Speech::new(&c, Instant::now());
+        let start = Instant::now();
+        let stream = futures_util::stream::iter([Ok(Bytes::from_static(&[0, 0]))])
+            .chain(futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                Ok(Bytes::from_static(&[0, 0]))
+            }))
+            .boxed();
+        let audio = AudioStream {
+            format: petrovich_core::config::TtsFormat::Pcm,
+            sample_rate: 24000,
+            channels: 1,
+            stream,
+        };
+        queue_speech(&mut speech, audio, false, start)
+            .await
+            .unwrap();
+        assert!(
+            speech.total_to_voice_ms.unwrap() + 50 < speech.turn_start.elapsed().as_millis() as u64
+        );
+        assert!(speech.first_tts_ms.unwrap() + 50 < start.elapsed().as_millis() as u64);
     }
 
     #[tokio::test]

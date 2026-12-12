@@ -45,8 +45,12 @@ impl Features {
     /// Подаёт PCM; возвращает завершённые эмбеддинги (по 96).
     pub fn push(&mut self, samples: &[i16]) -> Vec<Vec<f32>> {
         let mut out = Vec::new();
-        for &s in samples {
-            self.audio.push(f32::from(s));
+        let mut pending = samples;
+        while !pending.is_empty() {
+            let take = (CTX_SAMP + STEP_SAMP - self.audio.len()).min(pending.len());
+            self.audio
+                .extend(pending[..take].iter().copied().map(f32::from));
+            pending = &pending[take..];
             if self.audio.len() < CTX_SAMP + STEP_SAMP {
                 continue;
             }

@@ -76,6 +76,7 @@ impl CachedAudio {
 
 #[derive(Clone)]
 pub struct TtsCache {
+    prefix: String,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -96,6 +97,7 @@ impl Default for TtsCache {
 impl TtsCache {
     pub fn new(max: usize) -> Self {
         Self {
+            prefix: String::new(),
             inner: Arc::new(Mutex::new(Inner {
                 map: HashMap::new(),
                 order: VecDeque::new(),
@@ -110,6 +112,7 @@ impl TtsCache {
     pub fn with_disk(max: usize, dir: PathBuf, disk_max_bytes: usize) -> Self {
         let disk_dir = (disk_max_bytes > 0).then_some(dir);
         Self {
+            prefix: String::new(),
             inner: Arc::new(Mutex::new(Inner {
                 map: HashMap::new(),
                 order: VecDeque::new(),
@@ -120,11 +123,17 @@ impl TtsCache {
         }
     }
 
+    pub fn for_voice(mut self, model: &str, voice: &str) -> Self {
+        self.prefix = format!("{model}\0{voice}\0");
+        self
+    }
     pub async fn get(&self, text: &str) -> Option<CachedAudio> {
         let key = text.trim();
         if key.is_empty() {
             return None;
         }
+        let full = format!("{}{key}", self.prefix);
+        let key = full.as_str();
         let disk_path = {
             let mut inner = self.inner.lock().await;
             if let Some(audio) = inner.map.get(key).cloned() {
@@ -146,6 +155,7 @@ impl TtsCache {
         if key.is_empty() || audio.bytes.is_empty() {
             return;
         }
+        let key = format!("{}{key}", self.prefix);
         let disk_job = {
             let mut inner = self.inner.lock().await;
             if inner.max == 0 {

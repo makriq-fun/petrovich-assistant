@@ -70,6 +70,9 @@ impl Detector {
         })
     }
 
+    pub(crate) fn set_threshold(&mut self, value: f32) {
+        self.threshold = value.clamp(0.05, 0.999);
+    }
     pub fn threshold(&self) -> f32 {
         self.threshold
     }

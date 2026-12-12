@@ -259,7 +259,7 @@ def sha256(path: Path) -> str:
 def validate_version(v: str) -> str:
     import re
 
-    if not re.fullmatch(r"[0-9A-Za-z._-]{1,40}", v):
+    if v in (".", "..") or not re.fullmatch(r"[0-9A-Za-z._-]{1,40}", v):
         raise InstallError(f"недопустимая версия {v!r}")
     return v
 
@@ -626,6 +626,40 @@ def list_releases(t: Transport) -> list[str]:
     return sorted(x.strip() for x in out.splitlines() if x.strip())
 
 
+RELEASE_FILES = ("petrovichd", "petrovichctl", "supervise.sh")
+
+
+def cache_release(t: Transport, host_dir: Path, version: str) -> Path:
+    """Сохраняет предыдущие бинарники на ПК до очистки флешки."""
+    version = validate_version(version)
+    folder = Path(tempfile.mkdtemp(prefix=f"release-{version}-", dir=host_dir))
+    hashes = {}
+    for name in RELEASE_FILES:
+        remote = f"{DEVICE_ROOT}/current/{name}"
+        if name == "supervise.sh" and t.script(f"test -f {remote}", check=False).returncode:
+            remote = f"{DEVICE_ROOT}/supervise.sh"
+        digest = t.script(f"sha256sum {remote}").stdout.decode().split()
+        t.pull(remote, folder / name)
+        hashes[name] = sha256(folder / name)
+        if not digest or digest[0] != hashes[name]:
+            raise InstallError(f"не совпадает SHA256 копии {name}")
+    (folder / "release.json").write_text(json.dumps({"version": version, "sha256": hashes}))
+    print(f"для отката: rollback --from-dir {shlex.quote(str(folder))}")
+    return folder
+
+
+def verify_release(folder: Path) -> str:
+    try:
+        meta = json.loads((folder / "release.json").read_text())
+        version = validate_version(str(meta["version"]))
+        for name in RELEASE_FILES:
+            if sha256(folder / name) != meta["sha256"][name]:
+                raise InstallError(f"не совпадает SHA256 {name}")
+        return version
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise InstallError(f"неполная копия релиза {folder}: {e}") from e
+
+
 def deploy_release(t: Transport, artifact: Path, ctl: Path, version: str, dry: bool):
     version = validate_version(version)
     remote_dir = f"{DEVICE_ROOT}/releases/{version}"
@@ -727,6 +761,8 @@ cp -f "$D/current/supervise.sh" "$D/supervise.sh" 2>/dev/null || true
             print(f"[dry-run] backup в {host_dir}")
         else:
             backup_digest, _ = backup(t, host_dir)
+            if info.current and not info.legacy and Path(info.current).name != version:
+                cache_release(t, host_dir, Path(info.current).name)
 
     if info.legacy:
         migrate_legacy(t, args.dry_run)
@@ -821,15 +857,17 @@ cp -f "$D/current/supervise.sh" "$D/supervise.sh" 2>/dev/null || true
 
 
 def prune(t: Transport) -> None:
-    """Оставляет текущий релиз, один предыдущий и три последних backup."""
+    """Оставляет только текущий релиз и три последних backup."""
     t.script(
-        "set -u\n"
+        "set -eu\n"
         "D=/data/petrovich\n"
+        '[ -x "$D/current/petrovichd" ] || exit 1\n'
         "cur=$(basename \"$(readlink -f \"$D/current\" 2>/dev/null || echo none)\")\n"
+        '[ -n "$cur" ] && [ -x "$D/releases/$cur/petrovichd" ] || exit 1\n'
         "ls -1dt \"$D\"/releases/*/ 2>/dev/null | while read -r r; do\n"
         "  b=$(basename \"$r\")\n"
-        "  [ \"$b\" = \"$cur\" ] || echo \"$b\"\n"
-        "done | tail -n +2 | while read -r old; do rm -rf \"$D/releases/$old\"; done\n"
+        "  [ \"$b\" = \"$cur\" ] || rm -rf \"$D/releases/$b\"\n"
+        "done\n"
         # Ручные backup раньше не чистились вовсе и могли занять всю флешку.
         "i=0\n"
         "ls -1t \"$D\"/backups/*-*.tar.gz 2>/dev/null | while read -r old; do\n"
@@ -901,21 +939,38 @@ def rollback(args) -> int:
         raise InstallError("petrovichd не установлен")
     current = Path(info.current).name if info.current else ""
     releases = list_releases(t)
-    target = args.release or previous_release(releases, current)
+    folder = Path(args.from_dir) if args.from_dir else None
+    target = verify_release(folder) if folder else args.release or previous_release(releases, current)
+    if target and target == current:
+        raise InstallError("этот релиз уже активен")
     if not target:
         raise InstallError("нет предыдущего релиза")
-    if target not in releases:
+    if not folder and target not in releases:
         raise InstallError(f"нет релиза {target}")
     print(f"откат {current or '?'} -> {target}")
     if args.dry_run:
         return 0
+    if folder:
+        deploy_release(t, folder / "petrovichd", folder / "petrovichctl", target, False)
+        dest = f"{DEVICE_ROOT}/releases/{target}"
+        upload_file(t, folder / "supervise.sh", f"{dest}/supervise.sh", "755", verify=True)
+        t.script(f"{dest}/petrovichd --config {DEVICE_ROOT}/config.toml --check-config")
     stop_petrovich(t)
-    set_current(t, target)
-    start_petrovich(t)
-    if health(t, target, args.timeout):
-        print("откат выполнен")
-        return 0
-    raise InstallError("после отката проверка не прошла; смотрите журнал")
+    try:
+        set_current(t, target)
+        start_petrovich(t)
+        if not health(t, target, args.timeout):
+            raise InstallError("после отката проверка не прошла")
+    except InstallError:
+        if current and current in releases:
+            stop_petrovich(t)
+            set_current(t, current)
+            start_petrovich(t)
+            if not health(t, current, args.timeout):
+                raise InstallError("восстановить рабочий релиз не удалось")
+        raise
+    print("откат выполнен")
+    return 0
 
 
 def restore(args) -> int:
@@ -1262,7 +1317,9 @@ def main(argv=None) -> int:
     s.add_argument("--minisign-pubkey", help="публичный ключ или путь .pub для проверки SHA256SUMS.minisig")
     s.set_defaults(func=update)
     s = sub.add_parser("rollback")
-    s.add_argument("--release")
+    source = s.add_mutually_exclusive_group()
+    source.add_argument("--release")
+    source.add_argument("--from-dir", help="проверенная копия предыдущего релиза с ПК")
     s.set_defaults(func=rollback)
     s = sub.add_parser("restore")
     s.set_defaults(func=restore)

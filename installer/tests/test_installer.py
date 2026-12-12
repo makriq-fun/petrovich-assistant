@@ -1,4 +1,7 @@
 import sys
+import tempfile
+from unittest.mock import Mock, patch, call
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 
@@ -7,6 +10,35 @@ import petrovich_install as ji
 
 
 class Tests(unittest.TestCase):
+    def test_host_rollback_checks_all_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Mock()
+            t.script.return_value.returncode = 0
+            t.script.return_value.stdout = ji.hashlib.sha256(b"release").hexdigest().encode()
+            t.pull.side_effect = lambda src, path: path.write_bytes(b"release")
+            folder = ji.cache_release(t, Path(tmp), "0.3.19")
+            self.assertEqual(ji.verify_release(folder), "0.3.19")
+            (folder / "supervise.sh").write_bytes(b"modified")
+            with self.assertRaises(ji.InstallError):
+                ji.verify_release(folder)
+
+    def test_rollback_restores_current_if_health_fails(self):
+        args = SimpleNamespace(from_dir=None, release="1", dry_run=False, timeout=1)
+        device = SimpleNamespace(installed=True, current="releases/2")
+        transport = Mock()
+        with (
+            patch.object(ji, "detect_transport", return_value=transport),
+            patch.object(ji, "require_device", return_value=device),
+            patch.object(ji, "list_releases", return_value=["1", "2"]),
+            patch.object(ji, "set_current") as switch,
+            patch.object(ji, "stop_petrovich"),
+            patch.object(ji, "start_petrovich"),
+            patch.object(ji, "health", side_effect=[False, True]),
+        ):
+            with self.assertRaises(ji.InstallError):
+                ji.rollback(args)
+        self.assertEqual(switch.call_args_list, [call(transport, "1"), call(transport, "2")])
+
     def test_parse_compatible(self):
         self.assertEqual(ji.parse_compatible("yandex,station-mini2\x00amlogic,axg"), "station-mini2")
         self.assertEqual(ji.parse_compatible("amlogic,axg"), "")
@@ -42,7 +74,7 @@ class Tests(unittest.TestCase):
 
     def test_version_validation(self):
         self.assertEqual(ji.validate_version("0.1.0"), "0.1.0")
-        for bad in ["../x", "a b", "", "x" * 41]:
+        for bad in ["../x", ".", "..", "a b", "", "x" * 41]:
             with self.assertRaises(ji.InstallError):
                 ji.validate_version(bad)
 

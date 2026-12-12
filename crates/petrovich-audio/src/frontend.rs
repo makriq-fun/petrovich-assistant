@@ -269,17 +269,21 @@ impl AudioEngine {
             .name("petrovich-capture".into())
             .spawn(move || {
                 let frames_per_period = capture_pcm.frames_per_period();
-                let mut buf = vec![0i16; frames_per_period * capture_channels];
+                // ALSA пишет прямо в повторно используемый буфер фронтенда.
+                let capacity = frames_per_period * capture_channels;
+                let mut block = CaptureBlock {
+                    samples: vec![0i16; capacity],
+                    frames: 0,
+                    channels: capture_channels,
+                    rate: capture_rate,
+                };
                 loop {
-                    match capture_pcm.read(&mut buf) {
+                    block.samples.resize(capacity, 0);
+                    match capture_pcm.read(&mut block.samples) {
                         Ok(0) => thread::sleep(Duration::from_millis(10)),
                         Ok(n) => {
-                            let block = CaptureBlock {
-                                samples: buf[..n * capture_channels].to_vec(),
-                                frames: n,
-                                channels: capture_channels,
-                                rate: capture_rate,
-                            };
+                            block.frames = n;
+                            block.samples.truncate(n * capture_channels);
                             // VQE/FIR+NLMS — самая тяжёлая работа на кадр,
                             // и она не должна занимать цикл событий демона.
                             let echo_cancelled = frontend.echo_cancelled();

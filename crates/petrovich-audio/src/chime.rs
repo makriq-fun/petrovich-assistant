@@ -35,7 +35,16 @@ impl LocalChime {
     }
 
     pub fn play_timed(&self, sound: ChimeSound) -> Result<Duration> {
-        let samples = apply_gain(samples(sound), self.gain());
+        self.play_scaled(sound, 100)
+    }
+
+    pub fn play_scaled(&self, sound: ChimeSound, percent: u8) -> Result<Duration> {
+        let mut samples = apply_gain(samples(sound), self.gain());
+        if percent < 100 {
+            for s in &mut samples {
+                *s = (i32::from(*s) * i32::from(percent) / 100) as i16;
+            }
+        }
         let duration = self.playback.play_chime(samples, RATE);
         if duration.is_zero() {
             return Err(petrovich_core::Error::Hardware(
