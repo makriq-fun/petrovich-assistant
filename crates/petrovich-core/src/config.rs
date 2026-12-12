@@ -30,6 +30,8 @@ pub struct Config {
     #[serde(default)]
     pub dialog: DialogConfig,
     #[serde(default)]
+    pub night: NightConfig,
+    #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
     pub stt: SttConfig,
@@ -57,6 +59,42 @@ pub struct Config {
     pub network: NetworkConfig,
     #[serde(default)]
     pub web_ui: WebUiConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NightConfig {
+    pub enabled: bool,
+    pub start_hour: u32,
+    pub end_hour: u32,
+    pub speech_percent: u8,
+    pub alarm_percent: u8,
+    pub silent_lights: bool,
+}
+impl Default for NightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 23,
+            end_hour: 7,
+            speech_percent: 35,
+            alarm_percent: 100,
+            silent_lights: true,
+        }
+    }
+}
+impl NightConfig {
+    pub fn active_at(&self, hour: u32) -> bool {
+        self.enabled
+            && if self.start_hour > self.end_hour {
+                hour >= self.start_hour || hour < self.end_hour
+            } else {
+                (self.start_hour..self.end_hour).contains(&hour)
+            }
+    }
+    pub fn active(&self) -> bool {
+        self.active_at(chrono::Timelike::hour(&chrono::Local::now()))
+    }
 }
 
 /// Встроенный веб-интерфейс управления и диагностики в LAN. Выключен по умолчанию.
@@ -1929,6 +1967,14 @@ impl Config {
 
     pub fn validate(&self) -> std::result::Result<(), ConfigError> {
         let invalid = |m: String| Err(ConfigError::Invalid(m));
+        if self.night.start_hour > 23
+            || self.night.end_hour > 23
+            || self.night.start_hour == self.night.end_hour
+            || !(1..=100).contains(&self.night.speech_percent)
+            || !(1..=100).contains(&self.night.alarm_percent)
+        {
+            return invalid("night: укажите разные часы 0..23 и уровни 1..100".into());
+        }
         if self.version != 1 {
             return invalid(format!(
                 "версия конфигурации {} не поддерживается (ожидается 1)",
@@ -2542,6 +2588,18 @@ mod tests {
         );
         assert_eq!(redact_proxy("socks5h://host:1080"), "socks5h://host:1080");
         assert_eq!(redact_proxy(""), "");
+    }
+
+    #[test]
+    fn night_wraps_midnight() {
+        let mut night = NightConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(night.active_at(23) && night.active_at(0) && night.active_at(6));
+        assert!(!night.active_at(7) && !night.active_at(22));
+        night.start_hour = 1;
+        assert!(night.active_at(1) && !night.active_at(0) && !night.active_at(7));
     }
 
     #[test]

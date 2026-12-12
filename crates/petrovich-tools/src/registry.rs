@@ -163,6 +163,14 @@ impl ToolContext {
         &self.alarms
     }
 
+    pub fn media_active(&self, tool: &str) -> Option<bool> {
+        match tool {
+            "music" => self.music.as_ref()?.is_playing().ok(),
+            "youtube" => Some(self.youtube.as_ref()?.is_playing()),
+            _ => None,
+        }
+    }
+
     pub fn volume(&self) -> &Arc<dyn VolumeControl> {
         &self.volume
     }

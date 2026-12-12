@@ -449,6 +449,10 @@ impl MicroWakeWord {
         &self.manifest_path
     }
 
+    pub(crate) fn set_threshold(&mut self, value: f32) {
+        self.threshold = value.clamp(0.05, 0.999);
+        self.cutoff = (self.threshold * 255.0).round() as u8;
+    }
     pub fn threshold(&self) -> f32 {
         self.threshold
     }

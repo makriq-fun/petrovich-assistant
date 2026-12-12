@@ -76,6 +76,10 @@ fn stop_target(mode: Mode, media_playing: bool) -> StopTarget {
     }
 }
 
+enum RequestInput {
+    Voice(Vec<i16>),
+    Text(String, bool),
+}
 struct TurnEvent {
     generation: u64,
     result: std::result::Result<TurnOutcome, String>,
@@ -105,7 +109,84 @@ struct VolumeUpdate {
     up: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+struct Settings {
+    llm: String,
+    stt: String,
+    tts: String,
+    voice: String,
+    threshold: f32,
+}
+impl Settings {
+    fn apply(&self, cfg: &mut Config) -> Result<()> {
+        if !(0.05..=0.999).contains(&self.threshold)
+            || [&self.llm, &self.stt, &self.tts, &self.voice]
+                .iter()
+                .any(|s| s.len() > 200 || s.chars().any(char::is_control))
+        {
+            bail!("недопустимые параметры")
+        }
+        cfg.llm.model = self.llm.clone();
+        cfg.stt.model = self.stt.clone();
+        cfg.tts.model = self.tts.clone();
+        cfg.tts.voice = self.voice.clone();
+        cfg.wakeword.threshold = Some(self.threshold);
+        cfg.wakeword.sensitivity = 0.;
+        cfg.validate()?;
+        Ok(())
+    }
+    fn from_config(cfg: &Config, threshold: f32) -> Self {
+        Self {
+            llm: cfg.llm.model.clone(),
+            stt: cfg.stt.model.clone(),
+            tts: cfg.tts.model.clone(),
+            voice: cfg.tts.voice.clone(),
+            threshold,
+        }
+    }
+}
+fn load_settings(cfg: &mut Config) -> Result<()> {
+    match std::fs::read(cfg.daemon.state_dir.join("settings.json")) {
+        Ok(data) => serde_json::from_slice::<Settings>(&data)?.apply(cfg),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Процент одного ядра за последний интервал между тиками.
+#[derive(Default)]
+struct CpuMeter {
+    previous: Option<(Instant, f64)>,
+    percent: Option<f64>,
+}
+impl CpuMeter {
+    fn sample(&mut self) {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ts живёт до конца вызова, процессный счётчик охватывает все потоки.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } != 0 {
+            return;
+        }
+        let seconds = ts.tv_sec as f64 + (ts.tv_nsec as f64) * 1e-9;
+        let now = Instant::now();
+        if let Some((at, cpu)) = self.previous.replace((now, seconds)) {
+            let elapsed = now.duration_since(at).as_secs_f64();
+            if elapsed > 0.0 {
+                self.percent = Some(((seconds - cpu) * 1000.0 / elapsed).round() / 10.0);
+            }
+        }
+    }
+}
+
 struct App {
+    cpu: CpuMeter,
+    settings: Settings,
+    initial_threshold: f32,
+    reply: Option<tokio::sync::oneshot::Sender<ControlResponse>>,
+    timings: VecDeque<TurnTimings>,
+    last_night: Option<bool>,
     config_path: PathBuf,
     dialog: DialogConfig,
     vad_follow_up_bonus_db: f32,
@@ -166,7 +247,8 @@ struct App {
 
 pub async fn run(loaded: LoadedConfig) -> Result<()> {
     let config_path = loaded.path.clone();
-    let cfg = loaded.config;
+    let mut cfg = loaded.config;
+    load_settings(&mut cfg)?;
     if let Some(tz) = &cfg.daemon.timezone {
         std::env::set_var("TZ", tz);
     }
@@ -530,8 +612,14 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         cfg.tts.cache_max_entries,
         cfg.tts_cache_dir(),
         cfg.tts.cache_disk_max_bytes,
-    );
+    )
+    .for_voice(&cfg.tts.model, &cfg.tts.voice);
+    let routines = crate::routines::Routines::open(cfg.daemon.state_dir.join("routines.json"))?;
+    let mut notices = routines.spawn(tools.clone().with_volume_chimes(false));
     let turn = TurnContext {
+        routines,
+        recent: Default::default(),
+        night: cfg.night.clone(),
         llm,
         stt,
         tts,
@@ -595,6 +683,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     );
     let started = Instant::now();
     let detect_ctrl = DetectorControl::new(started, cfg.dialog.barge_in);
+    let settings = Settings::from_config(&cfg, wake.as_ref().map(|w| w.threshold()).unwrap_or(0.4));
     let mut analyzed = detector_worker::spawn(capture, wake, commands, detect_ctrl.clone())?;
     let (ipc_tx, mut ipc_rx) = mpsc::channel::<ControlRequest>(16);
     let _ipc_guard = match ipc::start(&cfg.control_socket_path(), ipc_tx.clone()) {
@@ -621,6 +710,12 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     let (volume_requests, mut volume_results) = volume_worker(volume);
     let heartbeat = heartbeat_path(&cfg.daemon.pid_file);
     let mut app = App {
+        initial_threshold: settings.threshold,
+        settings,
+        reply: None,
+        timings: VecDeque::new(),
+        last_night: None,
+        cpu: CpuMeter::default(),
         config_path,
         dialog: cfg.dialog.clone(),
         vad_follow_up_bonus_db: cfg.vad.follow_up_margin_bonus_db,
@@ -735,6 +830,9 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                 } else {
                     have_buttons = false;
                 }
+            }
+            Some(text)=notices.recv(), if app.mode==Mode::Idle && app.announcement.is_none()=>{
+                app.announce(text,None,AfterAnnouncement::Idle);
             }
             fired = announce_rx.recv() => {
                 if let Some(f) = fired {
@@ -870,8 +968,16 @@ impl App {
     }
 
     fn reload_config(&mut self) -> Result<String> {
+        self.configure(None, false)
+    }
+    fn configure(&mut self, settings: Option<Settings>, reset: bool) -> Result<String> {
         let loaded = Config::load(&self.config_path).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let cfg = loaded.config;
+        let mut cfg = loaded.config;
+        if let Some(ref values) = settings {
+            values.apply(&mut cfg)?
+        } else if !reset {
+            load_settings(&mut cfg)?
+        }
         let mut stt_cfg = cfg.stt.clone();
         stt_cfg.proxy = cfg.proxy_for(&stt_cfg.proxy).to_owned();
         let mut tts_cfg = cfg.tts.clone();
@@ -881,6 +987,35 @@ impl App {
         let stt = Arc::from(stt_from_config(&stt_cfg, &loaded.secrets)?);
         let tts = Arc::from(tts_from_config(&tts_cfg, &loaded.secrets)?);
         let llm = Arc::new(OpenAiLlm::new(&llm_cfg, &loaded.secrets)?);
+        if let Some(ref values) = settings {
+            petrovich_core::jsonfile::write_atomic(
+                &cfg.daemon.state_dir.join("settings.json"),
+                values,
+            )?;
+        }
+        if reset {
+            if let Err(e) = std::fs::remove_file(cfg.daemon.state_dir.join("settings.json")) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.into());
+                }
+            }
+        }
+        let threshold = cfg
+            .wakeword
+            .threshold
+            .map(|v| (v + cfg.wakeword.sensitivity).clamp(0.05, 0.999))
+            .unwrap_or(self.initial_threshold);
+        self.detect_ctrl
+            .threshold
+            .store(threshold.to_bits(), std::sync::atomic::Ordering::Release);
+        self.settings = Settings::from_config(&cfg, threshold);
+        self.turn.night = cfg.night.clone();
+        self.turn.tts_cache = crate::tts_cache::TtsCache::with_disk(
+            cfg.tts.cache_max_entries,
+            cfg.tts_cache_dir(),
+            cfg.tts.cache_disk_max_bytes,
+        )
+        .for_voice(&cfg.tts.model, &cfg.tts.voice);
         self.turn.stt = stt;
         self.turn.tts = tts;
         self.turn.llm = llm;
@@ -934,6 +1069,7 @@ impl App {
                 ControlResponse::ok_data(serde_json::json!({
                     "version": petrovich_core::VERSION,
                     "mode": format!("{:?}", self.mode),
+                    "cpu_percent":self.cpu.percent,
                     "uptime_s": self.started.elapsed().as_secs(),
                     "muted": self.muted,
                     "follow_up": self.follow_up,
@@ -946,6 +1082,8 @@ impl App {
                     "memory_pinned": mem_pinned,
                     "memory_facts": mem_facts,
                     "last_timings": self.last_timings,
+                    "timings":self.timings,
+                    "night":self.turn.night.active(),
                 }))
             }
             ControlCommand::Say { text } => {
@@ -958,45 +1096,112 @@ impl App {
                 }
             }
             ControlCommand::Ask { text, speak } => {
-                let text = text.trim().to_owned();
-                if text.is_empty() {
+                if text.trim().is_empty() {
                     ControlResponse::err("пустой вопрос")
+                } else if self.mode != Mode::Idle || self.announcement.is_some() {
+                    ControlResponse::err("Петрович занят")
                 } else {
-                    self.history.expire_if_idle();
-                    let mut snapshot = self.history.snapshot();
-                    if let Some(memory) = &self.memory {
-                        inject_shared(memory, &mut snapshot);
-                    }
-                    let mut ctx = self.turn.clone();
-                    ctx.cancelled = Arc::default();
-                    ctx.playback = self.playback.for_current_generation();
-                    match run_text_turn(&ctx, snapshot, text, speak).await {
-                        Ok(outcome) => {
-                            self.last_timings = Some(outcome.timings.clone());
-                            if !outcome.spoken.is_empty() {
-                                let user = outcome.messages.first().cloned();
-                                if !self.history.push_turn(outcome.messages) {
-                                    if let Some(user) = user {
-                                        self.history.push_turn(vec![
-                                            user,
-                                            ChatMessage::assistant(&outcome.spoken),
-                                        ]);
-                                    }
-                                }
-                                self.last_answer = outcome.spoken.clone();
-                            }
-                            ControlResponse::ok_data(serde_json::json!({
-                                "answer": outcome.spoken,
-                                "timings": outcome.timings,
-                            }))
-                        }
-                        Err(e) => ControlResponse::err(format!("{e:#}")),
-                    }
+                    self.reply = Some(req.reply);
+                    self.start_request(RequestInput::Text(text.trim().to_owned(), speak));
+                    return;
+                }
+            }
+            ControlCommand::ResetSettings => match self.configure(None, true) {
+                Ok(msg) => ControlResponse::ok_msg(msg),
+                Err(e) => ControlResponse::err(e.to_string()),
+            },
+            ControlCommand::Settings => ControlResponse::ok_data(serde_json::json!(self.settings)),
+            ControlCommand::Configure {
+                llm,
+                stt,
+                tts,
+                voice,
+                threshold,
+            } => match self.configure(
+                Some(Settings {
+                    llm,
+                    stt,
+                    tts,
+                    voice,
+                    threshold,
+                }),
+                false,
+            ) {
+                Ok(msg) => ControlResponse::ok_msg(msg),
+                Err(e) => ControlResponse::err(e.to_string()),
+            },
+            ControlCommand::History => {
+                self.history.expire_if_idle();
+                let messages: Vec<_> = self
+                    .history
+                    .snapshot()
+                    .into_iter()
+                    .filter(|m| {
+                        matches!(
+                            m.role,
+                            petrovich_core::chat::Role::User
+                                | petrovich_core::chat::Role::Assistant
+                        ) && m.content.is_some()
+                    })
+                    .map(|m| serde_json::json!({"role":m.role,"text":m.content}))
+                    .collect();
+                ControlResponse::ok_data(serde_json::json!(messages))
+            }
+            ControlCommand::ClearHistory => {
+                if self.task.is_some() {
+                    ControlResponse::err("дождитесь конца ответа")
+                } else {
+                    self.history.reset();
+                    self.last_answer.clear();
+                    self.turn.recent.clear();
+                    ControlResponse::ok_msg("История очищена")
+                }
+            }
+            ControlCommand::Routines => {
+                ControlResponse::ok_data(serde_json::json!(self.turn.routines.list().await))
+            }
+            ControlCommand::EditRoutine { id, text } => {
+                match self.turn.routines.edit(id, text.as_deref()).await {
+                    Ok(msg) => ControlResponse::ok_msg(msg),
+                    Err(e) => ControlResponse::err(e.to_string()),
+                }
+            }
+            ControlCommand::Execute { tool, args } => {
+                if !matches!(
+                    tool.as_str(),
+                    "music" | "youtube" | "timer" | "alarm" | "volume"
+                ) {
+                    ControlResponse::err("недоступная команда")
+                } else {
+                    let tools =
+                        self.turn.tools.clone().with_volume_chimes(
+                            self.dialog.state_chimes && !self.turn.night.active(),
+                        );
+                    tokio::spawn(async move {
+                        let resp = match tools.execute(&tool, &args.to_string()).await {
+                            Ok(r) => ControlResponse::ok_msg(r.content),
+                            Err(e) => ControlResponse::err(e.to_string()),
+                        };
+                        let _ = req.reply.send(resp);
+                    });
+                    return;
                 }
             }
             ControlCommand::Reload => match self.reload_config() {
                 Ok(msg) => ControlResponse::ok_msg(msg),
                 Err(e) => ControlResponse::err(format!("{e:#}")),
+            },
+            ControlCommand::EditFact { old, text, pinned } => match &self.memory {
+                Some(memory) => match memory
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .edit_exact(&old, text.as_deref(), pinned)
+                {
+                    Ok(true) => ControlResponse::ok_msg("Память обновлена"),
+                    Ok(false) => ControlResponse::err("Запись изменилась или уже есть"),
+                    Err(e) => ControlResponse::err(e.to_string()),
+                },
+                None => ControlResponse::err("память выключена"),
             },
             ControlCommand::MemoryList => match &self.memory {
                 Some(m) => {
@@ -1114,6 +1319,12 @@ impl App {
 
     fn tick(&mut self) {
         write_heartbeat(&self.heartbeat);
+        self.cpu.sample();
+        let night = self.turn.night.active();
+        if self.last_night != Some(night) {
+            self.last_night = Some(night);
+            let _ = self.ui.send(UiEvent::Night(night));
+        }
         self.update_media_display();
     }
 
@@ -1226,6 +1437,9 @@ impl App {
     }
 
     fn play_feedback(&mut self, sound: ChimeSound) {
+        if self.turn.night.active() {
+            return;
+        }
         match self.chime.play_timed(sound) {
             Ok(duration) => {
                 let ignore = duration + Duration::from_millis(120);
@@ -1484,6 +1698,9 @@ impl App {
     }
 
     fn start_turn(&mut self, pcm: Vec<i16>) {
+        self.start_request(RequestInput::Voice(pcm));
+    }
+    fn start_request(&mut self, input: RequestInput) {
         self.history.expire_if_idle();
         let mut snapshot = self.history.snapshot();
         if let Some(memory) = &self.memory {
@@ -1491,7 +1708,9 @@ impl App {
         }
         tracing::info!("ход диалога: STT → LLM → TTS");
         self.enter_processing();
-        self.feedback(ChimeSound::Heard, UiNotice::Heard);
+        if matches!(input, RequestInput::Voice(_)) {
+            self.feedback(ChimeSound::Heard, UiNotice::Heard);
+        }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.turn.cancelled = Arc::default();
@@ -1499,12 +1718,21 @@ impl App {
         ctx.playback = self.playback.for_current_generation();
         ctx.tools = ctx
             .tools
+            .with_volume_chimes(self.dialog.state_chimes && !ctx.night.active())
             .with_chime(Arc::new(self.chime.for_current_generation()));
         ctx.speech_started = Some((generation, self.speech_tx.clone()));
         let tx = self.task_tx.clone();
         let timeout = Duration::from_millis(self.dialog.response_timeout_ms);
         self.task = Some(tokio::spawn(async move {
-            let result = match tokio::time::timeout(timeout, run_turn(&ctx, snapshot, pcm)).await {
+            let request = async {
+                match input {
+                    RequestInput::Voice(pcm) => run_turn(&ctx, snapshot, pcm).await,
+                    RequestInput::Text(text, speak) => {
+                        run_text_turn(&ctx, snapshot, text, speak).await
+                    }
+                }
+            };
+            let result = match tokio::time::timeout(timeout, request).await {
                 Ok(Ok(o)) => Ok(o),
                 Ok(Err(e)) => Err(format!("{e:#}")),
                 Err(_) => Err("превышено время ответа".into()),
@@ -1524,9 +1752,23 @@ impl App {
             return;
         }
         self.task = None;
+        let remote = self.reply.is_some();
+        if let Some(reply) = self.reply.take() {
+            let resp = match &ev.result {
+                Ok(outcome) => ControlResponse::ok_data(
+                    serde_json::json!({"answer":outcome.spoken,"timings":outcome.timings}),
+                ),
+                Err(e) => ControlResponse::err(e.clone()),
+            };
+            let _ = reply.send(resp);
+        }
         match ev.result {
             Ok(outcome) => {
                 self.last_timings = Some(outcome.timings.clone());
+                if self.timings.len() == 32 {
+                    self.timings.pop_front();
+                }
+                self.timings.push_back(outcome.timings.clone());
                 if outcome.no_request == Some(NoRequest::WakeOnly) {
                     self.enter_listening(self.follow_up, false);
                     return;
@@ -1573,6 +1815,7 @@ impl App {
                     Some(ControlAction::ResetDialog) => {
                         self.feedback(ChimeSound::Cleared, UiNotice::Cleared);
                         self.history.reset();
+                        self.turn.recent.clear();
                         self.last_answer.clear();
                         self.enter_idle();
                     }
@@ -1597,7 +1840,7 @@ impl App {
                     }
                     None => {
                         let _ = self.ui.send(UiEvent::Notice(UiNotice::Done));
-                        if outcome.keep_listening {
+                        if outcome.keep_listening && !remote {
                             self.listen_after_answer();
                         } else {
                             self.enter_idle();
@@ -1606,6 +1849,11 @@ impl App {
                 }
             }
             Err(e) => {
+                if remote {
+                    self.playback.stop();
+                    self.enter_idle();
+                    return;
+                }
                 tracing::warn!("ход диалога: {e}");
                 self.playback.stop();
                 self.feedback(ChimeSound::Error, UiNotice::Error);
@@ -1662,7 +1910,12 @@ impl App {
             let _ = self.ui.send(UiEvent::Alert(alert));
         }
         if let Some(sound) = sound {
-            if let Err(e) = self.chime.play_timed(sound) {
+            let percent = if sound == ChimeSound::Alarm {
+                self.turn.night.alarm_percent
+            } else {
+                100
+            };
+            if let Err(e) = self.chime.play_scaled(sound, percent) {
                 tracing::warn!("сигнал объявления: {e}");
             }
         }
@@ -1826,6 +2079,9 @@ impl App {
     }
 
     fn abort_turn(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(ControlResponse::err("запрос отменён"));
+        }
         self.turn
             .cancelled
             .store(true, std::sync::atomic::Ordering::Release);
@@ -2137,7 +2393,10 @@ fn write_pid(path: &PathBuf) -> Result<()> {
 
 /// Проверка конфигурации без запуска аудио и сети.
 pub fn check(loaded: &LoadedConfig) -> Result<()> {
-    let cfg: &Config = &loaded.config;
+    let mut effective = loaded.config.clone();
+    load_settings(&mut effective)?;
+    crate::routines::Routines::open(effective.daemon.state_dir.join("routines.json"))?;
+    let cfg = &effective;
     cfg.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     let profile: &'static HardwareProfile = petrovich_core::profile::resolve(&cfg.hardware.model)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2296,6 +2555,12 @@ mod deadline_tests {
         let (speech_tx, _) = mpsc::unbounded_channel();
         let started = Instant::now();
         App {
+            settings: Settings::default(),
+            initial_threshold: 0.4,
+            reply: None,
+            timings: VecDeque::new(),
+            last_night: None,
+            cpu: CpuMeter::default(),
             config_path: PathBuf::new(),
             dialog: DialogConfig::default(),
             vad_follow_up_bonus_db: 2.5,
@@ -2341,6 +2606,31 @@ mod deadline_tests {
             last_answer: String::new(),
             last_timings: None,
         }
+    }
+
+    #[tokio::test]
+    async fn ask_returns_to_event_loop_and_is_interruptible() {
+        let mut app = test_app();
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        app.on_control(ControlRequest {
+            command: ControlCommand::Ask {
+                text: "Вопрос".into(),
+                speak: false,
+            },
+            reply,
+        })
+        .await;
+        assert!(app.task.is_some());
+        assert!(rx.try_recv().is_err());
+        let (reply, status) = tokio::sync::oneshot::channel();
+        app.on_control(ControlRequest {
+            command: ControlCommand::Status,
+            reply,
+        })
+        .await;
+        assert!(status.await.unwrap().ok);
+        app.abort_turn();
+        assert!(!rx.await.unwrap().ok);
     }
 
     fn simulated_outcome(app: &mut App, not_heard: bool, control: Option<ControlAction>) {

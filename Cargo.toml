@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.19"
+version = "0.3.20"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
@@ -46,8 +46,8 @@ petrovich-hw = { path = "crates/petrovich-hw" }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = true
 

@@ -96,6 +96,7 @@ pub enum UiAlert {
 /// События для светодиодов, часов и журнала. Аудио и сеть их не блокируют.
 #[derive(Clone, Debug)]
 pub enum UiEvent {
+    Night(bool),
     State(VoiceState),
     /// Кратковременное событие индикации.
     Notice(UiNotice),

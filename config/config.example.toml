@@ -103,7 +103,18 @@ max_tool_rounds = 20
 # Быстрый локальный роутер для частых команд (время, громкость, простой таймер, лампа) без LLM.
 local_intents = true
 # Открывать ли follow-up после выполнения законченной команды (лампа, таймер, громкость).
-follow_up_after_command = false
+follow_up_after_command = true
+
+[night]
+# Время колонки. После полуночи режим работает до end_hour.
+enabled = false
+start_hour = 23
+end_hour = 7
+# Проценты амплитуды относительно текущего уровня Master.
+speech_percent = 35
+# Громкость сигнала будильника действует и днём.
+alarm_percent = 100
+silent_lights = true
 
 [memory]
 # Долговременная память: факты, которые ассистент сохраняет инструментом

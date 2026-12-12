@@ -185,6 +185,48 @@ impl Memory {
         Ok(true)
     }
 
+    /// Редактирование выбранного факта в панели без поиска по подстроке.
+    pub fn edit_exact(
+        &mut self,
+        old: &str,
+        text: Option<&str>,
+        pin: bool,
+    ) -> Result<bool, MemoryError> {
+        let mut pinned = self.pinned.clone();
+        let mut facts = self.facts.clone();
+        if !pinned.iter().chain(&facts).any(|s| s == old) {
+            return Ok(false);
+        }
+        pinned.retain(|s| s != old);
+        facts.retain(|s| s != old);
+        if let Some(text) = text {
+            let text = normalize(text);
+            if text.is_empty() {
+                return Err(MemoryError::Empty);
+            }
+            if text.chars().count() > self.max_chars {
+                return Err(MemoryError::TooLong(self.max_chars));
+            }
+            if pinned
+                .iter()
+                .chain(&facts)
+                .any(|s| s.to_lowercase() == text.to_lowercase())
+            {
+                return Ok(false);
+            }
+            if pin {
+                pinned.push(text)
+            } else {
+                facts.push(text)
+            }
+            enforce_limits(&mut pinned, &mut facts, self.max_entries, self.max_chars);
+        }
+        self.persist(&pinned, &facts)?;
+        self.pinned = pinned;
+        self.facts = facts;
+        Ok(true)
+    }
+
     /// Закрепляет существующие обычные факты, содержащие `needle`.
     pub fn pin(&mut self, needle: &str) -> Result<usize, MemoryError> {
         let needle = normalize(needle).to_lowercase();
@@ -774,6 +816,19 @@ mod tests {
         let aliases = m.smart_home_aliases();
         assert_eq!(aliases.get("лампа").map(String::as_str), Some("A61"));
         assert_eq!(m.default_smart_home_device().as_deref(), Some("A61"));
+    }
+
+    #[test]
+    fn exact_edits_do_not_match_substrings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = store(dir.path(), 10, 1000, 500);
+        m.add("чай").unwrap();
+        m.add("зелёный чай").unwrap();
+        assert!(m.edit_exact("чай", Some("кофе"), true).unwrap());
+        assert_eq!(m.pinned(), &["кофе"]);
+        assert!(m.edit_exact("кофе", None, false).unwrap());
+        let m = store(dir.path(), 10, 1000, 500);
+        assert_eq!(m.facts(), &["зелёный чай"]);
     }
 
     #[test]

@@ -89,6 +89,13 @@ impl WakeWord {
         &self.model_path
     }
 
+    pub fn set_threshold(&mut self, value: f32) {
+        match &mut self.backend {
+            Backend::OpenWakeWord(d) => d.set_threshold(value),
+            Backend::Micro(m) => m.set_threshold(value),
+        }
+        self.reset();
+    }
     pub fn threshold(&self) -> f32 {
         match &self.backend {
             Backend::OpenWakeWord(d) => d.threshold(),

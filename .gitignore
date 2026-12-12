@@ -2,6 +2,8 @@
 **/*.rs.bk
 *.log
 /config/secrets.env
+/secrets.env
+/config.toml
 /config/config.local.toml
 /state/
 /dist/

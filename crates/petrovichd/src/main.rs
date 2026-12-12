@@ -9,6 +9,7 @@ mod local_intent;
 mod music;
 #[cfg(feature = "spotify")]
 mod netbridge;
+mod routines;
 #[cfg(feature = "spotify")]
 mod spotify;
 mod tts_cache;

@@ -1,0 +1,654 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," /><title>Петрович · Управление</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    :root {
+      font:
+        16px/1.5 system-ui,
+        sans-serif;
+      color: #142f30;
+      background: #f3f5f2;
+      --green: #06685b;
+      --muted: #516863;
+    }
+    body {
+      max-width: 1080px;
+      margin: auto;
+      padding: 28px 24px;
+    }
+    header,
+    nav,
+    .row,
+    li {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    header {
+      margin-bottom: 26px;
+    }
+    h1 {
+      font-size: 25px;
+      letter-spacing: -0.9px;
+      margin: 0 auto 0 0;
+    }
+    h2 {
+      font-size: 18px;
+      margin: 0 0 14px;
+      letter-spacing: -0.4px;
+    }
+    p,
+    small,
+    label {
+      color: var(--muted);
+      font-size: 14px;
+    }
+    p {
+      margin: 8px 0;
+    }
+    nav {
+      gap: 4px;
+      padding-bottom: 15px;
+    }
+    button,
+    input,
+    select {
+      font: inherit;
+      font-size: 15px;
+      border: 1px solid #d5e0dc;
+      padding: 10px 13px;
+      border-radius: 11px;
+      min-width: 0;
+      max-width: 100%;
+      background: white;
+      color: inherit;
+    }
+    input {
+      flex: 1 1 155px;
+    }
+    button {
+      cursor: pointer;
+      background: #eaf1ed;
+      border-color: transparent;
+      font-weight: 550;
+    }
+    button:hover {
+      filter: brightness(0.93);
+    }
+    button:focus-visible,
+    input:focus-visible {
+      outline: 3px solid #4fa298;
+    }
+    button.main,
+    nav .active {
+      color: white;
+      background: var(--green);
+    }
+    nav button {
+      background: transparent;
+      color: var(--muted);
+    }
+    main {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    section,
+    details {
+      border: 1px solid #e0e6df;
+      border-radius: 20px;
+      padding: 22px;
+      background: white;
+      min-width: 0;
+    }
+    .wide {
+      grid-column: 1/-1;
+    }
+    .hero {
+      background: #123d3a;
+      color: white;
+      border: 0;
+      padding: 24px;
+    }
+    .hero p {
+      color: #c6ddd4;
+    }
+    .hero h2 {
+      font-size: 28px;
+      margin: 0;
+    }
+    .hero .main {
+      background: #acf1cb;
+      color: #153a35;
+    }
+    .hero button:not(.main) {
+      color: #153a35;
+    }
+    .hero input {
+      color: #173639;
+    }
+    #wave {
+      margin-left: auto;
+    }
+    .row + .row {
+      margin-top: 12px;
+    }
+    ul {
+      list-style: none;
+      padding: 0;
+      margin: 8px 0;
+    }
+    li {
+      padding: 10px 0;
+      border-bottom: 1px solid #edf0ed;
+    }
+    li span {
+      flex: 1 1 145px;
+      overflow-wrap: anywhere;
+    }
+    li button {
+      font-size: 13px;
+      padding: 6px 10px;
+    }
+    label input:not([type="checkbox"]) {
+      width: 100%;
+      display: block;
+    }
+    label:has(input:not([type="checkbox"])) {
+      flex: 1 1 180px;
+    }
+    pre,
+    output {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      display: block;
+      max-height: 320px;
+      overflow: auto;
+    }
+    output:not(:empty) {
+      margin-top: 12px;
+    }
+    #note {
+      position: sticky;
+      bottom: 15px;
+      max-width: 600px;
+      margin: 16px auto 0;
+      background: #163d38;
+      color: white;
+      border-radius: 12px;
+      padding: 14px;
+      box-shadow: 0 4px 16px #113d3920;
+    }
+    #note:empty,
+    [hidden] {
+      display: none;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .charts {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 20px;
+    }
+    .chart {
+      display: flex;
+      align-items: end;
+      gap: 2px;
+      height: 76px;
+      margin-top: 12px;
+      border-bottom: 1px solid #d6dfdb;
+    }
+    .chart i {
+      flex: 1;
+      background: var(--green);
+      max-width: 18px;
+      border-radius: 4px 4px 0 0;
+    }
+    strong {
+      font-variant-numeric: tabular-nums;
+    }
+    @media (max-width: 700px) {
+      body {
+        padding: 16px 12px;
+      }
+      main {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      section,
+      .hero,
+      details {
+        padding: 16px;
+      }
+      .charts {
+        grid-template-columns: 1fr 1fr;
+      }
+      #wave {
+        display: none;
+      }
+      nav button {
+        padding: 8px;
+      }
+      header {
+        margin-bottom: 14px;
+      }
+      small {
+        font-size: 12px;
+      }
+    }
+  </style>
+  <header>
+    <svg width="37" height="37" viewBox="0 0 40 40" aria-hidden="true">
+      <rect width="40" height="40" rx="13" fill="#06685b" />
+      <path
+        d="M9 18v4m5-9v14m6-20v26m6-19v12m5-8v4"
+        stroke="#adf4cf"
+        stroke-width="3"
+        stroke-linecap="round"
+      />
+    </svg>
+    <h1>Петрович</h1>
+    <small id="version"></small><button onclick="access.showModal()">Доступ</button>
+  </header>
+  <dialog id="access">
+    <form
+      method="dialog"
+      class="row"
+      onsubmit="
+        sessionStorage.setItem('token', el('token').value);
+        refresh();
+      "
+    >
+      <input id="token" type="password" placeholder="Токен доступа" autocomplete="off" /><button>
+        Подключиться
+      </button>
+    </form>
+  </dialog>
+  <nav>
+    <button class="active">Колонка</button><button>Сценарии</button><button>Память</button
+    ><button>Настройки</button>
+  </nav>
+  <main>
+    <section class="wide hero">
+      <div class="row">
+        <div>
+          <h2 id="mode">Подключение…</h2>
+          <p id="subtitle"></p>
+        </div>
+        <svg id="wave" width="216" height="72" aria-hidden="true"></svg>
+      </div>
+      <form class="row" onsubmit="ask(event)">
+        <input id="question" placeholder="Что сделать?" required /><button class="main">Спросить</button
+        ><button type="button" onclick="say()">Озвучить</button>
+      </form>
+      <output id="answer"></output>
+    </section>
+    <section>
+      <h2>Музыка и видео</h2>
+      <div class="row">
+        <select
+          id="source"
+          onchange="el('nextTrack').hidden = this.value === 'youtube'"
+          aria-label="Источник"
+        >
+          <option value="music">Spotify</option>
+          <option value="youtube">YouTube</option></select
+        ><input id="track" placeholder="Трек или выпуск" />
+      </div>
+      <div class="row">
+        <button class="main" onclick="media('play')">Включить</button
+        ><button onclick="media('pause')">Пауза</button><button onclick="media('resume')">Продолжить</button
+        ><button id="nextTrack" onclick="media('next')">Дальше</button>
+      </div>
+      <div class="row">
+        Громкость <button onclick="execute('volume', { action: 'down' })">−</button
+        ><button onclick="execute('volume', { action: 'up' })">+</button
+        ><button onclick="media('status')">Что играет?</button>
+      </div>
+    </section>
+    <section>
+      <h2>Таймеры и будильники</h2>
+      <form
+        class="row"
+        onsubmit="
+          event.preventDefault();
+          execute('timer', { action: 'add', seconds: Math.round(el('minutes').value * 60) });
+        "
+      >
+        <input
+          id="minutes"
+          type="number"
+          step="any"
+          min="0.017"
+          max="1440"
+          placeholder="Минуты"
+          required
+        /><button>Поставить таймер</button>
+      </form>
+      <form
+        class="row"
+        onsubmit="
+          event.preventDefault();
+          execute('alarm', { action: 'set', time: el('alarm').value });
+        "
+      >
+        <input id="alarm" aria-label="Время на колонке" type="time" required /><button>
+          Завести будильник
+        </button>
+      </form>
+      <ul id="events"></ul>
+    </section>
+    <section class="wide">
+      <h2>Скорость ответа</h2>
+      <div class="charts" id="charts"></div>
+      <p>До 32 последних запросов. Высота столбцов в каждой группе зависит от максимальной задержки в ней.</p>
+    </section>
+  </main>
+  <main hidden>
+    <section class="wide">
+      <h2>Сценарии и напоминания</h2>
+      <form class="row" onsubmit="submitRule(event)">
+        <input id="rule" required placeholder="Каждое утро в 8 рассказывай погоду" /><button
+          class="main"
+          id="saveRule"
+        >
+          Добавить</button
+        ><button type="button" onclick="editRule()">Сбросить</button>
+      </form>
+      <p>
+        Попробуйте «Напомни через неделю поменять фильтр» или «Когда скажу я спать, выключи свет и музыку».
+      </p>
+      <ul id="rules"></ul>
+    </section>
+  </main>
+  <main hidden>
+    <section>
+      <h2>Факты</h2>
+      <form class="row" onsubmit="addFact(event)">
+        <input id="fact" placeholder="Город, имя, предпочтения" required /><label
+          ><input id="pin" type="checkbox" /> Закрепить</label
+        ><button class="main">Добавить</button>
+      </form>
+      <ul id="facts"></ul>
+    </section>
+    <section>
+      <h2>История диалога</h2>
+      <p>Только текущий контекст. Сохранённые факты останутся после очистки.</p>
+      <ul id="history"></ul>
+      <button onclick="if (confirm('Очистить диалог?')) command('clear_history');">Очистить историю</button>
+    </section>
+  </main>
+  <main hidden>
+    <section class="wide">
+      <h2>Модели и голос</h2>
+      <form onsubmit="configure(event)">
+        <div class="row">
+          <label>Распознавание<input id="stt" /></label
+          ><label>Языковая модель<input id="llm" required /></label><label>Синтез<input id="tts" /></label
+          ><label>Голос<input id="voice" /></label>
+        </div>
+        <p>Используйте идентификаторы своего провайдера. Настройки панели имеют приоритет над config.toml.</p>
+        <div class="row">
+          <label
+            >Порог активации <strong id="level"></strong
+            ><input
+              id="threshold"
+              type="range"
+              min="0.05"
+              max="0.999"
+              step="0.001"
+              oninput="el('level').textContent = this.value"
+          /></label>
+        </div>
+        <p>Чем ниже порог, тем легче активировать Петровича.</p>
+        <div class="row">
+          <button class="main">Применить</button
+          ><button type="button" onclick="command('reload').then(settings)">Перечитать конфиг</button
+          ><button
+            type="button"
+            onclick="if (confirm('Вернуть модели, голос и порог из config.toml?')) command('reset_settings');"
+          >
+            Вернуть из файла
+          </button>
+        </div>
+      </form>
+    </section>
+    <details class="wide" ontoggle="if (this.open) logs();">
+      <summary>Диагностика и журнал</summary>
+      <pre id="diagnostics"></pre>
+      <button onclick="logs()">Обновить журнал</button>
+      <pre id="log"></pre>
+    </details>
+  </main>
+  <output id="note" role="status"></output>
+  <script>
+    const el = (id) => document.getElementById(id),
+      pages = [...document.querySelectorAll("main")],
+      tabs = [...document.querySelectorAll("nav button")];
+    let page = 0,
+      ruleId = null,
+      notice;
+    el("token").value = sessionStorage.getItem("token") || "";
+    function message(s) {
+      el("note").textContent = s;
+      clearTimeout(notice);
+      notice = setTimeout(() => (el("note").textContent = ""), 6000);
+    }
+    async function api(url, body) {
+      const r = await fetch("/api/" + url, {
+        method: body ? "POST" : "GET",
+        headers: { "Content-Type": "application/json", "X-Token": sessionStorage.getItem("token") || "" },
+        body: JSON.stringify(body),
+      });
+      if (r.status === 401) {
+        el("mode").textContent = "Нужен токен";
+        if (!el("access").open) el("access").showModal();
+      }
+      const res = await r.json();
+      if (!res.ok) throw Error(res.message);
+      return res.data ?? res.message;
+    }
+    window.addEventListener("unhandledrejection", (e) => message(e.reason.message));
+    async function command(cmd, fields = {}) {
+      const msg = await api("control", { cmd, ...fields });
+      message(msg);
+      await refresh();
+    }
+    const execute = (tool, args) => command("execute", { tool, args });
+    const media = (action) => execute(el("source").value, { action, query: el("track").value });
+    async function say() {
+      message(await api("say", { text: el("question").value }));
+    }
+    async function ask(e) {
+      e.preventDefault();
+      const text = el("question").value;
+      el("answer").textContent = "Думаю…";
+      try {
+        const r = await api("ask", { text, speak: false });
+        el("answer").textContent = r.answer || "Готово";
+        el("question").value = "";
+        await statusUpdate();
+      } catch (err) {
+        el("answer").textContent = err.message;
+      }
+    }
+    function line(list, text, actions = {}) {
+      const li = document.createElement("li"),
+        s = document.createElement("span");
+      s.textContent = text;
+      li.append(s);
+      for (const [name, fn] of Object.entries(actions)) {
+        const btn = document.createElement("button");
+        btn.textContent = name;
+        btn.onclick = fn;
+        li.append(btn);
+      }
+      el(list).append(li);
+    }
+    function graph(target, title, values) {
+      const card = document.createElement("div"),
+        label = document.createElement("small"),
+        number = document.createElement("strong"),
+        bars = document.createElement("div");
+      label.textContent = title;
+      number.textContent = values.at(-1) == null ? "—" : values.at(-1) + " мс";
+      bars.className = "chart";
+      const max = Math.max(1, ...values);
+      for (const n of values) {
+        const b = document.createElement("i");
+        b.style.height = n == null ? "0" : Math.max(3, (100 * n) / max) + "%";
+        b.title = n == null ? "Нет замера" : n + " мс";
+        bars.append(b);
+      }
+      card.append(label, document.createElement("br"), number, bars);
+      target.append(card);
+    }
+    async function statusUpdate() {
+      const s = await api("status");
+      el("version").textContent = "v" + s.version;
+      el("mode").textContent = s.muted
+        ? "Микрофон выключен"
+        : { Idle: "На связи", Listening: "Слушаю", Thinking: "Обрабатываю запрос" }[s.mode];
+      el("subtitle").textContent = [
+        s.night ? "Ночной режим" : "Обычный режим",
+        s.media_playing ? "Играет медиа" : "Воспроизведение остановлено",
+      ].join("  ·  ");
+      const { timings, ...rest } = s;
+      el("diagnostics").textContent = JSON.stringify(rest, null, 2);
+      el("charts").replaceChildren();
+      for (const [key, title] of Object.entries({
+        stt_ms: "Распознавание",
+        llm_ttft_ms: "Первый токен",
+        tts_ttfa_ms: "Синтез речи",
+        total_to_voice_ms: "До начала речи",
+      }))
+        graph(
+          el("charts"),
+          title,
+          timings.map((t) => (key === "stt_ms" && t[key] === 0 ? null : t[key])),
+        );
+    }
+    async function events() {
+      const { timers, alarms } = await api("timers");
+      el("events").replaceChildren();
+      for (const t of timers)
+        line(
+          "events",
+          t.label + " · " + Math.floor(t.remaining_s / 60) + " мин " + (t.remaining_s % 60) + " с",
+          { Отменить: () => execute("timer", { action: "cancel", id: t.id }) },
+        );
+      for (const a of alarms)
+        line(
+          "events",
+          a.label + " · " + [a.hour, a.minute].map((n) => String(n).padStart(2, "0")).join(":"),
+          { Удалить: () => execute("alarm", { action: "cancel", id: a.id }) },
+        );
+    }
+    function editRule(r) {
+      ruleId = r?.id ?? null;
+      el("rule").value = r?.text || "";
+      el("saveRule").textContent = r ? "Сохранить" : "Добавить";
+      el("rule").focus();
+    }
+    async function submitRule(e) {
+      e.preventDefault();
+      await command("edit_routine", { id: ruleId, text: el("rule").value });
+      editRule();
+    }
+    async function rules() {
+      const rs = await api("routines");
+      el("rules").replaceChildren();
+      for (const r of rs)
+        line("rules", r.id + " · " + r.text, {
+          Изменить: () => editRule(r),
+          Удалить: () => confirm("Удалить сценарий?") && command("edit_routine", { id: r.id }),
+        });
+    }
+    async function addFact(e) {
+      e.preventDefault();
+      await api("memory/add", { text: el("fact").value, pinned: el("pin").checked });
+      el("fact").value = "";
+      await memory();
+    }
+    async function memory() {
+      const h = await api("history");
+      el("history").replaceChildren();
+      for (const m of h) line("history", (m.role === "user" ? "Вы · " : "Петрович · ") + m.text);
+      const f = await api("memory");
+      el("facts").replaceChildren();
+      for (const pinned of [true, false])
+        for (const old of pinned ? f.pinned : f.facts) {
+          const edit = (text, pin = pinned) => command("edit_fact", { old, text, pinned: pin });
+          line("facts", old, {
+            Изменить: () => {
+              const v = prompt("Текст факта", old);
+              if (v) edit(v);
+            },
+            [pinned ? "Открепить" : "Закрепить"]: () => edit(old, !pinned),
+            Удалить: () => confirm("Забыть факт?") && edit(null),
+          });
+        }
+    }
+    const keys = ["stt", "llm", "tts", "voice", "threshold"];
+    async function settings() {
+      const s = await api("settings");
+      keys.forEach((k) => (el(k).value = s[k]));
+      el("level").textContent = s.threshold;
+    }
+    async function configure(e) {
+      e.preventDefault();
+      await command(
+        "configure",
+        Object.fromEntries(
+          keys.map((k) => [k, k === "threshold" ? Number(el(k).value) : el(k).value.trim()]),
+        ),
+      );
+    }
+    async function logs() {
+      el("log").textContent = (await api("logs")).lines.join("\n");
+    }
+    async function refresh() {
+      await statusUpdate();
+      await [events, rules, memory, settings][page]();
+    }
+    tabs.forEach(
+      (btn, i) =>
+        (btn.onclick = () => {
+          page = i;
+          pages.forEach((p, j) => {
+            p.hidden = i !== j;
+            tabs[j].classList.toggle("active", i === j);
+          });
+          refresh();
+        }),
+    );
+    for (let i = 0; i < 36; i++) {
+      const h = 5 + 55 * Math.abs(Math.sin(i * 0.27) * Math.cos(i * 0.64)),
+        b = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      for (const [k, v] of Object.entries({
+        x: i * 6,
+        y: 36 - h / 2,
+        rx: 2,
+        width: 3,
+        height: h,
+        fill: "#98ebc6",
+      }))
+        b.setAttribute(k, v);
+      el("wave").append(b);
+    }
+    refresh();
+    setInterval(async () => {
+      if (!document.hidden && !el("access").open && page === 0) {
+        await statusUpdate();
+        await events();
+      }
+    }, 5000);
+  </script>
+</html>

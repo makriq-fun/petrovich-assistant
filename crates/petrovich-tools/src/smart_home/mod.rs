@@ -223,6 +223,36 @@ impl SmartHome {
         Ok(msg)
     }
 
+    /// Только однозначная цель. Исходное состояние нужно для голосовой отмены.
+    pub async fn snapshot_target(
+        &self,
+        target: &str,
+    ) -> Result<(String, Option<bool>, Option<u8>)> {
+        let request: Request = serde_json::from_value(json!({"action":"state","target":target}))?;
+        let records = self
+            .inner
+            .records
+            .read()
+            .map_err(|_| anyhow::anyhow!("каталог недоступен"))?
+            .clone();
+        let selection = self.select(
+            &records,
+            &policies_for(&records),
+            &request,
+            SelectMode::Control,
+        )?;
+        let [index] = selection.indices.as_slice() else {
+            bail!("нужно одно устройство")
+        };
+        if selection.clarification.is_some() {
+            bail!("уточните устройство");
+        }
+        let mut record = records[*index].clone();
+        let reply = self.query_with_recovery(&mut record).await?;
+        let state = catalog::decode_state(&record, &reply.dps);
+        Ok((record.id, state.power, state.brightness))
+    }
+
     /// Быстрое включение/выключение устройства (используется локальным роутером команд).
     pub async fn quick_power(&self, target: Option<&str>, power: bool) -> Result<String> {
         let mut args = json!({
@@ -1670,7 +1700,7 @@ mod tests {
         };
         let key = b"0123456789abcdef".to_vec();
         let server = tokio::spawn(async move {
-            for step in 0..2 {
+            for step in 0..3 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let (cmd, request) = test_support::read_json_outgoing(
                     &mut sock,
@@ -1743,6 +1773,8 @@ mod tests {
             .execute(&json!({"action":"set","target":"лампа","brightness":50}))
             .await
             .unwrap();
+        let snapshot = home.snapshot_target("лампа").await.unwrap();
+        assert_eq!(snapshot, ("lamp".into(), Some(true), Some(50)));
         assert!(text.contains("яркость 50%"), "{text}");
         assert!(home
             .execute(&json!({"action":"set","target":"замок","power":true}))

@@ -204,7 +204,14 @@ impl TimerManager {
                     _ = tokio::time::sleep(step) => {}
                 }
             }
-            let entry = timers.inner.lock().await.remove(&id);
+            let entry = {
+                let mut entries = timers.inner.lock().await;
+                // Старый обработчик мог уже проснуться перед переносом срока.
+                if cancelled.try_recv().is_ok() {
+                    return;
+                }
+                entries.remove(&id)
+            };
             let Some(entry) = entry else { return };
             let _ = timers.ui.send(UiEvent::Timer(TimerEvent::Fired {
                 id,
@@ -242,6 +249,28 @@ impl TimerManager {
         } else {
             false
         }
+    }
+
+    /// Меняет срок под тем же ID, сохраняя подпись и запись на экране.
+    pub async fn reschedule(&self, id: u64, seconds: u64) -> bool {
+        if !(1..=86400).contains(&seconds) {
+            return false;
+        }
+        {
+            let mut map = self.inner.lock().await;
+            let Some(entry) = map.remove(&id) else {
+                return false;
+            };
+            let _ = entry.cancel.send(());
+            self.arm(
+                &mut map,
+                id,
+                entry.label,
+                SystemTime::now() + Duration::from_secs(seconds),
+            );
+        }
+        self.persist().await;
+        true
     }
 
     pub async fn list(&self) -> Vec<TimerInfo> {
@@ -808,6 +837,20 @@ pub fn weekdays_label(days: &[u32]) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn rescheduled_timer_owns_the_new_deadline() {
+        let (ui, _) = mpsc::unbounded_channel();
+        let (ann, mut rx) = mpsc::channel(4);
+        let m = TimerManager::new(ui, ann);
+        let id = m.add(1, "чай".into()).await;
+        assert!(m.reschedule(id, 60).await);
+        assert!(!m.reschedule(id, 0).await);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(m.list().await[0].label, "чай");
+        assert!(m.cancel(id).await);
+        assert!(!m.reschedule(id, 5).await);
+    }
     #[tokio::test]
     async fn alarm_fires_and_notifies() {
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
