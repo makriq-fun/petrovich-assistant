@@ -4,6 +4,7 @@ pub mod bluetooth;
 pub mod computer;
 pub mod html;
 pub mod nightscout;
+pub mod plugins;
 pub mod registry;
 pub mod smart_home;
 pub mod timers;

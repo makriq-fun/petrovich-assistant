@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use crate::bluetooth::{Bluetooth, BluetoothAction};
 use crate::computer::{Computer, ComputerAction};
 use crate::nightscout::Nightscout;
+use crate::plugins::Plugins;
 use crate::smart_home::SmartHome;
 use crate::timers::{AlarmManager, TimerManager};
 use crate::weather::Weather;
@@ -65,6 +66,7 @@ pub struct ToolContext {
     chime: Arc<dyn Chime>,
     ui: mpsc::UnboundedSender<UiEvent>,
     cfg: ToolsConfig,
+    plugins: Arc<Plugins>,
     volume_step: i32,
     volume_chimes: bool,
 }
@@ -83,6 +85,7 @@ impl ToolContext {
         volume_step: i32,
     ) -> Self {
         Self {
+            plugins: Arc::default(),
             volume,
             music,
             youtube: None,
@@ -180,7 +183,8 @@ impl ToolContext {
     }
 
     pub fn is_tool_enabled(&self, name: &str) -> bool {
-        self.enabled(name) && self.available(name)
+        self.is_plugin(name)
+            || (Self::BUILTINS.contains(&name) && self.enabled(name) && self.available(name))
     }
 
     /// Переключение источника. Spotify и YouTube не должны звучать
@@ -213,35 +217,55 @@ impl ToolContext {
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.names()
-            .into_iter()
+        Self::BUILTINS
+            .iter()
             .filter_map(|n| self.definition(n))
+            .chain(self.plugins.definitions())
             .collect()
     }
 
-    fn names(&self) -> Vec<&'static str> {
-        vec![
-            "time",
-            "timer",
-            "alarm",
-            "volume",
-            "music",
-            "youtube",
-            "emotion",
-            "web_search",
-            "web_fetch",
-            "weather",
-            "sugar",
-            "computer",
-            "bluetooth",
-            "smart_home",
-            "remember",
-            "forget",
-            "run_code",
-            "reset_dialog",
-            "stop",
-        ]
+    pub fn is_plugin(&self, name: &str) -> bool {
+        self.plugins.contains(name)
     }
+
+    /// Уже начавшийся ход сохраняет свой набор схем и обработчиков.
+    pub fn reload_plugins(
+        &mut self,
+        cfg: &petrovich_core::config::PluginsConfig,
+    ) -> Result<String> {
+        let (plugins, errors) = Plugins::load(cfg);
+        self.plugins = Arc::new(plugins);
+        let count = cfg.enabled.len() - errors.len();
+        if !errors.is_empty() {
+            bail!(
+                "Загружено плагинов: {count}. Пропущены: {}",
+                errors.join(", ")
+            );
+        }
+        Ok(format!("Загружено плагинов: {count}"))
+    }
+
+    pub(crate) const BUILTINS: &'static [&'static str] = &[
+        "time",
+        "timer",
+        "alarm",
+        "volume",
+        "music",
+        "youtube",
+        "emotion",
+        "web_search",
+        "web_fetch",
+        "weather",
+        "sugar",
+        "computer",
+        "bluetooth",
+        "smart_home",
+        "remember",
+        "forget",
+        "run_code",
+        "reset_dialog",
+        "stop",
+    ];
 
     fn enabled(&self, name: &str) -> bool {
         self.cfg.enabled.iter().any(|t| t == name)
@@ -444,6 +468,9 @@ impl ToolContext {
     }
 
     pub async fn execute(&self, name: &str, args: &str) -> Result<ToolResult> {
+        if self.is_plugin(name) {
+            return self.plugins.run(name, args).await.map(ToolResult::text);
+        }
         if !self.enabled(name) {
             bail!("инструмент {name} запрещён конфигурацией");
         }
@@ -1406,6 +1433,31 @@ mod tests {
 
     fn ctx(enabled: &[&str]) -> ToolContext {
         ctx_ui(enabled).0
+    }
+
+    #[tokio::test]
+    async fn plugin_reload_changes_the_next_turn_only() {
+        let mut tools = ctx(&["time"]);
+        let mut cfg = petrovich_core::config::PluginsConfig {
+            dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/examples/plugins"),
+            enabled: vec!["hello".into(), "time".into()],
+        };
+        let args = r#"{"language":"ru"}"#;
+        assert!(tools.execute("hello", args).await.is_err());
+        assert!(tools.reload_plugins(&cfg).is_err());
+        assert!(tools.is_tool_enabled("hello"));
+        assert!(!tools.is_plugin("time"));
+        assert_eq!(tools.definitions().len(), 2);
+        let current = tools.clone();
+        cfg.enabled.clear();
+        tools.reload_plugins(&cfg).unwrap();
+        assert!(!tools.is_tool_enabled("hello"));
+        assert!(tools.execute("hello", args).await.is_err());
+        assert_eq!(
+            current.execute("hello", args).await.unwrap().content,
+            "Привет из плагина!"
+        );
     }
 
     #[tokio::test]

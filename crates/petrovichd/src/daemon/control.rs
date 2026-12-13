@@ -140,6 +140,15 @@ impl App {
                     return;
                 }
             }
+            ControlCommand::PluginsReload => {
+                match Config::load(&self.config_path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|loaded| self.turn.tools.reload_plugins(&loaded.config.plugins))
+                {
+                    Ok(msg) => ControlResponse::ok_msg(msg),
+                    Err(e) => ControlResponse::err(format!("{e:#}")),
+                }
+            }
             ControlCommand::Reload => match self.reload_config() {
                 Ok(msg) => ControlResponse::ok_msg(msg),
                 Err(e) => ControlResponse::err(format!("{e:#}")),

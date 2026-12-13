@@ -101,11 +101,32 @@ enum Cmd {
         #[command(subcommand)]
         cmd: MemoryCmd,
     },
+    /// Внешние инструменты
+    Plugins {
+        #[command(subcommand)]
+        cmd: PluginsCmd,
+    },
     /// Умный дом Tuya: вход по QR, ключи, локальный поиск и проверка
     SmartHome {
         #[command(subcommand)]
         cmd: SmartHomeCmd,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginsCmd {
+    /// Установленные плагины и их состояние по конфигурации на диске
+    List,
+    /// Описание инструмента и схема аргументов
+    Info { name: String },
+    /// Выполнить разрешённый плагин локально без LLM
+    Test {
+        name: String,
+        #[arg(default_value = "{}")]
+        args: String,
+    },
+    /// Перечитать конфигурацию плагинов в работающем демоне
+    Reload,
 }
 
 #[derive(Subcommand, Debug)]
@@ -206,6 +227,9 @@ fn main() -> Result<()> {
             | Cmd::SugarTest { .. }
             | Cmd::SearchTest { .. }
             | Cmd::FetchTest { .. }
+            | Cmd::Plugins {
+                cmd: PluginsCmd::Test { .. }
+            }
             | Cmd::SmartHome { .. }
     ) {
         enter_network_gid(&loaded.config);
@@ -233,6 +257,7 @@ fn main() -> Result<()> {
         Cmd::Say { text } => ipc_say(&loaded, &text),
         Cmd::Ask { text, speak } => ipc_ask(&loaded, &text, speak),
         Cmd::Reload => ipc_reload(&loaded),
+        Cmd::Plugins { cmd } => plugins_cmd(&loaded, cmd),
         Cmd::Memory { cmd } => memory_cmd(&loaded, cmd),
         Cmd::SmartHome { cmd } => {
             tokio::runtime::Runtime::new()?.block_on(smart_home(&loaded, cmd))
@@ -459,6 +484,63 @@ fn ipc_call(
         bail!("{msg}");
     }
     Ok(resp)
+}
+
+fn plugins_cmd(loaded: &petrovich_core::LoadedConfig, cmd: PluginsCmd) -> Result<()> {
+    use petrovich_tools::plugins::{Plugin, Plugins};
+    let cfg = &loaded.config.plugins;
+    match cmd {
+        PluginsCmd::List => {
+            let mut names: std::collections::BTreeSet<_> = cfg.enabled.iter().cloned().collect();
+            if cfg.dir.try_exists()? {
+                for entry in std::fs::read_dir(&cfg.dir)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        names.insert(entry.file_name().to_string_lossy().into_owned());
+                    }
+                }
+            }
+            if names.is_empty() {
+                println!("Нет плагинов в {}", cfg.dir.display());
+            }
+            for name in names {
+                match Plugin::inspect(&cfg.dir, &name) {
+                    Ok(plugin) => {
+                        let state = if cfg.enabled.contains(&name) {
+                            "разрешён"
+                        } else {
+                            "выключен"
+                        };
+                        println!(
+                            "{name} [{state}] {}",
+                            plugin.definition().function.description
+                        );
+                    }
+                    Err(e) => println!("{name} [ошибка] {e:#}"),
+                }
+            }
+        }
+        PluginsCmd::Info { name } => {
+            let plugin = Plugin::inspect(&cfg.dir, &name)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plugin.definition().function)?
+            );
+        }
+        PluginsCmd::Test { name, args } => {
+            let (plugins, errors) = Plugins::load(cfg);
+            for error in errors {
+                eprintln!("{error}");
+            }
+            let message = tokio::runtime::Runtime::new()?.block_on(plugins.run(&name, &args))?;
+            println!("{message}");
+        }
+        PluginsCmd::Reload => {
+            let resp = ipc_call(loaded, serde_json::json!({"cmd":"plugins_reload"}))?;
+            println!("{}", resp["message"].as_str().unwrap_or("OK"));
+        }
+    }
+    Ok(())
 }
 
 fn ipc_live(loaded: &petrovich_core::LoadedConfig) -> Result<()> {

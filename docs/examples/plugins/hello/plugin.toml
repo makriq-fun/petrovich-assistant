@@ -1,0 +1,11 @@
+protocol = 1
+name = "hello"
+description = "Проверка внешнего плагина. Приветствует пользователя на выбранном языке."
+executable = "./hello"
+timeout_ms = 3000
+
+[parameters.language]
+type = "string"
+description = "Язык приветствия"
+enum = ["ru", "en"]
+required = true

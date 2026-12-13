@@ -216,6 +216,12 @@ cache_disk_max_bytes = 8388608
 # format = "wav"
 # sample_rate = 22050
 
+# Внешние программы запускаются с правами демона. Разрешайте только доверенные.
+# Установка и протокол описаны в docs/plugins.md.
+[plugins]
+dir = "/data/petrovich/plugins"
+enabled = []
+
 [tools]
 enabled = ["time", "timer", "alarm", "volume", "music", "youtube", "web_search", "emotion", "web_fetch", "weather", "sugar", "computer", "bluetooth", "smart_home", "remember", "forget", "reset_dialog", "stop"]
 timeout_ms = 10000
@@ -227,8 +233,8 @@ search_proxy = ""
 search_api_key_env = "TAVILY_API_KEY"
 # Только для отладки: разрешить web_fetch к частным адресам и HTTP.
 web_allow_private = false
-# После текста из интернета не выполнять в том же ходе ПК, умный дом,
-# Bluetooth, память и run_code: страница не может ими командовать.
+# После веб-контента или ответа плагина до конца хода блокировать плагины,
+# управление ПК, умным домом, Bluetooth, изменение памяти и run_code.
 guard_after_web = true
 # Погода: Open-Meteo, ключ не нужен. Координаты задают место по умолчанию;
 # без них погода работает только по названному городу через геокодинг.

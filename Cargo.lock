@@ -1924,6 +1924,7 @@ dependencies = [
  "crc32fast",
  "futures-util",
  "hmac",
+ "libc",
  "md-5",
  "petrovich-core",
  "qrcode",
@@ -1934,6 +1935,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "url",
 ]
