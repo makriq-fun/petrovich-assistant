@@ -779,9 +779,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         last_answer: String::new(),
         last_timings: None,
         wake_guard: WakeGuard::new(&cfg.wakeword, Instant::now()),
-        // Срабатывание приходит в конце слова; секунды хватает, чтобы в
-        // окно попало всё «Петрович» целиком.
-        wake_levels: LevelWindow::new(cfg.audio.sample_rate as usize),
+        wake_levels: LevelWindow::for_rate(cfg.audio.sample_rate),
         wake_base_threshold: initial_wake_threshold,
     };
     app.detect_ctrl.set_muted(app.muted);
