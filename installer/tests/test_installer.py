@@ -39,6 +39,115 @@ class Tests(unittest.TestCase):
                 ji.rollback(args)
         self.assertEqual(switch.call_args_list, [call(transport, "1"), call(transport, "2")])
 
+    def test_prune_host_backups_keeps_latest_and_foreign_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            names = [f"install-202611{day:02d}T080000Z" for day in range(1, 6)]
+            names.append("manual-20261210T080000Z")
+            for name in names:
+                (d / f"{name}.tar.gz").write_bytes(b"x")
+                (d / f"{name}.json").write_text("{}")
+            (d / "my-notes.tar.gz").write_bytes(b"x")
+            (d / "release-0.3.19-abc").mkdir()
+            ji.prune_host_backups(d, 3)
+            left = sorted(p.name for p in d.glob("*.tar.gz"))
+            self.assertEqual(
+                left,
+                [
+                    "install-20261104T080000Z.tar.gz",
+                    "install-20261105T080000Z.tar.gz",
+                    "manual-20261210T080000Z.tar.gz",
+                    "my-notes.tar.gz",
+                ],
+            )
+            self.assertFalse((d / "install-20261101T080000Z.json").exists())
+            self.assertTrue((d / "release-0.3.19-abc").is_dir())
+            self.assertEqual(ji.prune_host_backups(d, 0), [])
+
+    def _fake_root(self, tmp: str) -> Path:
+        d = Path(tmp) / "petrovich"
+        for rel in ("0.3.20", "0.3.19"):
+            r = d / "releases" / rel
+            r.mkdir(parents=True)
+            (r / "petrovichd").write_bytes(b"bin")
+            (r / "petrovichd").chmod(0o755)
+            (r / "libtensorflowlite_c.so").write_bytes(b"tflite")
+        (d / "current").symlink_to("releases/0.3.20")
+        cache = d / "state" / "tts_cache"
+        cache.mkdir(parents=True)
+        (cache / "a.pcm").write_bytes(b"x")
+        (d / "state" / "memory.json").write_text("{}")
+        backups = d / "backups"
+        (backups / "quasar-init").mkdir(parents=True)
+        (backups / "quasar-init" / "S99quasar.orig").write_text("#!/bin/sh\n")
+        for i, name in enumerate(
+            ("install-20261206T203257Z", "manual-20261210T100000Z", "install-20261213T195553Z")
+        ):
+            archive = backups / f"{name}.tar.gz"
+            archive.write_bytes(b"tgz")
+            ji.os.utime(archive, (1_800_000_000 + i * 60, 1_800_000_000 + i * 60))
+        return d
+
+    def _backups(self, d: Path) -> list[str]:
+        return sorted(p.name for p in (d / "backups").iterdir())
+
+    def test_free_space_keeps_current_release_and_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._fake_root(tmp)
+            script = ji.FREE_SPACE_SCRIPT.replace("__ROOT__", str(d))
+            out = ji.subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)
+            self.assertTrue((d / "releases/0.3.20/petrovichd").is_file())
+            self.assertFalse((d / "releases/0.3.19").exists())
+            self.assertEqual(list((d / "state/tts_cache").iterdir()), [])
+            self.assertTrue((d / "state/memory.json").is_file())
+            self.assertIn("кэш озвучки", out.stdout)
+            self.assertEqual(self._backups(d), ["install-20261213T195553Z.tar.gz", "quasar-init"])
+            self.assertIn("удалены старые backup на колонке (2)", out.stdout)
+
+    def test_prune_keeps_current_release_and_latest_device_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._fake_root(tmp)
+            script = ji.PRUNE_SCRIPT.replace("__ROOT__", str(d)).replace(
+                "__KEEP__", str(ji.DEVICE_BACKUPS_KEEP)
+            )
+            ji.subprocess.run(["sh", "-c", script], capture_output=True, check=True)
+            self.assertEqual(sorted(p.name for p in (d / "releases").iterdir()), ["0.3.20"])
+            self.assertEqual(self._backups(d), ["install-20261213T195553Z.tar.gz", "quasar-init"])
+            self.assertTrue((d / "backups/quasar-init/S99quasar.orig").is_file())
+
+    def test_tflite_is_hard_linked_not_copied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._fake_root(tmp)
+            new = d / "releases" / "0.3.21"
+            new.mkdir()
+            script = (
+                ji.TFLITE_LINK_SCRIPT.replace("__ROOT__", str(d)).replace("__DST__", str(new))
+            )
+            ji.subprocess.run(["sh", "-c", script], check=True, capture_output=True)
+            old = d / "releases/0.3.20/libtensorflowlite_c.so"
+            self.assertEqual((new / "libtensorflowlite_c.so").stat().st_ino, old.stat().st_ino)
+
+    def test_unchanged_file_is_not_uploaded_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp, "oww.bin")
+            local.write_bytes(b"model")
+            t = Mock()
+            t.script.return_value.stdout = f"{ji.sha256(local)}  /x/oww.bin\n".encode()
+            ji.upload_file(t, local, "/x/oww.bin", skip_unchanged=True)
+            t.push.assert_not_called()
+            t.script.return_value.stdout = b""
+            ji.upload_file(t, local, "/x/oww.bin", skip_unchanged=True)
+            t.push.assert_called_once()
+
+    def test_space_reserve_fits_station_after_cleanup(self):
+        # Станция Мини 2, 13.12.2026: после очистки кэша озвучки df показал
+        # 21 684 КиБ свободных.
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, ctl = Path(tmp, "d"), Path(tmp, "c")
+            daemon.write_bytes(b"\0" * 11_993_420)
+            ctl.write_bytes(b"\0" * 4_980_348)
+            self.assertLessEqual(ji.space_needed_kb(daemon, ctl), 21_684)
+
     def test_parse_compatible(self):
         self.assertEqual(ji.parse_compatible("yandex,station-mini2\x00amlogic,axg"), "station-mini2")
         self.assertEqual(ji.parse_compatible("amlogic,axg"), "")

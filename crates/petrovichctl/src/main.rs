@@ -939,9 +939,24 @@ fn doctor(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
             Err(e) => warn(&format!("не удалось прочитать /proc/net/tcp: {e}")),
         }
     }
+    // Кэш озвучки (до 8 МБ) установщик очищает сам, когда не хватает места,
+    // поэтому он считается свободным: иначе на заполненной Станции проверка
+    // проваливалась бы просто от того, что колонкой пользуются.
+    let cache_dir = cfg.tts_cache_dir();
+    let reclaimable = if cache_dir.starts_with("/data") {
+        dir_size_kb(&cache_dir)
+    } else {
+        0
+    };
     match disk_free("/data") {
-        Some(kb) if kb > 20 * 1024 => ok(&format!("свободно на /data: {} МиБ", kb / 1024)),
-        Some(kb) => fail(&format!("мало места на /data: {} МиБ", kb / 1024)),
+        Some(kb) => {
+            let (good, line) = data_space_verdict(kb, reclaimable);
+            if good {
+                ok(&line);
+            } else {
+                fail(&line);
+            }
+        }
         None => warn("не удалось прочитать /data"),
     }
     if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
@@ -1433,6 +1448,43 @@ fn disk_free(path: &str) -> Option<u64> {
     text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()
 }
 
+/// Сколько места нужно на /data, чтобы следующее обновление поместилось.
+const DATA_MIN_FREE_KB: u64 = 20 * 1024;
+
+/// Итог проверки места: свободное плюс то, что можно освободить без потерь.
+fn data_space_verdict(free_kb: u64, reclaimable_kb: u64) -> (bool, String) {
+    let extra = if reclaimable_kb >= 1024 {
+        format!(" (+{} МиБ кэш озвучки)", reclaimable_kb / 1024)
+    } else {
+        String::new()
+    };
+    if free_kb + reclaimable_kb > DATA_MIN_FREE_KB {
+        (
+            true,
+            format!("свободно на /data: {} МиБ{extra}", free_kb / 1024),
+        )
+    } else {
+        (
+            false,
+            format!("мало места на /data: {} МиБ{extra}", free_kb / 1024),
+        )
+    }
+}
+
+/// Размер файлов каталога (без подкаталогов) в КиБ; нет каталога — 0.
+fn dir_size_kb(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let bytes: u64 = entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum();
+    bytes / 1024
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1446,5 +1498,30 @@ mod tests {
         assert_eq!(parse_proc_ip("0100007F", true), None);
         let v6 = parse_proc_ip("00000000000000000000000001000000", true);
         assert_eq!(v6, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn tts_cache_counts_as_free_space() {
+        // Станция после обновления 0.3.21: 19 МиБ свободно, кэш пуст.
+        let (good, line) = data_space_verdict(20_184, 0);
+        assert!(!good);
+        assert_eq!(line, "мало места на /data: 19 МиБ");
+        // Кэш озвучки установщик очистит сам.
+        let (good, line) = data_space_verdict(14_000, 8 * 1024);
+        assert!(good);
+        assert_eq!(line, "свободно на /data: 13 МиБ (+8 МиБ кэш озвучки)");
+        assert!(data_space_verdict(25_000, 0).0);
+    }
+
+    #[test]
+    fn dir_size_sums_files_only() {
+        let dir = std::env::temp_dir().join(format!("petrovichctl-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.pcm"), vec![0u8; 3 * 1024]).unwrap();
+        std::fs::write(dir.join("sub/b.pcm"), vec![0u8; 5 * 1024]).unwrap();
+        assert_eq!(dir_size_kb(&dir), 3);
+        assert_eq!(dir_size_kb(&dir.join("missing")), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

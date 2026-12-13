@@ -1,5 +1,12 @@
 //! Жизненный цикл демона и голосовой автомат.
 
+mod announce;
+mod check;
+mod control;
+mod input;
+
+pub use check::check;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -39,8 +46,10 @@ use crate::netbridge::HttpConnectBridge;
 #[cfg(feature = "spotify")]
 use crate::spotify::start_resilient;
 use crate::turn::{
-    run_text_turn, run_turn, speak_text, NoRequest, TurnContext, TurnOutcome, TurnTimings,
+    run_text_turn, run_turn, speak_text, NoRequest, TurnContext, TurnOrigin, TurnOutcome,
+    TurnTimings,
 };
+use crate::wake_guard::{FalseWake, LevelWindow, WakeGuard};
 #[cfg(feature = "youtube")]
 use crate::youtube::YouTubePlayer;
 
@@ -243,6 +252,12 @@ struct App {
     last_answer: String,
     /// Тайминги последнего хода диалога (для `petrovichctl live` и Web UI).
     last_timings: Option<TurnTimings>,
+    /// Защита от ложных срабатываний: проверка уровня и адаптивный порог.
+    wake_guard: WakeGuard,
+    /// Уровень звука перед срабатыванием, для проверки `min_snr_db`.
+    wake_levels: LevelWindow,
+    /// Порог из конфигурации и настроек, без надбавок `wake_guard`.
+    wake_base_threshold: f32,
 }
 
 pub async fn run(loaded: LoadedConfig) -> Result<()> {
@@ -631,6 +646,9 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         local_intents: cfg.dialog.local_intents,
         follow_up_after_command: cfg.dialog.follow_up_after_command,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        origin: TurnOrigin::Direct,
+        addressee_check: cfg.dialog.addressee_check,
+        guard_after_web: cfg.tools.guard_after_web,
     };
     let mut vad = petrovich_audio::vad::Vad::new(
         cfg.audio.sample_rate,
@@ -709,6 +727,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     let (speech_tx, mut speech_rx) = mpsc::unbounded_channel();
     let (volume_requests, mut volume_results) = volume_worker(volume);
     let heartbeat = heartbeat_path(&cfg.daemon.pid_file);
+    let initial_wake_threshold = settings.threshold;
     let mut app = App {
         initial_threshold: settings.threshold,
         settings,
@@ -759,9 +778,13 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         ringing_alarm: None,
         last_answer: String::new(),
         last_timings: None,
+        wake_guard: WakeGuard::new(&cfg.wakeword, Instant::now()),
+        wake_levels: LevelWindow::for_rate(cfg.audio.sample_rate),
+        wake_base_threshold: initial_wake_threshold,
     };
     app.detect_ctrl.set_muted(app.muted);
     let _ = app.ui.send(UiEvent::Muted(app.muted));
+    app.apply_wake_threshold();
     app.enter_idle();
 
     let mut have_buttons = true;
@@ -1005,11 +1028,13 @@ impl App {
             .threshold
             .map(|v| (v + cfg.wakeword.sensitivity).clamp(0.05, 0.999))
             .unwrap_or(self.initial_threshold);
-        self.detect_ctrl
-            .threshold
-            .store(threshold.to_bits(), std::sync::atomic::Ordering::Release);
+        self.wake_base_threshold = threshold;
+        self.wake_guard.update_config(&cfg.wakeword);
         self.settings = Settings::from_config(&cfg, threshold);
         self.turn.night = cfg.night.clone();
+        self.apply_wake_threshold();
+        self.turn.addressee_check = cfg.dialog.addressee_check;
+        self.turn.guard_after_web = cfg.tools.guard_after_web;
         self.turn.tts_cache = crate::tts_cache::TtsCache::with_disk(
             cfg.tts.cache_max_entries,
             cfg.tts_cache_dir(),
@@ -1055,268 +1080,6 @@ impl App {
         ))
     }
 
-    async fn on_control(&mut self, req: ControlRequest) {
-        let resp = match req.command {
-            ControlCommand::Status => {
-                let (mem_pinned, mem_facts) = self
-                    .memory
-                    .as_ref()
-                    .and_then(|m| m.read().ok())
-                    .map(|m| (m.pinned().len(), m.facts().len()))
-                    .unwrap_or((0, 0));
-                let timers = self.turn.tools.timer_manager().count().await;
-                let alarms = self.alarms.count().await;
-                ControlResponse::ok_data(serde_json::json!({
-                    "version": petrovich_core::VERSION,
-                    "mode": format!("{:?}", self.mode),
-                    "cpu_percent":self.cpu.percent,
-                    "uptime_s": self.started.elapsed().as_secs(),
-                    "muted": self.muted,
-                    "follow_up": self.follow_up,
-                    "media_playing": self.media_playing(),
-                    "vad_noise_db": (self.vad.noise_db() * 10.0).round() / 10.0,
-                    "vad_threshold_db": (self.vad.threshold_db() * 10.0).round() / 10.0,
-                    "vad_tflite": self.vad.uses_tflite(),
-                    "timers": timers,
-                    "alarms": alarms,
-                    "memory_pinned": mem_pinned,
-                    "memory_facts": mem_facts,
-                    "last_timings": self.last_timings,
-                    "timings":self.timings,
-                    "night":self.turn.night.active(),
-                }))
-            }
-            ControlCommand::Say { text } => {
-                let text = text.trim().to_owned();
-                if text.is_empty() {
-                    ControlResponse::err("пустой текст для озвучки")
-                } else {
-                    self.announce(text, None, AfterAnnouncement::Idle);
-                    ControlResponse::ok_msg("поставлено в озвучку")
-                }
-            }
-            ControlCommand::Ask { text, speak } => {
-                if text.trim().is_empty() {
-                    ControlResponse::err("пустой вопрос")
-                } else if self.mode != Mode::Idle || self.announcement.is_some() {
-                    ControlResponse::err("Петрович занят")
-                } else {
-                    self.reply = Some(req.reply);
-                    self.start_request(RequestInput::Text(text.trim().to_owned(), speak));
-                    return;
-                }
-            }
-            ControlCommand::ResetSettings => match self.configure(None, true) {
-                Ok(msg) => ControlResponse::ok_msg(msg),
-                Err(e) => ControlResponse::err(e.to_string()),
-            },
-            ControlCommand::Settings => ControlResponse::ok_data(serde_json::json!(self.settings)),
-            ControlCommand::Configure {
-                llm,
-                stt,
-                tts,
-                voice,
-                threshold,
-            } => match self.configure(
-                Some(Settings {
-                    llm,
-                    stt,
-                    tts,
-                    voice,
-                    threshold,
-                }),
-                false,
-            ) {
-                Ok(msg) => ControlResponse::ok_msg(msg),
-                Err(e) => ControlResponse::err(e.to_string()),
-            },
-            ControlCommand::History => {
-                self.history.expire_if_idle();
-                let messages: Vec<_> = self
-                    .history
-                    .snapshot()
-                    .into_iter()
-                    .filter(|m| {
-                        matches!(
-                            m.role,
-                            petrovich_core::chat::Role::User
-                                | petrovich_core::chat::Role::Assistant
-                        ) && m.content.is_some()
-                    })
-                    .map(|m| serde_json::json!({"role":m.role,"text":m.content}))
-                    .collect();
-                ControlResponse::ok_data(serde_json::json!(messages))
-            }
-            ControlCommand::ClearHistory => {
-                if self.task.is_some() {
-                    ControlResponse::err("дождитесь конца ответа")
-                } else {
-                    self.history.reset();
-                    self.last_answer.clear();
-                    self.turn.recent.clear();
-                    ControlResponse::ok_msg("История очищена")
-                }
-            }
-            ControlCommand::Routines => {
-                ControlResponse::ok_data(serde_json::json!(self.turn.routines.list().await))
-            }
-            ControlCommand::EditRoutine { id, text } => {
-                match self.turn.routines.edit(id, text.as_deref()).await {
-                    Ok(msg) => ControlResponse::ok_msg(msg),
-                    Err(e) => ControlResponse::err(e.to_string()),
-                }
-            }
-            ControlCommand::Execute { tool, args } => {
-                if !matches!(
-                    tool.as_str(),
-                    "music" | "youtube" | "timer" | "alarm" | "volume"
-                ) {
-                    ControlResponse::err("недоступная команда")
-                } else {
-                    let tools =
-                        self.turn.tools.clone().with_volume_chimes(
-                            self.dialog.state_chimes && !self.turn.night.active(),
-                        );
-                    tokio::spawn(async move {
-                        let resp = match tools.execute(&tool, &args.to_string()).await {
-                            Ok(r) => ControlResponse::ok_msg(r.content),
-                            Err(e) => ControlResponse::err(e.to_string()),
-                        };
-                        let _ = req.reply.send(resp);
-                    });
-                    return;
-                }
-            }
-            ControlCommand::Reload => match self.reload_config() {
-                Ok(msg) => ControlResponse::ok_msg(msg),
-                Err(e) => ControlResponse::err(format!("{e:#}")),
-            },
-            ControlCommand::EditFact { old, text, pinned } => match &self.memory {
-                Some(memory) => match memory
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .edit_exact(&old, text.as_deref(), pinned)
-                {
-                    Ok(true) => ControlResponse::ok_msg("Память обновлена"),
-                    Ok(false) => ControlResponse::err("Запись изменилась или уже есть"),
-                    Err(e) => ControlResponse::err(e.to_string()),
-                },
-                None => ControlResponse::err("память выключена"),
-            },
-            ControlCommand::MemoryList => match &self.memory {
-                Some(m) => {
-                    let g = m.read().unwrap_or_else(|e| e.into_inner());
-                    ControlResponse::ok_data(serde_json::json!({
-                        "pinned": g.pinned(),
-                        "facts": g.facts(),
-                    }))
-                }
-                None => ControlResponse::err("память выключена"),
-            },
-            ControlCommand::MemoryAdd { text, pinned } => match &self.memory {
-                Some(m) => {
-                    let res = {
-                        let mut g = m.write().unwrap_or_else(|e| e.into_inner());
-                        g.add_pinned(&text, pinned)
-                    };
-                    match res {
-                        Ok(true) => ControlResponse::ok_msg("сохранено"),
-                        Ok(false) => ControlResponse::ok_msg("уже есть в памяти"),
-                        Err(e) => ControlResponse::err(e.to_string()),
-                    }
-                }
-                None => ControlResponse::err("память выключена"),
-            },
-            ControlCommand::MemoryForget { text } => match &self.memory {
-                Some(m) => {
-                    let res = {
-                        let mut g = m.write().unwrap_or_else(|e| e.into_inner());
-                        g.forget(&text)
-                    };
-                    match res {
-                        Ok(n) => ControlResponse::ok_msg(format!("удалено записей: {n}")),
-                        Err(e) => ControlResponse::err(e.to_string()),
-                    }
-                }
-                None => ControlResponse::err("память выключена"),
-            },
-            ControlCommand::MemoryPin { text, pinned } => match &self.memory {
-                Some(m) => {
-                    let res = {
-                        let mut g = m.write().unwrap_or_else(|e| e.into_inner());
-                        if pinned {
-                            g.pin(&text)
-                        } else {
-                            g.unpin(&text)
-                        }
-                    };
-                    match res {
-                        Ok(n) => ControlResponse::ok_msg(format!("обновлено записей: {n}")),
-                        Err(e) => ControlResponse::err(e.to_string()),
-                    }
-                }
-                None => ControlResponse::err("память выключена"),
-            },
-            ControlCommand::Timers => {
-                let timers: Vec<serde_json::Value> = self
-                    .turn
-                    .tools
-                    .timer_manager()
-                    .list()
-                    .await
-                    .into_iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "id": t.id,
-                            "label": t.label,
-                            "remaining_s": t.remaining_s,
-                        })
-                    })
-                    .collect();
-                let alarms: Vec<serde_json::Value> = self
-                    .alarms
-                    .list()
-                    .await
-                    .into_iter()
-                    .map(|a| {
-                        serde_json::json!({
-                            "id": a.id,
-                            "label": a.label,
-                            "hour": a.hour,
-                            "minute": a.minute,
-                            "repeat": a.repeat,
-                            "ringing": a.ringing,
-                        })
-                    })
-                    .collect();
-                ControlResponse::ok_data(serde_json::json!({
-                    "timers": timers,
-                    "alarms": alarms,
-                }))
-            }
-            ControlCommand::Logs { lines } => {
-                let log_path = self
-                    .config_path
-                    .parent()
-                    .unwrap_or(Path::new("/data/petrovich"))
-                    .join("log/petrovichd.log");
-                match std::fs::read_to_string(&log_path) {
-                    Ok(content) => {
-                        let all: Vec<&str> = content.lines().collect();
-                        let take = lines.clamp(1, 500);
-                        let start = all.len().saturating_sub(take);
-                        ControlResponse::ok_data(serde_json::json!({
-                            "path": log_path.display().to_string(),
-                            "lines": &all[start..],
-                        }))
-                    }
-                    Err(e) => ControlResponse::err(format!("{}: {e}", log_path.display())),
-                }
-            }
-        };
-        let _ = req.reply.send(resp);
-    }
-
     fn tick(&mut self) {
         write_heartbeat(&self.heartbeat);
         self.cpu.sample();
@@ -1325,7 +1088,42 @@ impl App {
             self.last_night = Some(night);
             let _ = self.ui.send(UiEvent::Night(night));
         }
+        self.apply_wake_threshold();
         self.update_media_display();
+    }
+
+    /// Действующий порог детектора: базовый, плюс надбавка после ложных
+    /// срабатываний (спадает со временем), плюс ночная надбавка.
+    fn wake_threshold(&self) -> f32 {
+        self.wake_guard.threshold(
+            self.wake_base_threshold,
+            self.turn.night.active(),
+            Instant::now(),
+        )
+    }
+
+    fn apply_wake_threshold(&self) {
+        self.detect_ctrl.threshold.store(
+            self.wake_threshold().to_bits(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// Активация голосом подтвердилась настоящим запросом.
+    fn wake_confirmed(&mut self) {
+        self.wake_guard.confirm(Instant::now());
+        self.apply_wake_threshold();
+    }
+
+    /// Активация оказалась ложной. Возвращает `true`, если это была
+    /// неподтверждённая активация голосом: тогда отвечать нельзя ничем.
+    fn wake_false(&mut self, why: FalseWake) -> bool {
+        let was_wake = self.wake_guard.reject(why, Instant::now());
+        if was_wake {
+            self.apply_wake_threshold();
+            tracing::info!("порог активации сейчас {:.2}", self.wake_threshold());
+        }
+        was_wake
     }
 
     fn update_media_display(&mut self) {
@@ -1373,6 +1171,9 @@ impl App {
         }
         self.release_music_duck();
         self.pre_roll.clear();
+        self.wake_levels.clear();
+        // Итог активации, если он не учтён раньше, уже не узнать.
+        self.wake_guard.abandon();
         self.detect_ctrl.request_wake_reset();
         self.follow_deadline = None;
         self.hard_deadline = None;
@@ -1459,7 +1260,10 @@ impl App {
             return;
         }
         tracing::info!("ожидание речи истекло");
-        if !self.follow_up && self.dialog.state_chimes {
+        // После срабатывания на голосовую активацию никто не заговорил:
+        // скорее всего, детектор ошибся. Уходим молча, без сигнала.
+        let false_wake = self.wake_false(FalseWake::Silence);
+        if !self.follow_up && !false_wake && self.dialog.state_chimes {
             self.play_feedback(ChimeSound::ListeningEnd);
         }
         self.enter_idle();
@@ -1610,8 +1414,29 @@ impl App {
                         self.vad.observe_background(&frame.samples);
                     }
                     self.remember_pre_roll(&frame.samples);
+                    self.wake_levels.push(&frame.samples);
                     if let Some(d) = item.wake_hit {
-                        tracing::info!("слово активации: score {:.4}", d.score);
+                        let peak = self.wake_levels.peak_db();
+                        let noise = self.vad.noise_db();
+                        if !self.wake_guard.admit(peak, noise) {
+                            tracing::info!(
+                                "слово активации отклонено: score {:.4}, уровень {:.1} dBFS \
+                                 при шуме {noise:.1} dBFS",
+                                d.score,
+                                peak.unwrap_or(-120.0)
+                            );
+                            continue;
+                        }
+                        tracing::info!(
+                            "слово активации: score {:.4}, уровень {:.1} dBFS при шуме \
+                             {noise:.1} dBFS, порог {:.2}",
+                            d.score,
+                            peak.unwrap_or(-120.0),
+                            self.wake_threshold()
+                        );
+                        // До activate: фраза из пре-ролла может сразу уйти в
+                        // STT, и ход должен знать, что активация не подтверждена.
+                        self.wake_guard.begin();
                         self.activate(true);
                     }
                 }
@@ -1707,6 +1532,11 @@ impl App {
             inject_shared(memory, &mut snapshot);
         }
         tracing::info!("ход диалога: STT → LLM → TTS");
+        let origin = match input {
+            RequestInput::Voice(_) if self.wake_guard.is_pending() => TurnOrigin::Wake,
+            RequestInput::Voice(_) if self.follow_up => TurnOrigin::FollowUp,
+            _ => TurnOrigin::Direct,
+        };
         self.enter_processing();
         if matches!(input, RequestInput::Voice(_)) {
             self.feedback(ChimeSound::Heard, UiNotice::Heard);
@@ -1715,6 +1545,7 @@ impl App {
         let generation = self.generation;
         self.turn.cancelled = Arc::default();
         let mut ctx = self.turn.clone();
+        ctx.origin = origin;
         ctx.playback = self.playback.for_current_generation();
         ctx.tools = ctx
             .tools
@@ -1770,14 +1601,31 @@ impl App {
                 }
                 self.timings.push_back(outcome.timings.clone());
                 if outcome.no_request == Some(NoRequest::WakeOnly) {
+                    // STT услышал имя: человек действительно позвал.
+                    self.wake_confirmed();
                     self.enter_listening(self.follow_up, false);
+                    return;
+                }
+                if outcome.no_request == Some(NoRequest::NotAddressed) {
+                    // Реплика из телевизора или чужого разговора: молча
+                    // возвращаемся в ожидание.
+                    self.wake_false(FalseWake::NotAddressed);
+                    self.enter_idle();
                     return;
                 }
                 if outcome.no_request == Some(NoRequest::Unclear) {
                     // В пассивном окне follow-up шум или тишина означают, что
                     // человек закончил разговор: тихо выходим в Idle, а НЕ
-                    // переспрашиваем «Не расслышал» из ниоткуда.
-                    if !self.follow_up && std::mem::take(&mut self.retry_available) {
+                    // переспрашиваем «Не расслышал» из ниоткуда. После
+                    // активации голосом неразборчивая речь — чаще всего ложное
+                    // срабатывание, и голосовой переспрос будит дом; он только
+                    // по `dialog.reprompt_unclear`. После кнопки человек точно
+                    // рядом, переспросить можно.
+                    let false_wake = self.wake_false(FalseWake::Unclear);
+                    if !self.follow_up
+                        && (!false_wake || self.dialog.reprompt_unclear)
+                        && std::mem::take(&mut self.retry_available)
+                    {
                         self.announce(
                             "Не расслышал. Повтори, пожалуйста.",
                             None,
@@ -1787,6 +1635,9 @@ impl App {
                         self.enter_idle();
                     }
                     return;
+                }
+                if outcome.control.is_some() || !outcome.spoken.is_empty() {
+                    self.wake_confirmed();
                 }
                 tracing::debug!("ответ: {}", outcome.spoken);
                 if outcome.control.is_none() && !outcome.spoken.is_empty() {
@@ -1800,7 +1651,9 @@ impl App {
                     self.last_answer = outcome.spoken.clone();
                 }
                 if outcome.spoken.is_empty() && outcome.control.is_none() {
-                    if self.follow_up {
+                    // Модель промолчала. После неподтверждённой активации
+                    // голосом это не повод говорить «не получилось».
+                    if self.follow_up || self.wake_guard.is_pending() {
                         self.enter_idle();
                     } else {
                         self.announce(
@@ -1857,10 +1710,15 @@ impl App {
                 tracing::warn!("ход диалога: {e}");
                 self.playback.stop();
                 self.feedback(ChimeSound::Error, UiNotice::Error);
-                if let Some(reason) = error_reason(&e) {
-                    self.announce(reason, None, AfterAnnouncement::Idle);
-                } else {
-                    self.enter_idle();
+                // Распознавание упало до того, как стало ясно, звал ли кто-то
+                // Петровича: после активации голосом хватит сигнала ошибки.
+                let unconfirmed =
+                    self.wake_guard.is_pending() && e.to_lowercase().contains("распознаван");
+                match error_reason(&e) {
+                    Some(reason) if !unconfirmed => {
+                        self.announce(reason, None, AfterAnnouncement::Idle);
+                    }
+                    _ => self.enter_idle(),
                 }
             }
         }
@@ -1881,203 +1739,6 @@ impl App {
         }
     }
 
-    /// Объявление владеет голосовым трактом до завершения или отмены.
-    /// При замене сначала убираем старый звук, затем ставим новый сигнал.
-    fn announce(
-        &mut self,
-        text: impl Into<String>,
-        sound: Option<ChimeSound>,
-        after: AfterAnnouncement,
-    ) {
-        self.start_announcement(Some(text.into()), sound, after, None);
-    }
-
-    fn start_announcement(
-        &mut self,
-        text: Option<String>,
-        sound: Option<ChimeSound>,
-        after: AfterAnnouncement,
-        alert: Option<UiAlert>,
-    ) {
-        self.stop_announcement();
-        if self.task.is_some() {
-            self.abort_turn();
-            self.playback.stop();
-        }
-        self.enter_processing();
-        self.duck_for_listening();
-        if alert.is_some() {
-            let _ = self.ui.send(UiEvent::Alert(alert));
-        }
-        if let Some(sound) = sound {
-            let percent = if sound == ChimeSound::Alarm {
-                self.turn.night.alarm_percent
-            } else {
-                100
-            };
-            if let Err(e) = self.chime.play_scaled(sound, percent) {
-                tracing::warn!("сигнал объявления: {e}");
-            }
-        }
-        self.generation = self.generation.wrapping_add(1);
-        let mut ctx = self.turn.clone();
-        ctx.playback = self.playback.for_current_generation();
-        ctx.speech_started = Some((self.generation, self.speech_tx.clone()));
-        let timeout = if alert.is_some() {
-            Duration::from_secs(10)
-        } else {
-            Duration::from_millis(self.dialog.response_timeout_ms)
-        };
-        let task = tokio::spawn(async move {
-            tokio::time::timeout(timeout, async {
-                let play = async {
-                    if let Some(text) = text {
-                        if sound.is_some() {
-                            ctx.playback.wait_idle().await?;
-                        }
-                        speak_text(&ctx, &text).await
-                    } else {
-                        ctx.playback.wait_idle().await
-                    }
-                };
-                if alert.is_some() {
-                    let (result, ()) =
-                        tokio::join!(play, tokio::time::sleep(Duration::from_secs(1)));
-                    result
-                } else {
-                    play.await
-                }
-            })
-            .await
-            .context("превышено время объявления")?
-        });
-        self.announcement = Some(Announcement { task, after, alert });
-    }
-
-    fn enqueue_alarm(&mut self, alarm: AlarmFired) {
-        if !alarm.is_active()
-            || (self
-                .ringing_alarm
-                .as_ref()
-                .is_some_and(|ringing| ringing.id == alarm.id)
-                && self
-                    .announcement
-                    .as_ref()
-                    .is_some_and(|a| matches!(a.alert, Some(UiAlert::Alarm { .. }))))
-            || self
-                .pending_alerts
-                .iter()
-                .any(|a| matches!(a, Alert::Alarm(a) if a.id == alarm.id))
-        {
-            return;
-        }
-        self.pending_alerts.push_back(Alert::Alarm(alarm));
-    }
-
-    fn start_next_alert(&mut self) {
-        if self
-            .announcement
-            .as_ref()
-            .is_some_and(|a| a.alert.is_some())
-        {
-            return;
-        }
-        while let Some(alert) = self.pending_alerts.pop_front() {
-            let (text, sound, alert) = match alert {
-                Alert::Timer(timer) => {
-                    tracing::info!("сработал таймер {}", timer.id);
-                    let text = (!timer.label.is_empty() && timer.label != "таймер")
-                        .then(|| format!("Таймер «{}» сработал.", timer.label));
-                    (text, ChimeSound::Timer, UiAlert::Timer)
-                }
-                Alert::Alarm(alarm) => {
-                    if !alarm.is_active() {
-                        continue;
-                    }
-                    tracing::info!("звонит будильник {}", alarm.id);
-                    let display = UiAlert::Alarm {
-                        hour: alarm.hour,
-                        minute: alarm.minute,
-                    };
-                    self.ringing_alarm = Some(alarm);
-                    (None, ChimeSound::Alarm, display)
-                }
-            };
-            self.start_announcement(text, Some(sound), AfterAnnouncement::Idle, Some(alert));
-            break;
-        }
-    }
-
-    fn on_announcement_finished(
-        &mut self,
-        result: std::result::Result<Result<()>, tokio::task::JoinError>,
-    ) {
-        let Some(announcement) = self.announcement.take() else {
-            return;
-        };
-        if announcement.alert.is_some() {
-            let _ = self.ui.send(UiEvent::Alert(None));
-        }
-        if let Err(e) = result
-            .context("задача объявления")
-            .and_then(|result| result)
-        {
-            tracing::warn!("объявление: {e:#}");
-            self.playback.stop();
-            if !matches!(announcement.after, AfterAnnouncement::Idle) {
-                self.feedback(ChimeSound::Error, UiNotice::Error);
-            }
-            self.enter_idle();
-            return;
-        }
-        match announcement.after {
-            AfterAnnouncement::Idle => self.enter_idle(),
-            AfterAnnouncement::FollowUp => self.listen_after_answer(),
-            AfterAnnouncement::Retry => {
-                self.duck_for_listening();
-                self.enter_listening(true, false);
-            }
-        }
-    }
-
-    fn stop_announcement(&mut self) -> bool {
-        let Some(announcement) = self.announcement.take() else {
-            return false;
-        };
-        if announcement.alert.is_some() {
-            let _ = self.ui.send(UiEvent::Alert(None));
-        }
-        announcement.task.abort();
-        self.generation = self.generation.wrapping_add(1);
-        self.playback.stop();
-        true
-    }
-
-    fn stop_foreground_announcement(&mut self) -> bool {
-        let is_alarm = self
-            .announcement
-            .as_ref()
-            .is_some_and(|a| matches!(a.alert, Some(UiAlert::Alarm { .. })));
-        if is_alarm {
-            self.dismiss_ringing_alarm();
-        }
-        self.stop_announcement()
-    }
-
-    /// Отключает звонящий будильник, не дожидаясь, пока он доиграет.
-    fn dismiss_ringing_alarm(&mut self) {
-        if let Some(alarm) = self.ringing_alarm.take().filter(AlarmFired::is_active) {
-            alarm.silence();
-            let id = alarm.id;
-            self.pending_alerts
-                .retain(|a| !matches!(a, Alert::Alarm(a) if a.id == id));
-            let alarms = self.alarms.clone();
-            tokio::spawn(async move {
-                alarms.dismiss(id).await;
-            });
-        }
-    }
-
     fn abort_turn(&mut self) {
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(ControlResponse::err("запрос отменён"));
@@ -2089,273 +1750,8 @@ impl App {
         if let Some(t) = self.task.take() {
             t.abort();
         }
-    }
-
-    fn change_volume(&mut self, delta: i32) {
-        if let Err(e) = self.volume_requests.try_send(delta) {
-            tracing::warn!("очередь регулировки громкости: {e}");
-        }
-    }
-
-    /// Короткое подтверждение изменения громкости. Звук не ставится поверх
-    /// ответа или объявления: иначе тик доиграл бы уже после речи и сбивал
-    /// с толку. Тик звучит на каждом реальном шаге, включая кнопки и
-    /// быстрые голосовые команды.
-    fn volume_tick(&mut self, up: bool) {
-        if !self.dialog.state_chimes {
-            return;
-        }
-        if self.announcement.is_some() {
-            return;
-        }
-        if self.playback.is_playing() {
-            return;
-        }
-        let sound = if up {
-            ChimeSound::VolumeUp
-        } else {
-            ChimeSound::VolumeDown
-        };
-        self.play_feedback(sound);
-    }
-
-    fn on_command(&mut self, command: Command) {
-        tracing::info!("быстрая команда: {command:?}");
-        match command {
-            Command::Next | Command::Previous => {
-                if !self.youtube_playing() {
-                    if command == Command::Next {
-                        self.music_call(|m| m.next());
-                    } else {
-                        self.music_call(|m| m.previous());
-                    }
-                }
-            }
-            Command::Play => {
-                #[cfg(feature = "youtube")]
-                if let Some(yt) = &self.youtube {
-                    if yt.is_playing() {
-                        return;
-                    }
-                    if self.last_playback_video && yt.is_paused() {
-                        if let Err(e) = yt.resume_playback() {
-                            tracing::warn!("быстрая команда: YouTube: {e:#}");
-                        }
-                        self.update_media_display();
-                        return;
-                    }
-                }
-                let Some(music) = self.music.clone() else {
-                    tracing::debug!("быстрая команда: музыка не настроена");
-                    return;
-                };
-                tokio::spawn(async move {
-                    if let Err(e) = music.resume_checked().await {
-                        tracing::warn!("быстрая команда: музыка: {e:#}");
-                    }
-                });
-            }
-            Command::Stop => self.global_stop(),
-            Command::VolumeUp => self.change_volume(self.volume_step),
-            Command::VolumeDown => self.change_volume(-self.volume_step),
-        }
-    }
-
-    fn music_call<F>(&self, f: F)
-    where
-        F: FnOnce(&dyn MusicControl) -> petrovich_core::Result<()>,
-    {
-        let Some(music) = self.music.as_ref() else {
-            tracing::debug!("быстрая команда: музыка не настроена");
-            return;
-        };
-        if let Err(e) = f(music.as_ref()) {
-            tracing::warn!("быстрая команда: музыка: {e}");
-        }
-    }
-
-    /// Глобальная «пауза»/«стоп»/«хватит»: останавливает только то, что
-    /// сейчас на переднем плане, а не всё сразу.
-    fn global_stop(&mut self) {
-        // Объявление (таймер, будильник) не является ходом диалога, но
-        // звучит громче всего. Раньше «стоп» в этот момент не делал ничего.
-        if self.stop_foreground_announcement() {
-            tracing::info!("глобальная пауза: объявление");
-            if self.mode == Mode::Thinking {
-                self.abort_turn();
-            }
-            self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-            self.enter_idle();
-            return;
-        }
-        let youtube_playing = self.youtube_playing();
-        let music_playing = self
-            .music
-            .as_ref()
-            .map(|m| m.is_playing().unwrap_or(false))
-            .unwrap_or(false);
-        // Остаточная озвучка после завершённого хода: гасим её, даже если
-        // автомат уже вернулся в Idle.
-        if self.mode == Mode::Idle && self.playback.is_playing() {
-            tracing::info!("глобальная пауза: остаточная озвучка");
-            self.playback.stop();
-            self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-            return;
-        }
-        match stop_target(self.mode, youtube_playing || music_playing) {
-            StopTarget::Assistant => {
-                tracing::info!("глобальная пауза: ассистент");
-                self.abort_turn();
-                self.playback.stop();
-                self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                self.enter_idle();
-            }
-            StopTarget::Media => {
-                tracing::info!("глобальная пауза: музыка/видео");
-                let mut failed = false;
-                if music_playing {
-                    if let Some(music) = self.music.as_ref() {
-                        if let Err(e) = music.pause() {
-                            tracing::warn!("глобальная пауза: музыка: {e}");
-                            failed = true;
-                        }
-                    }
-                }
-                #[cfg(feature = "youtube")]
-                if youtube_playing {
-                    if let Some(yt) = &self.youtube {
-                        if let Err(e) = yt.pause_playback() {
-                            tracing::warn!("глобальная пауза: видео: {e:#}");
-                            failed = true;
-                        }
-                    }
-                }
-                if !failed {
-                    self.last_playback_video = youtube_playing;
-                    self.playback_displayed = false;
-                    let _ = self.ui.send(UiEvent::PlaybackStopped);
-                    self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                } else {
-                    self.feedback(ChimeSound::Error, UiNotice::Error);
-                }
-            }
-            StopTarget::None => self.dismiss_ringing_alarm(),
-        }
-    }
-
-    fn toggle_media_pause(&mut self) {
-        if self.media_playing() {
-            self.global_stop();
-            return;
-        }
-        #[cfg(feature = "youtube")]
-        if let Some(yt) = &self.youtube {
-            if self.last_playback_video && yt.is_paused() {
-                if let Err(e) = yt.resume_playback() {
-                    tracing::warn!("кнопка паузы: YouTube: {e:#}");
-                }
-                self.update_media_display();
-                return;
-            }
-        }
-        if let Some(music) = self.music.clone() {
-            tokio::spawn(async move {
-                if let Err(e) = music.resume_checked().await {
-                    tracing::warn!("кнопка паузы: музыка: {e:#}");
-                }
-            });
-        }
-    }
-
-    fn on_button(&mut self, ev: ButtonEvent) {
-        match ev {
-            // Короткое нажатие центральной кнопки: выключить звонящее оповещение /
-            // прервать ассистента / поставить или снять медиа с паузы.
-            ButtonEvent::ActionShort => {
-                let ringing = self.mode == Mode::Idle
-                    && self
-                        .ringing_alarm
-                        .as_ref()
-                        .is_some_and(AlarmFired::is_active);
-                if ringing {
-                    self.dismiss_ringing_alarm();
-                }
-                if self.stop_foreground_announcement() || ringing {
-                    self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                    self.enter_idle();
-                    return;
-                }
-                match self.mode {
-                    Mode::Idle => self.toggle_media_pause(),
-                    Mode::Listening => {
-                        self.playback.stop();
-                        self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                        self.enter_idle();
-                    }
-                    Mode::Thinking => {
-                        self.abort_turn();
-                        self.playback.stop();
-                        self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                        self.enter_idle();
-                    }
-                }
-            }
-            // Удержание центральной кнопки: вызов ассистента.
-            ButtonEvent::ActionLong => {
-                self.stop_foreground_announcement();
-                if self.mode == Mode::Thinking {
-                    self.abort_turn();
-                    self.playback.stop();
-                }
-                self.activate(false);
-            }
-            // Свайп влево по трём кнопкам: предыдущий трек.
-            ButtonEvent::SwipeLeft => {
-                tracing::info!("жест: свайп влево (предыдущий трек)");
-                if !self.youtube_playing() {
-                    self.music_call(|m| m.previous());
-                }
-            }
-            // Свайп вправо по трём кнопкам: следующий трек.
-            ButtonEvent::SwipeRight => {
-                tracing::info!("жест: свайп вправо (следующий трек)");
-                if !self.youtube_playing() {
-                    self.music_call(|m| m.next());
-                }
-            }
-            ButtonEvent::VolumeUp | ButtonEvent::VolumeDown => {
-                let delta = if matches!(ev, ButtonEvent::VolumeUp) {
-                    self.volume_step
-                } else {
-                    -self.volume_step
-                };
-                self.change_volume(delta);
-            }
-            ButtonEvent::Mute(m) => {
-                if self.muted == m {
-                    return;
-                }
-                self.muted = m;
-                self.detect_ctrl.set_muted(m);
-                let _ = self.ui.send(UiEvent::Muted(m));
-                if self
-                    .announcement
-                    .as_ref()
-                    .is_some_and(|a| a.alert.is_some())
-                {
-                    return;
-                }
-                self.stop_announcement();
-                self.abort_turn();
-                self.playback.stop();
-                if m {
-                    tracing::info!("микрофоны выключены аппаратно");
-                } else {
-                    tracing::info!("микрофоны включены");
-                }
-                self.enter_idle();
-            }
-        }
+        // Ход прерван: был ли запрос настоящим, уже не узнать.
+        self.wake_guard.abandon();
     }
 }
 
@@ -2388,127 +1784,6 @@ fn write_pid(path: &PathBuf) -> Result<()> {
     }
     std::fs::write(path, std::process::id().to_string())
         .with_context(|| format!("запись {}", path.display()))?;
-    Ok(())
-}
-
-/// Проверка конфигурации без запуска аудио и сети.
-pub fn check(loaded: &LoadedConfig) -> Result<()> {
-    let mut effective = loaded.config.clone();
-    load_settings(&mut effective)?;
-    crate::routines::Routines::open(effective.daemon.state_dir.join("routines.json"))?;
-    let cfg = &effective;
-    cfg.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let profile: &'static HardwareProfile = petrovich_core::profile::resolve(&cfg.hardware.model)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    println!("модель: {} ({})", profile.model_name, profile.codename);
-    if cfg.wakeword.enabled {
-        check_file(&cfg.wakeword.model, "модель активации")?;
-        if cfg.wakeword.model.extension().and_then(|e| e.to_str()) == Some("tflite") {
-            check_file(&cfg.wakeword.assets, "feature-backbone")?;
-            petrovich_wakeword::TfliteHead::load(&cfg.wakeword.model)
-                .map_err(|e| anyhow::anyhow!("модель активации: {e:#}"))?;
-            let assets = std::fs::read(&cfg.wakeword.assets)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", cfg.wakeword.assets.display()))?;
-            let tensors = petrovich_wakeword::tensors::read(&assets)
-                .map_err(|e| anyhow::anyhow!("backbone: {e:#}"))?;
-            if !tensors.contains_key("mel.filters") {
-                bail!("в backbone нет mel.filters");
-            }
-            println!(
-                "активация: openWakeWord «{}» ({})",
-                cfg.wakeword
-                    .model
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("wakeword"),
-                cfg.wakeword.model.display()
-            );
-        } else if petrovich_wakeword::micro::is_micro_manifest(&cfg.wakeword.model) {
-            let manifest = std::fs::read_to_string(&cfg.wakeword.model)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", cfg.wakeword.model.display()))?;
-            let v: serde_json::Value = serde_json::from_str(&manifest)
-                .map_err(|e| anyhow::anyhow!("манифест microWakeWord: {e}"))?;
-            let tflite = v
-                .get("model")
-                .and_then(|m| m.as_str())
-                .ok_or_else(|| anyhow::anyhow!("в манифесте нет model"))?;
-            let path = cfg
-                .wakeword
-                .model
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join(tflite);
-            check_file(&path, "TFLite-модель")?;
-            println!(
-                "активация: microWakeWord «{}» ({})",
-                v.get("wake_word").and_then(|w| w.as_str()).unwrap_or("?"),
-                cfg.wakeword.model.display()
-            );
-        } else {
-            check_file(&cfg.wakeword.assets, "feature-backbone")?;
-            petrovich_wakeword::WakeModel::load(&cfg.wakeword.model)
-                .map_err(|e| anyhow::anyhow!("модель активации: {e:#}"))?;
-            let assets = std::fs::read(&cfg.wakeword.assets)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", cfg.wakeword.assets.display()))?;
-            let tensors = petrovich_wakeword::tensors::read(&assets)
-                .map_err(|e| anyhow::anyhow!("backbone: {e:#}"))?;
-            if !tensors.contains_key("mel.filters") {
-                bail!("в backbone нет mel.filters");
-            }
-            println!("активация: {}", cfg.wakeword.model.display());
-        }
-    }
-    if cfg.memory.enabled {
-        let path = cfg.memory_path();
-        let memory = Memory::load(
-            &path,
-            cfg.memory.max_entries,
-            cfg.memory.max_chars,
-            cfg.memory.prompt_chars,
-        );
-        println!("память: {} фактов ({})", memory.len(), path.display());
-    } else {
-        println!("память: выключена");
-    }
-    println!(
-        "провайдеры: STT {:?}, LLM {}, TTS {:?}",
-        cfg.stt.provider, cfg.llm.model, cfg.tts.provider
-    );
-    for env in [
-        &cfg.stt.api_key_env,
-        &cfg.llm.api_key_env,
-        &cfg.tts.api_key_env,
-    ] {
-        if loaded.secrets.get(env).is_none() {
-            println!("секрет {env}: не задан (может быть не нужен локальному сервису)");
-        } else {
-            println!("секрет {env}: задан");
-        }
-    }
-    if cfg.audio.vqe != petrovich_core::config::VqeMode::Off {
-        match petrovich_audio::vqe::available() {
-            Ok(()) => println!("VQE прошивки: доступен"),
-            Err(e) => println!("VQE прошивки: недоступен ({e}); будет собственный DSP"),
-        }
-    }
-    if cfg.commands.enabled {
-        check_file(&cfg.commands.model, "модель быстрых команд")?;
-        CommandSpotter::open(&cfg.commands.model)
-            .map_err(|e| anyhow::anyhow!("быстрые команды: {e:#}"))?;
-        println!("быстрые команды: {}", cfg.commands.model.display());
-    }
-    println!("инструменты: {:?}", cfg.tools.enabled);
-    if cfg.tools.weather_latitude.is_some() && cfg.tools.weather_longitude.is_some() {
-        println!("погода: включена");
-    }
-    println!("конфигурация корректна: {}", loaded.path.display());
-    Ok(())
-}
-
-fn check_file(path: &std::path::Path, what: &str) -> Result<()> {
-    if !path.exists() {
-        bail!("{what} не найден: {}", path.display());
-    }
     Ok(())
 }
 
@@ -2605,6 +1880,12 @@ mod deadline_tests {
             ringing_alarm: None,
             last_answer: String::new(),
             last_timings: None,
+            wake_guard: WakeGuard::new(
+                &petrovich_core::config::WakewordConfig::default(),
+                Instant::now(),
+            ),
+            wake_levels: LevelWindow::new(16_000),
+            wake_base_threshold: 0.4,
         }
     }
 
@@ -2690,6 +1971,83 @@ mod deadline_tests {
         assert_eq!(app.mode, Mode::Listening);
         assert!(app.announcement.is_none());
         assert!(app.retry_available);
+    }
+
+    fn voice_wake(app: &mut App) {
+        app.dialog.wake_chime = false;
+        app.wake_guard.begin();
+        app.activate(true);
+        app.enter_processing();
+    }
+
+    fn outcome(app: &mut App, no_request: Option<NoRequest>, spoken: &str) {
+        app.on_turn(TurnEvent {
+            generation: app.generation,
+            result: Ok(TurnOutcome {
+                messages: Vec::new(),
+                spoken: spoken.into(),
+                control: None,
+                no_request,
+                keep_listening: false,
+                timings: TurnTimings::default(),
+            }),
+        });
+    }
+
+    #[tokio::test]
+    async fn unclear_speech_after_voice_wake_goes_quiet_and_raises_threshold() {
+        let mut app = test_app();
+        voice_wake(&mut app);
+        outcome(&mut app, Some(NoRequest::Unclear), "");
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(app.announcement.is_none(), "без голосового переспроса");
+        assert_eq!(app.wake_guard.stats().false_wakes, 1);
+        assert!(app.wake_threshold() > 0.45);
+    }
+
+    #[tokio::test]
+    async fn overheard_phrase_and_model_silence_stay_quiet() {
+        let mut app = test_app();
+        voice_wake(&mut app);
+        outcome(&mut app, Some(NoRequest::NotAddressed), "");
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(app.announcement.is_none());
+
+        voice_wake(&mut app);
+        outcome(&mut app, None, "");
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(app.announcement.is_none(), "без «Не получилось ответить»");
+    }
+
+    #[tokio::test]
+    async fn silence_after_voice_wake_counts_as_false_wake() {
+        let mut app = test_app();
+        app.dialog.wake_chime = false;
+        app.wake_guard.begin();
+        app.activate(false);
+        app.on_listen_timeout();
+        assert_eq!(app.mode, Mode::Idle);
+        assert_eq!(app.wake_guard.stats().false_wakes, 1);
+    }
+
+    #[tokio::test]
+    async fn genuine_request_clears_threshold_boost() {
+        let mut app = test_app();
+        voice_wake(&mut app);
+        outcome(&mut app, Some(NoRequest::Unclear), "");
+        voice_wake(&mut app);
+        outcome(&mut app, None, "Сейчас полдень.");
+        assert_eq!(app.wake_guard.stats().confirmed, 1);
+        assert!((app.wake_threshold() - 0.4).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn reprompt_after_voice_wake_is_opt_in() {
+        let mut app = test_app();
+        app.dialog.reprompt_unclear = true;
+        voice_wake(&mut app);
+        outcome(&mut app, Some(NoRequest::Unclear), "");
+        assert!(app.announcement.is_some());
     }
 
     #[tokio::test]

@@ -87,7 +87,7 @@ impl Web {
         allow_private: bool,
         search_proxy: &str,
     ) -> Result<Self> {
-        let build = |proxy: Option<&str>| -> Result<reqwest::Client> {
+        let build = |proxy: Option<&str>, public_only: bool| -> Result<reqwest::Client> {
             let mut b = reqwest::Client::builder()
                 .timeout(Duration::from_millis(timeout_ms))
                 .connect_timeout(Duration::from_secs(10))
@@ -101,13 +101,16 @@ impl Web {
                     )
                 })?);
             }
+            if public_only {
+                b = b.dns_resolver(std::sync::Arc::new(PublicOnlyResolver));
+            }
             b.build().context("HTTP-клиент web")
         };
-        let client = build(None)?;
+        let client = build(None, !allow_private)?;
         let search_client = if search_proxy.trim().is_empty() {
-            build(None)?
+            build(None, false)?
         } else {
-            build(Some(search_proxy.trim()))?
+            build(Some(search_proxy.trim()), false)?
         };
         Ok(Self {
             client,
@@ -296,19 +299,55 @@ fn is_private_name(host: &str) -> bool {
 pub fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
                 || v4.is_documentation()
+                || v4.is_multicast()
+                // 0.0.0.0/8: «этот хост», в Linux ведёт на локальные сервисы.
+                || a == 0
+                // 100.64.0.0/10: CGNAT и адреса Tailscale.
+                || (a == 100 && (64..128).contains(&b))
+                // 198.18.0.0/15: стенды; 240.0.0.0/4: зарезервировано.
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
         }
         IpAddr::V6(v6) => {
+            // ::ffff:192.168.1.1 — тот же частный IPv4 в записи IPv6.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_ip(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+                || v6.is_multicast()
         }
+    }
+}
+
+/// Разрешает имя и отказывает, если среди адресов есть частный. Этим же
+/// ответом пользуется подключение, поэтому подменить адрес между проверкой
+/// и запросом (DNS rebinding) нельзя.
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                return Err(format!("web: {host} не разрешается").into());
+            }
+            if addrs.iter().any(|a| is_private_ip(a.ip())) {
+                return Err(format!("web: {host} указывает на частный адрес").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -366,11 +405,30 @@ mod tests {
             "169.254.1.1",
             "::1",
             "fd00::1",
+            "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
+            "100.100.1.2",
+            "0.1.2.3",
+            "224.0.0.1",
+            "ff02::1",
         ] {
             assert!(is_private_ip(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.128.0.1",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
             assert!(!is_private_ip(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[tokio::test]
+    async fn resolver_refuses_private_answers() {
+        use reqwest::dns::Resolve;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(PublicOnlyResolver.resolve(name).await.is_err());
     }
 }
