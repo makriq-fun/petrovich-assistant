@@ -723,7 +723,8 @@ def space_needed_kb(artifact: Path, ctl: Path) -> int:
 
 
 # При нехватке места: работающий релиз остаётся для отката, старые релизы
-# удаляются, кэш озвучки очищается (демон синтезирует фразы заново).
+# удаляются, кэш озвучки очищается (демон синтезирует фразы заново), на
+# колонке остаётся только последний backup (все архивы уже скачаны на ПК).
 # На Станции Мини 2 под /data меньше 90 МБ, и кэш в 8 МБ съедал весь запас.
 FREE_SPACE_SCRIPT = r"""
 set -eu
@@ -741,6 +742,12 @@ if [ -d "$D/state/tts_cache" ] && [ -n "$(ls -A "$D/state/tts_cache")" ]; then
   rm -f "$D"/state/tts_cache/*
   echo "место: очищен кэш озвучки"
 fi
+n=0
+for old in $(ls -1t "$D"/backups/*-*.tar.gz 2>/dev/null | tail -n +2); do
+  rm -f "$old" "${old%.tar.gz}.json"
+  n=$((n + 1))
+done
+[ "$n" -eq 0 ] || echo "место: удалены старые backup на колонке ($n), копии есть на ПК"
 """
 
 # TFLite C API не входит в релиз (бинарь прошивки/лицензия), но нужен рядом
@@ -937,25 +944,33 @@ cp -f "$D/current/supervise.sh" "$D/supervise.sh" 2>/dev/null || true
     return 2
 
 
+# Каждый backup сразу скачивается на ПК и сверяется по SHA256, так что на
+# колонке достаточно последнего: /data там общий и маленький (~87 МБ).
+DEVICE_BACKUPS_KEEP = 1
+
+PRUNE_SCRIPT = r"""
+set -eu
+D=__ROOT__
+[ -x "$D/current/petrovichd" ] || exit 1
+cur=$(basename "$(readlink -f "$D/current" 2>/dev/null || echo none)")
+[ -n "$cur" ] && [ -x "$D/releases/$cur/petrovichd" ] || exit 1
+ls -1dt "$D"/releases/*/ 2>/dev/null | while read -r r; do
+  b=$(basename "$r")
+  [ "$b" = "$cur" ] || rm -rf "$D/releases/$b"
+done
+i=0
+ls -1t "$D"/backups/*-*.tar.gz 2>/dev/null | while read -r old; do
+  i=$((i + 1))
+  [ "$i" -le __KEEP__ ] && continue
+  rm -f "$old" "${old%.tar.gz}.json"
+done
+"""
+
+
 def prune(t: Transport) -> None:
-    """Оставляет только текущий релиз и три последних backup."""
+    """Оставляет текущий релиз и последний backup на колонке (все есть на ПК)."""
     t.script(
-        "set -eu\n"
-        "D=/data/petrovich\n"
-        '[ -x "$D/current/petrovichd" ] || exit 1\n'
-        "cur=$(basename \"$(readlink -f \"$D/current\" 2>/dev/null || echo none)\")\n"
-        '[ -n "$cur" ] && [ -x "$D/releases/$cur/petrovichd" ] || exit 1\n'
-        "ls -1dt \"$D\"/releases/*/ 2>/dev/null | while read -r r; do\n"
-        "  b=$(basename \"$r\")\n"
-        "  [ \"$b\" = \"$cur\" ] || rm -rf \"$D/releases/$b\"\n"
-        "done\n"
-        # Ручные backup раньше не чистились вовсе и могли занять всю флешку.
-        "i=0\n"
-        "ls -1t \"$D\"/backups/*-*.tar.gz 2>/dev/null | while read -r old; do\n"
-        "  i=$((i + 1))\n"
-        "  [ \"$i\" -le 3 ] && continue\n"
-        "  rm -f \"$old\" \"${old%.tar.gz}.json\"\n"
-        "done\n"
+        PRUNE_SCRIPT.replace("__ROOT__", DEVICE_ROOT).replace("__KEEP__", str(DEVICE_BACKUPS_KEEP))
     )
 
 

@@ -77,7 +77,19 @@ class Tests(unittest.TestCase):
         cache.mkdir(parents=True)
         (cache / "a.pcm").write_bytes(b"x")
         (d / "state" / "memory.json").write_text("{}")
+        backups = d / "backups"
+        (backups / "quasar-init").mkdir(parents=True)
+        (backups / "quasar-init" / "S99quasar.orig").write_text("#!/bin/sh\n")
+        for i, name in enumerate(
+            ("install-20261206T203257Z", "manual-20261210T100000Z", "install-20261213T195553Z")
+        ):
+            archive = backups / f"{name}.tar.gz"
+            archive.write_bytes(b"tgz")
+            ji.os.utime(archive, (1_800_000_000 + i * 60, 1_800_000_000 + i * 60))
         return d
+
+    def _backups(self, d: Path) -> list[str]:
+        return sorted(p.name for p in (d / "backups").iterdir())
 
     def test_free_space_keeps_current_release_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,6 +101,19 @@ class Tests(unittest.TestCase):
             self.assertEqual(list((d / "state/tts_cache").iterdir()), [])
             self.assertTrue((d / "state/memory.json").is_file())
             self.assertIn("кэш озвучки", out.stdout)
+            self.assertEqual(self._backups(d), ["install-20261213T195553Z.tar.gz", "quasar-init"])
+            self.assertIn("удалены старые backup на колонке (2)", out.stdout)
+
+    def test_prune_keeps_current_release_and_latest_device_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._fake_root(tmp)
+            script = ji.PRUNE_SCRIPT.replace("__ROOT__", str(d)).replace(
+                "__KEEP__", str(ji.DEVICE_BACKUPS_KEEP)
+            )
+            ji.subprocess.run(["sh", "-c", script], capture_output=True, check=True)
+            self.assertEqual(sorted(p.name for p in (d / "releases").iterdir()), ["0.3.20"])
+            self.assertEqual(self._backups(d), ["install-20261213T195553Z.tar.gz", "quasar-init"])
+            self.assertTrue((d / "backups/quasar-init/S99quasar.orig").is_file())
 
     def test_tflite_is_hard_linked_not_copied(self):
         with tempfile.TemporaryDirectory() as tmp:
