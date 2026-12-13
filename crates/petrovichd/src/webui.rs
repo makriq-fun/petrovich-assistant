@@ -5,17 +5,27 @@
 //! чистом `tokio::net::TcpListener` без сторонних HTTP-фреймворков.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use petrovich_core::config::WebUiConfig;
 use petrovich_core::Secrets;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::ipc::{ControlCommand, ControlRequest, ControlResponse};
 
 const MAX_HTTP_BYTES: usize = 64 * 1024;
+/// Одновременных соединений. Панель открывают с одного-двух телефонов;
+/// остальное — сканеры сети, которым незачем отнимать память колонки.
+const MAX_CONNECTIONS: usize = 16;
+/// Весь запрос (заголовки и тело) должен прийти за это время: медленный
+/// клиент не держит соединение и разрешение семафора бесконечно.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Короче токен легко перебрать по сети.
+const MIN_TOKEN_CHARS: usize = 16;
 
 pub struct WebUiGuard {
     task: tokio::task::JoinHandle<()>,
@@ -49,23 +59,72 @@ pub async fn start(
             cfg.token_env
         );
     }
+    if token
+        .as_deref()
+        .is_some_and(|t| t.chars().count() < MIN_TOKEN_CHARS)
+    {
+        tracing::warn!(
+            "Web UI: токен {} короче {MIN_TOKEN_CHARS} символов, его легко подобрать",
+            cfg.token_env
+        );
+    }
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("web_ui: bind {addr}"))?;
     tracing::info!("Web UI: http://{addr}/");
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let tx = tx.clone();
-            let token = token.clone();
-            tokio::spawn(async move {
-                let _ = handle_conn(stream, token.as_deref(), tx).await;
-            });
-        }
-    });
+    let task = tokio::spawn(serve(listener, token, tx));
     Ok(WebUiGuard { task })
+}
+
+async fn serve(listener: TcpListener, token: Option<String>, tx: mpsc::Sender<ControlRequest>) {
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                // Например, кончились дескрипторы. Панель не должна умирать
+                // навсегда из-за временной ошибки.
+                tracing::warn!("Web UI: accept: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            tracing::debug!("Web UI: слишком много соединений, закрываю новое");
+            continue;
+        };
+        let tx = tx.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            let _ = handle_conn(stream, token.as_deref(), tx).await;
+            drop(slot);
+        });
+    }
+}
+
+/// Сравнение токена за время, не зависящее от совпавшего префикса.
+fn token_matches(expected: &str, supplied: Option<&str>) -> bool {
+    let Some(supplied) = supplied else {
+        return false;
+    };
+    let (a, b) = (expected.as_bytes(), supplied.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    for (i, x) in a.iter().enumerate() {
+        diff |= usize::from(x ^ b.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+
+async fn read_some(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+) -> usize {
+    tokio::time::timeout_at(deadline, stream.read(buf))
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .unwrap_or(0)
 }
 
 async fn handle_conn(
@@ -75,12 +134,9 @@ async fn handle_conn(
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
     let header_end = loop {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut tmp))
-            .await
-            .ok()
-            .and_then(std::result::Result::ok)
-            .unwrap_or(0);
+        let n = read_some(&mut stream, &mut tmp, deadline).await;
         if n == 0 {
             return Ok(());
         }
@@ -100,7 +156,9 @@ async fn handle_conn(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
-    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    // Токен в адресе оседает в истории браузера и журналах прокси, поэтому
+    // принимается только в заголовке; строка запроса не нужна.
+    let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
 
     let mut json_body = false;
     let mut content_length = 0usize;
@@ -133,11 +191,7 @@ async fn handle_conn(
         return Ok(());
     }
     while buf.len() < header_end + content_length {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut tmp))
-            .await
-            .ok()
-            .and_then(std::result::Result::ok)
-            .unwrap_or(0);
+        let n = read_some(&mut stream, &mut tmp, deadline).await;
         if n == 0 {
             break;
         }
@@ -157,12 +211,7 @@ async fn handle_conn(
     }
 
     if let Some(secret) = expected_token {
-        let query_tok = query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix("token="))
-            .map(str::to_owned);
-        let supplied = auth_header.or(query_tok);
-        if supplied.as_deref() != Some(secret) {
+        if !token_matches(secret, auth_header.as_deref()) {
             write_response(
                 &mut stream,
                 401,
@@ -299,7 +348,7 @@ async fn write_response(
         _ => "Error",
     };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -309,3 +358,59 @@ async fn write_response(
 }
 
 const INDEX_HTML: &str = include_str!("panel.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_comparison() {
+        assert!(token_matches("секрет-токен", Some("секрет-токен")));
+        assert!(!token_matches("секрет-токен", Some("секрет-токе")));
+        assert!(!token_matches("секрет-токен", Some("секрет-токенX")));
+        assert!(!token_matches("секрет-токен", Some("")));
+        assert!(!token_matches("секрет-токен", None));
+    }
+
+    /// Поднимает панель на свободном порту и отвечает на команды демона.
+    async fn panel(token: &str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel::<ControlRequest>(4);
+        tokio::spawn(async move {
+            while let Some(req) = rx.recv().await {
+                let _ = req.reply.send(ControlResponse::ok_msg("ок"));
+            }
+        });
+        tokio::spawn(serve(listener, Some(token.to_owned()), tx));
+        addr
+    }
+
+    async fn request(addr: SocketAddr, raw: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn api_requires_token_in_header_not_in_url() {
+        let addr = panel("0123456789abcdef").await;
+        let by_query = request(
+            addr,
+            "GET /api/status?token=0123456789abcdef HTTP/1.1\r\nHost: x\r\n\r\n",
+        )
+        .await;
+        assert!(by_query.starts_with("HTTP/1.1 401"), "{by_query}");
+        let by_header = request(
+            addr,
+            "GET /api/status HTTP/1.1\r\nHost: x\r\nX-Token: 0123456789abcdef\r\n\r\n",
+        )
+        .await;
+        assert!(by_header.starts_with("HTTP/1.1 200"), "{by_header}");
+        assert!(by_header.contains("X-Frame-Options: DENY"));
+        let page = request(addr, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(page.starts_with("HTTP/1.1 200"));
+    }
+}
