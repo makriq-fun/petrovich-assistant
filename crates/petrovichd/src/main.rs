@@ -14,6 +14,7 @@ mod routines;
 mod spotify;
 mod tts_cache;
 mod turn;
+mod wake_guard;
 #[cfg(feature = "web-ui")]
 mod webui;
 #[cfg(feature = "youtube")]

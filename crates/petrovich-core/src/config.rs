@@ -674,6 +674,27 @@ pub struct WakewordConfig {
     /// Усиление PCM до детектора, как в проверенной конфигурации станции.
     #[serde(default = "default_wake_gain")]
     pub gain: u32,
+    /// Насколько (дБ) звук в момент срабатывания должен быть громче
+    /// шумовой полки. Произнесённое рядом «Петрович» заметно громче фона;
+    /// срабатывание на тихом гуле или далёком телевизоре — нет. 0 — без
+    /// проверки.
+    #[serde(default = "default_wake_min_snr_db")]
+    pub min_snr_db: f32,
+    /// Надбавка к порогу после каждой ложной активации (тишина или
+    /// неразборчивая речь после срабатывания, фраза не к ассистенту).
+    /// Ложные срабатывания идут сериями от одного источника, обычно
+    /// телевизора: после первого детектор становится строже. 0 — выключено.
+    #[serde(default = "default_wake_adaptive_step")]
+    pub adaptive_step: f32,
+    /// Предел суммарной надбавки к порогу.
+    #[serde(default = "default_wake_adaptive_max")]
+    pub adaptive_max: f32,
+    /// За сколько секунд надбавка линейно спадает до нуля.
+    #[serde(default = "default_wake_adaptive_decay_s")]
+    pub adaptive_decay_s: u64,
+    /// Надбавка к порогу в ночном режиме (`[night]`).
+    #[serde(default = "default_wake_night_boost")]
+    pub night_boost: f32,
 }
 
 impl Default for WakewordConfig {
@@ -686,6 +707,11 @@ impl Default for WakewordConfig {
             sensitivity: 0.0,
             refractory_ms: default_refractory_ms(),
             gain: default_wake_gain(),
+            min_snr_db: default_wake_min_snr_db(),
+            adaptive_step: default_wake_adaptive_step(),
+            adaptive_max: default_wake_adaptive_max(),
+            adaptive_decay_s: default_wake_adaptive_decay_s(),
+            night_boost: default_wake_night_boost(),
         }
     }
 }
@@ -701,6 +727,21 @@ fn default_refractory_ms() -> u64 {
 }
 fn default_wake_gain() -> u32 {
     2
+}
+fn default_wake_min_snr_db() -> f32 {
+    6.0
+}
+fn default_wake_adaptive_step() -> f32 {
+    0.1
+}
+fn default_wake_adaptive_max() -> f32 {
+    0.3
+}
+fn default_wake_adaptive_decay_s() -> u64 {
+    900
+}
+fn default_wake_night_boost() -> f32 {
+    0.1
 }
 
 /// Быстрые команды без слова активации: штатная command-модель прошивки.
@@ -905,6 +946,17 @@ pub struct DialogConfig {
     /// команды Петрович сразу возвращается в ожидание.
     #[serde(default)]
     pub follow_up_after_command: bool,
+    /// Переспрашивать голосом «Не расслышал», если после активации речь не
+    /// разобрана. По умолчанию выключено: чаще всего это ложное
+    /// срабатывание, и голосовой переспрос будит дом. Без него Петрович
+    /// тихо возвращается в ожидание.
+    #[serde(default)]
+    pub reprompt_unclear: bool,
+    /// Модель может молча пропустить фразу, обращённую не к ней (реплика из
+    /// телевизора, чужой разговор), услышанную после активации голосом или
+    /// в окне follow-up.
+    #[serde(default = "default_true")]
+    pub addressee_check: bool,
 }
 
 impl Default for DialogConfig {
@@ -923,6 +975,8 @@ impl Default for DialogConfig {
             max_tool_rounds: default_max_tool_rounds(),
             local_intents: true,
             follow_up_after_command: false,
+            reprompt_unclear: false,
+            addressee_check: true,
         }
     }
 }
@@ -1420,6 +1474,12 @@ pub struct ToolsConfig {
     /// Разрешить web_fetch к частным адресам и HTTP. Только для отладки.
     #[serde(default)]
     pub web_allow_private: bool,
+    /// После того как в ход попал текст из интернета (страница, поиск,
+    /// описание и комментарии YouTube), до конца хода запрещены действия с
+    /// последствиями: ПК, умный дом, Bluetooth, память и run_code. Так
+    /// инструкция, спрятанная на странице, не выключит компьютер.
+    #[serde(default = "default_true")]
+    pub guard_after_web: bool,
     /// Open-Meteo или совместимый endpoint. Пусто — инструмент погоды выключен.
     #[serde(default = "default_weather_url")]
     pub weather_url: String,
@@ -1607,6 +1667,7 @@ impl Default for ToolsConfig {
             search_proxy: String::new(),
             search_api_key_env: String::new(),
             web_allow_private: false,
+            guard_after_web: true,
             weather_url: default_weather_url(),
             weather_geocoding_url: default_weather_geocoding_url(),
             weather_latitude: None,
@@ -2113,6 +2174,20 @@ impl Config {
             }
             if !(-0.9..=0.9).contains(&self.wakeword.sensitivity) {
                 return invalid("wakeword.sensitivity должен быть -0.9..0.9".into());
+            }
+            if !(0.0..=30.0).contains(&self.wakeword.min_snr_db) {
+                return invalid("wakeword.min_snr_db должен быть 0..30".into());
+            }
+            if !(0.0..=0.5).contains(&self.wakeword.adaptive_step)
+                || !(0.0..=0.5).contains(&self.wakeword.adaptive_max)
+                || !(0.0..=0.5).contains(&self.wakeword.night_boost)
+            {
+                return invalid(
+                    "wakeword.adaptive_step, adaptive_max и night_boost должны быть 0..0.5".into(),
+                );
+            }
+            if self.wakeword.adaptive_step > 0.0 && self.wakeword.adaptive_decay_s < 10 {
+                return invalid("wakeword.adaptive_decay_s должен быть не меньше 10".into());
             }
         }
         if self.dialog.follow_up_ms < 500 {

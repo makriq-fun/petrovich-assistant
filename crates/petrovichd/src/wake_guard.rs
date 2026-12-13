@@ -1,0 +1,328 @@
+//! Защита от ложных срабатываний слова активации.
+//!
+//! Детектор иногда принимает за «Петрович» реплику из телевизора, чужой
+//! разговор или гул. Здесь три слоя защиты поверх порога модели.
+//!
+//! 1. **Уровень звука.** В момент срабатывания звук должен быть заметно
+//!    громче шумовой полки (`wakeword.min_snr_db`). Если слово произнесли
+//!    рядом, оно громче фона. Тихий гул и далёкий телевизор после усиления
+//!    `gain` выглядят для модели похоже, но по уровню не проходят.
+//! 2. **Адаптивный порог.** Каждая ложная активация (после неё тишина,
+//!    неразборчивая речь или фраза не к ассистенту) поднимает порог на
+//!    `adaptive_step`, не выше `adaptive_max`. Надбавка линейно спадает за
+//!    `adaptive_decay_s`. Ложные срабатывания идут сериями от одного
+//!    источника, поэтому после первого детектор становится строже.
+//!    Настоящий запрос сбрасывает надбавку.
+//! 3. **Ночной режим** добавляет к порогу `night_boost`.
+//!
+//! Тишину после ложной активации обеспечивает демон. Здесь хранится только
+//! признак того, что активация голосом ещё не подтверждена запросом.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use petrovich_core::config::WakewordConfig;
+use serde::Serialize;
+
+/// Порог не поднимается выше: уверенное «Петрович» у самой колонки должно
+/// проходить даже на пике надбавки.
+const THRESHOLD_CAP: f32 = 0.95;
+
+/// Пиковый уровень последних кадров перед срабатыванием.
+pub struct LevelWindow {
+    levels: VecDeque<(f32, usize)>,
+    samples: usize,
+    capacity: usize,
+}
+
+impl LevelWindow {
+    pub fn new(capacity_samples: usize) -> Self {
+        Self {
+            levels: VecDeque::new(),
+            samples: 0,
+            capacity: capacity_samples.max(1),
+        }
+    }
+
+    pub fn push(&mut self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.levels
+            .push_back((petrovich_audio::vad::dbfs(samples), samples.len()));
+        self.samples += samples.len();
+        while self.samples > self.capacity && self.levels.len() > 1 {
+            if let Some((_, n)) = self.levels.pop_front() {
+                self.samples -= n;
+            }
+        }
+    }
+
+    pub fn peak_db(&self) -> Option<f32> {
+        self.levels.iter().map(|(db, _)| *db).reduce(f32::max)
+    }
+
+    pub fn clear(&mut self) {
+        self.levels.clear();
+        self.samples = 0;
+    }
+}
+
+/// Почему активация признана ложной.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FalseWake {
+    /// После срабатывания никто не заговорил.
+    Silence,
+    /// Речь была, но STT ничего не разобрал.
+    Unclear,
+    /// Фраза разобрана, но обращена не к ассистенту.
+    NotAddressed,
+}
+
+impl FalseWake {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Silence => "тишина",
+            Self::Unclear => "неразборчиво",
+            Self::NotAddressed => "не к ассистенту",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WakeStats {
+    /// Срабатывания, прошедшие проверку уровня.
+    pub accepted: u64,
+    /// Срабатывания, отклонённые по уровню звука.
+    pub quiet_rejected: u64,
+    /// Активации, после которых запроса не было.
+    pub false_wakes: u64,
+    /// Активации, подтверждённые запросом.
+    pub confirmed: u64,
+}
+
+pub struct WakeGuard {
+    min_snr_db: f32,
+    step: f32,
+    max: f32,
+    decay: Duration,
+    night_boost: f32,
+    boost: f32,
+    boost_at: Instant,
+    pending: bool,
+    stats: WakeStats,
+}
+
+impl WakeGuard {
+    pub fn new(cfg: &WakewordConfig, now: Instant) -> Self {
+        let mut guard = Self {
+            min_snr_db: 0.0,
+            step: 0.0,
+            max: 0.0,
+            decay: Duration::from_secs(1),
+            night_boost: 0.0,
+            boost: 0.0,
+            boost_at: now,
+            pending: false,
+            stats: WakeStats::default(),
+        };
+        guard.update_config(cfg);
+        guard
+    }
+
+    pub fn update_config(&mut self, cfg: &WakewordConfig) {
+        self.min_snr_db = cfg.min_snr_db.max(0.0);
+        self.step = cfg.adaptive_step.max(0.0);
+        self.max = cfg.adaptive_max.max(0.0);
+        self.decay = Duration::from_secs(cfg.adaptive_decay_s.max(1));
+        self.night_boost = cfg.night_boost.max(0.0);
+        self.boost = self.boost.min(self.max);
+    }
+
+    /// Проверка уровня в момент срабатывания. `false` — срабатывание
+    /// отклонено: звук не громче фона и это не голос рядом с колонкой.
+    pub fn admit(&mut self, peak_db: Option<f32>, noise_db: f32) -> bool {
+        let ok = match peak_db {
+            Some(peak) if self.min_snr_db > 0.0 => peak >= noise_db + self.min_snr_db,
+            _ => true,
+        };
+        if ok {
+            self.stats.accepted += 1;
+        } else {
+            self.stats.quiet_rejected += 1;
+        }
+        ok
+    }
+
+    /// Активация голосом началась; итог станет известен после фразы.
+    pub fn begin(&mut self) {
+        self.pending = true;
+    }
+
+    /// Активация голосом ещё не подтверждена запросом.
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Человек действительно обратился к ассистенту: надбавка не нужна.
+    pub fn confirm(&mut self, now: Instant) {
+        if std::mem::take(&mut self.pending) {
+            self.stats.confirmed += 1;
+            if self.boost > 0.0 {
+                tracing::info!("активация подтверждена: надбавка к порогу снята");
+            }
+            self.boost = 0.0;
+            self.boost_at = now;
+        }
+    }
+
+    /// Активация оказалась ложной. Возвращает `true`, если она была
+    /// голосовой и ещё не подтверждённой.
+    pub fn reject(&mut self, why: FalseWake, now: Instant) -> bool {
+        if !std::mem::take(&mut self.pending) {
+            return false;
+        }
+        self.stats.false_wakes += 1;
+        if self.step > 0.0 {
+            self.boost = (self.boost_now(now) + self.step).min(self.max);
+            self.boost_at = now;
+        }
+        tracing::info!(
+            "ложная активация ({}): надбавка к порогу {:.2}",
+            why.label(),
+            self.boost
+        );
+        true
+    }
+
+    /// Итог неизвестен (ошибка, кнопка, отмена): ничего не учитываем.
+    pub fn abandon(&mut self) {
+        self.pending = false;
+    }
+
+    pub fn boost_now(&self, now: Instant) -> f32 {
+        if self.boost <= 0.0 {
+            return 0.0;
+        }
+        let elapsed = now.saturating_duration_since(self.boost_at).as_secs_f32();
+        let left = 1.0 - elapsed / self.decay.as_secs_f32();
+        (self.boost * left).max(0.0)
+    }
+
+    /// Действующий порог детектора.
+    pub fn threshold(&self, base: f32, night: bool, now: Instant) -> f32 {
+        if base >= THRESHOLD_CAP {
+            return base;
+        }
+        let night = if night { self.night_boost } else { 0.0 };
+        (base + self.boost_now(now) + night).min(THRESHOLD_CAP)
+    }
+
+    pub fn stats(&self) -> &WakeStats {
+        &self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> WakewordConfig {
+        WakewordConfig {
+            min_snr_db: 6.0,
+            adaptive_step: 0.1,
+            adaptive_max: 0.3,
+            adaptive_decay_s: 100,
+            night_boost: 0.1,
+            ..WakewordConfig::default()
+        }
+    }
+
+    #[test]
+    fn quiet_trigger_is_rejected() {
+        let mut g = WakeGuard::new(&cfg(), Instant::now());
+        assert!(!g.admit(Some(-58.0), -60.0));
+        assert!(g.admit(Some(-40.0), -60.0));
+        assert_eq!(g.stats().quiet_rejected, 1);
+        assert_eq!(g.stats().accepted, 1);
+    }
+
+    #[test]
+    fn level_check_can_be_disabled() {
+        let mut c = cfg();
+        c.min_snr_db = 0.0;
+        let mut g = WakeGuard::new(&c, Instant::now());
+        assert!(g.admit(Some(-60.0), -60.0));
+        // Без замера уровня проверять нечего.
+        let mut g = WakeGuard::new(&cfg(), Instant::now());
+        assert!(g.admit(None, -60.0));
+    }
+
+    #[test]
+    fn false_wakes_raise_threshold_up_to_cap_and_decay() {
+        let t0 = Instant::now();
+        let mut g = WakeGuard::new(&cfg(), t0);
+        for _ in 0..5 {
+            g.begin();
+            assert!(g.reject(FalseWake::Silence, t0));
+        }
+        assert!((g.threshold(0.4, false, t0) - 0.7).abs() < 1e-4);
+        let half = t0 + Duration::from_secs(50);
+        assert!((g.threshold(0.4, false, half) - 0.55).abs() < 1e-3);
+        let gone = t0 + Duration::from_secs(100);
+        assert!((g.threshold(0.4, false, gone) - 0.4).abs() < 1e-4);
+        assert_eq!(g.stats().false_wakes, 5);
+    }
+
+    #[test]
+    fn genuine_request_clears_boost() {
+        let t0 = Instant::now();
+        let mut g = WakeGuard::new(&cfg(), t0);
+        g.begin();
+        g.reject(FalseWake::Unclear, t0);
+        g.begin();
+        g.confirm(t0);
+        assert!((g.threshold(0.4, false, t0) - 0.4).abs() < 1e-4);
+        assert_eq!(g.stats().confirmed, 1);
+    }
+
+    #[test]
+    fn only_pending_voice_activation_is_counted() {
+        let t0 = Instant::now();
+        let mut g = WakeGuard::new(&cfg(), t0);
+        // Кнопка и follow-up не начинают проверку.
+        assert!(!g.reject(FalseWake::Silence, t0));
+        g.begin();
+        g.abandon();
+        assert!(!g.reject(FalseWake::Silence, t0));
+        assert_eq!(g.stats().false_wakes, 0);
+        assert!((g.threshold(0.4, false, t0) - 0.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn night_and_cap() {
+        let t0 = Instant::now();
+        let mut g = WakeGuard::new(&cfg(), t0);
+        assert!((g.threshold(0.4, true, t0) - 0.5).abs() < 1e-4);
+        for _ in 0..3 {
+            g.begin();
+            g.reject(FalseWake::NotAddressed, t0);
+        }
+        assert!((g.threshold(0.7, true, t0) - THRESHOLD_CAP).abs() < 1e-4);
+        // Порог выше предела не трогаем.
+        assert!((g.threshold(0.97, true, t0) - 0.97).abs() < 1e-4);
+    }
+
+    #[test]
+    fn level_window_keeps_recent_peak() {
+        let mut w = LevelWindow::new(1_600);
+        w.push(&vec![10_000i16; 800]);
+        let loud = w.peak_db().unwrap();
+        w.push(&vec![10i16; 800]);
+        assert!((w.peak_db().unwrap() - loud).abs() < 1e-3);
+        w.push(&vec![10i16; 800]);
+        assert!(w.peak_db().unwrap() < loud - 40.0);
+        w.clear();
+        assert!(w.peak_db().is_none());
+    }
+}

@@ -39,8 +39,10 @@ use crate::netbridge::HttpConnectBridge;
 #[cfg(feature = "spotify")]
 use crate::spotify::start_resilient;
 use crate::turn::{
-    run_text_turn, run_turn, speak_text, NoRequest, TurnContext, TurnOutcome, TurnTimings,
+    run_text_turn, run_turn, speak_text, NoRequest, TurnContext, TurnOrigin, TurnOutcome,
+    TurnTimings,
 };
+use crate::wake_guard::{FalseWake, LevelWindow, WakeGuard};
 #[cfg(feature = "youtube")]
 use crate::youtube::YouTubePlayer;
 
@@ -243,6 +245,12 @@ struct App {
     last_answer: String,
     /// Тайминги последнего хода диалога (для `petrovichctl live` и Web UI).
     last_timings: Option<TurnTimings>,
+    /// Защита от ложных срабатываний: проверка уровня и адаптивный порог.
+    wake_guard: WakeGuard,
+    /// Уровень звука перед срабатыванием, для проверки `min_snr_db`.
+    wake_levels: LevelWindow,
+    /// Порог из конфигурации и настроек, без надбавок `wake_guard`.
+    wake_base_threshold: f32,
 }
 
 pub async fn run(loaded: LoadedConfig) -> Result<()> {
@@ -631,6 +639,9 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         local_intents: cfg.dialog.local_intents,
         follow_up_after_command: cfg.dialog.follow_up_after_command,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        origin: TurnOrigin::Direct,
+        addressee_check: cfg.dialog.addressee_check,
+        guard_after_web: cfg.tools.guard_after_web,
     };
     let mut vad = petrovich_audio::vad::Vad::new(
         cfg.audio.sample_rate,
@@ -709,6 +720,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     let (speech_tx, mut speech_rx) = mpsc::unbounded_channel();
     let (volume_requests, mut volume_results) = volume_worker(volume);
     let heartbeat = heartbeat_path(&cfg.daemon.pid_file);
+    let initial_wake_threshold = settings.threshold;
     let mut app = App {
         initial_threshold: settings.threshold,
         settings,
@@ -759,9 +771,15 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         ringing_alarm: None,
         last_answer: String::new(),
         last_timings: None,
+        wake_guard: WakeGuard::new(&cfg.wakeword, Instant::now()),
+        // Срабатывание приходит в конце слова; секунды хватает, чтобы в
+        // окно попало всё «Петрович» целиком.
+        wake_levels: LevelWindow::new(cfg.audio.sample_rate as usize),
+        wake_base_threshold: initial_wake_threshold,
     };
     app.detect_ctrl.set_muted(app.muted);
     let _ = app.ui.send(UiEvent::Muted(app.muted));
+    app.apply_wake_threshold();
     app.enter_idle();
 
     let mut have_buttons = true;
@@ -1005,11 +1023,13 @@ impl App {
             .threshold
             .map(|v| (v + cfg.wakeword.sensitivity).clamp(0.05, 0.999))
             .unwrap_or(self.initial_threshold);
-        self.detect_ctrl
-            .threshold
-            .store(threshold.to_bits(), std::sync::atomic::Ordering::Release);
+        self.wake_base_threshold = threshold;
+        self.wake_guard.update_config(&cfg.wakeword);
         self.settings = Settings::from_config(&cfg, threshold);
         self.turn.night = cfg.night.clone();
+        self.apply_wake_threshold();
+        self.turn.addressee_check = cfg.dialog.addressee_check;
+        self.turn.guard_after_web = cfg.tools.guard_after_web;
         self.turn.tts_cache = crate::tts_cache::TtsCache::with_disk(
             cfg.tts.cache_max_entries,
             cfg.tts_cache_dir(),
@@ -1084,6 +1104,11 @@ impl App {
                     "last_timings": self.last_timings,
                     "timings":self.timings,
                     "night":self.turn.night.active(),
+                    "wake": {
+                        "threshold_base": (self.wake_base_threshold * 100.0).round() / 100.0,
+                        "threshold": (self.wake_threshold() * 100.0).round() / 100.0,
+                        "stats": self.wake_guard.stats(),
+                    },
                 }))
             }
             ControlCommand::Say { text } => {
@@ -1325,7 +1350,42 @@ impl App {
             self.last_night = Some(night);
             let _ = self.ui.send(UiEvent::Night(night));
         }
+        self.apply_wake_threshold();
         self.update_media_display();
+    }
+
+    /// Действующий порог детектора: базовый, плюс надбавка после ложных
+    /// срабатываний (спадает со временем), плюс ночная надбавка.
+    fn wake_threshold(&self) -> f32 {
+        self.wake_guard.threshold(
+            self.wake_base_threshold,
+            self.turn.night.active(),
+            Instant::now(),
+        )
+    }
+
+    fn apply_wake_threshold(&self) {
+        self.detect_ctrl.threshold.store(
+            self.wake_threshold().to_bits(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// Активация голосом подтвердилась настоящим запросом.
+    fn wake_confirmed(&mut self) {
+        self.wake_guard.confirm(Instant::now());
+        self.apply_wake_threshold();
+    }
+
+    /// Активация оказалась ложной. Возвращает `true`, если это была
+    /// неподтверждённая активация голосом: тогда отвечать нельзя ничем.
+    fn wake_false(&mut self, why: FalseWake) -> bool {
+        let was_wake = self.wake_guard.reject(why, Instant::now());
+        if was_wake {
+            self.apply_wake_threshold();
+            tracing::info!("порог активации сейчас {:.2}", self.wake_threshold());
+        }
+        was_wake
     }
 
     fn update_media_display(&mut self) {
@@ -1373,6 +1433,9 @@ impl App {
         }
         self.release_music_duck();
         self.pre_roll.clear();
+        self.wake_levels.clear();
+        // Итог активации, если он не учтён раньше, уже не узнать.
+        self.wake_guard.abandon();
         self.detect_ctrl.request_wake_reset();
         self.follow_deadline = None;
         self.hard_deadline = None;
@@ -1459,7 +1522,10 @@ impl App {
             return;
         }
         tracing::info!("ожидание речи истекло");
-        if !self.follow_up && self.dialog.state_chimes {
+        // После срабатывания на голосовую активацию никто не заговорил:
+        // скорее всего, детектор ошибся. Уходим молча, без сигнала.
+        let false_wake = self.wake_false(FalseWake::Silence);
+        if !self.follow_up && !false_wake && self.dialog.state_chimes {
             self.play_feedback(ChimeSound::ListeningEnd);
         }
         self.enter_idle();
@@ -1610,8 +1676,29 @@ impl App {
                         self.vad.observe_background(&frame.samples);
                     }
                     self.remember_pre_roll(&frame.samples);
+                    self.wake_levels.push(&frame.samples);
                     if let Some(d) = item.wake_hit {
-                        tracing::info!("слово активации: score {:.4}", d.score);
+                        let peak = self.wake_levels.peak_db();
+                        let noise = self.vad.noise_db();
+                        if !self.wake_guard.admit(peak, noise) {
+                            tracing::info!(
+                                "слово активации отклонено: score {:.4}, уровень {:.1} dBFS \
+                                 при шуме {noise:.1} dBFS",
+                                d.score,
+                                peak.unwrap_or(-120.0)
+                            );
+                            continue;
+                        }
+                        tracing::info!(
+                            "слово активации: score {:.4}, уровень {:.1} dBFS при шуме \
+                             {noise:.1} dBFS, порог {:.2}",
+                            d.score,
+                            peak.unwrap_or(-120.0),
+                            self.wake_threshold()
+                        );
+                        // До activate: фраза из пре-ролла может сразу уйти в
+                        // STT, и ход должен знать, что активация не подтверждена.
+                        self.wake_guard.begin();
                         self.activate(true);
                     }
                 }
@@ -1707,6 +1794,11 @@ impl App {
             inject_shared(memory, &mut snapshot);
         }
         tracing::info!("ход диалога: STT → LLM → TTS");
+        let origin = match input {
+            RequestInput::Voice(_) if self.wake_guard.is_pending() => TurnOrigin::Wake,
+            RequestInput::Voice(_) if self.follow_up => TurnOrigin::FollowUp,
+            _ => TurnOrigin::Direct,
+        };
         self.enter_processing();
         if matches!(input, RequestInput::Voice(_)) {
             self.feedback(ChimeSound::Heard, UiNotice::Heard);
@@ -1715,6 +1807,7 @@ impl App {
         let generation = self.generation;
         self.turn.cancelled = Arc::default();
         let mut ctx = self.turn.clone();
+        ctx.origin = origin;
         ctx.playback = self.playback.for_current_generation();
         ctx.tools = ctx
             .tools
@@ -1770,14 +1863,31 @@ impl App {
                 }
                 self.timings.push_back(outcome.timings.clone());
                 if outcome.no_request == Some(NoRequest::WakeOnly) {
+                    // STT услышал имя: человек действительно позвал.
+                    self.wake_confirmed();
                     self.enter_listening(self.follow_up, false);
+                    return;
+                }
+                if outcome.no_request == Some(NoRequest::NotAddressed) {
+                    // Реплика из телевизора или чужого разговора: молча
+                    // возвращаемся в ожидание.
+                    self.wake_false(FalseWake::NotAddressed);
+                    self.enter_idle();
                     return;
                 }
                 if outcome.no_request == Some(NoRequest::Unclear) {
                     // В пассивном окне follow-up шум или тишина означают, что
                     // человек закончил разговор: тихо выходим в Idle, а НЕ
-                    // переспрашиваем «Не расслышал» из ниоткуда.
-                    if !self.follow_up && std::mem::take(&mut self.retry_available) {
+                    // переспрашиваем «Не расслышал» из ниоткуда. После
+                    // активации голосом неразборчивая речь — чаще всего ложное
+                    // срабатывание, и голосовой переспрос будит дом; он только
+                    // по `dialog.reprompt_unclear`. После кнопки человек точно
+                    // рядом, переспросить можно.
+                    let false_wake = self.wake_false(FalseWake::Unclear);
+                    if !self.follow_up
+                        && (!false_wake || self.dialog.reprompt_unclear)
+                        && std::mem::take(&mut self.retry_available)
+                    {
                         self.announce(
                             "Не расслышал. Повтори, пожалуйста.",
                             None,
@@ -1787,6 +1897,9 @@ impl App {
                         self.enter_idle();
                     }
                     return;
+                }
+                if outcome.control.is_some() || !outcome.spoken.is_empty() {
+                    self.wake_confirmed();
                 }
                 tracing::debug!("ответ: {}", outcome.spoken);
                 if outcome.control.is_none() && !outcome.spoken.is_empty() {
@@ -1800,7 +1913,9 @@ impl App {
                     self.last_answer = outcome.spoken.clone();
                 }
                 if outcome.spoken.is_empty() && outcome.control.is_none() {
-                    if self.follow_up {
+                    // Модель промолчала. После неподтверждённой активации
+                    // голосом это не повод говорить «не получилось».
+                    if self.follow_up || self.wake_guard.is_pending() {
                         self.enter_idle();
                     } else {
                         self.announce(
@@ -1857,10 +1972,15 @@ impl App {
                 tracing::warn!("ход диалога: {e}");
                 self.playback.stop();
                 self.feedback(ChimeSound::Error, UiNotice::Error);
-                if let Some(reason) = error_reason(&e) {
-                    self.announce(reason, None, AfterAnnouncement::Idle);
-                } else {
-                    self.enter_idle();
+                // Распознавание упало до того, как стало ясно, звал ли кто-то
+                // Петровича: после активации голосом хватит сигнала ошибки.
+                let unconfirmed =
+                    self.wake_guard.is_pending() && e.to_lowercase().contains("распознаван");
+                match error_reason(&e) {
+                    Some(reason) if !unconfirmed => {
+                        self.announce(reason, None, AfterAnnouncement::Idle);
+                    }
+                    _ => self.enter_idle(),
                 }
             }
         }
@@ -2089,6 +2209,8 @@ impl App {
         if let Some(t) = self.task.take() {
             t.abort();
         }
+        // Ход прерван: был ли запрос настоящим, уже не узнать.
+        self.wake_guard.abandon();
     }
 
     fn change_volume(&mut self, delta: i32) {
@@ -2605,6 +2727,12 @@ mod deadline_tests {
             ringing_alarm: None,
             last_answer: String::new(),
             last_timings: None,
+            wake_guard: WakeGuard::new(
+                &petrovich_core::config::WakewordConfig::default(),
+                Instant::now(),
+            ),
+            wake_levels: LevelWindow::new(16_000),
+            wake_base_threshold: 0.4,
         }
     }
 
@@ -2690,6 +2818,83 @@ mod deadline_tests {
         assert_eq!(app.mode, Mode::Listening);
         assert!(app.announcement.is_none());
         assert!(app.retry_available);
+    }
+
+    fn voice_wake(app: &mut App) {
+        app.dialog.wake_chime = false;
+        app.wake_guard.begin();
+        app.activate(true);
+        app.enter_processing();
+    }
+
+    fn outcome(app: &mut App, no_request: Option<NoRequest>, spoken: &str) {
+        app.on_turn(TurnEvent {
+            generation: app.generation,
+            result: Ok(TurnOutcome {
+                messages: Vec::new(),
+                spoken: spoken.into(),
+                control: None,
+                no_request,
+                keep_listening: false,
+                timings: TurnTimings::default(),
+            }),
+        });
+    }
+
+    #[tokio::test]
+    async fn unclear_speech_after_voice_wake_goes_quiet_and_raises_threshold() {
+        let mut app = test_app();
+        voice_wake(&mut app);
+        outcome(&mut app, Some(NoRequest::Unclear), "");
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(app.announcement.is_none(), "без голосового переспроса");
+        assert_eq!(app.wake_guard.stats().false_wakes, 1);
+        assert!(app.wake_threshold() > 0.45);
+    }
+
+    #[tokio::test]
+    async fn overheard_phrase_and_model_silence_stay_quiet() {
+        let mut app = test_app();
+        voice_wake(&mut app);
+        outcome(&mut app, Some(NoRequest::NotAddressed), "");
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(app.announcement.is_none());
+
+        voice_wake(&mut app);
+        outcome(&mut app, None, "");
+        assert_eq!(app.mode, Mode::Idle);
+        assert!(app.announcement.is_none(), "без «Не получилось ответить»");
+    }
+
+    #[tokio::test]
+    async fn silence_after_voice_wake_counts_as_false_wake() {
+        let mut app = test_app();
+        app.dialog.wake_chime = false;
+        app.wake_guard.begin();
+        app.activate(false);
+        app.on_listen_timeout();
+        assert_eq!(app.mode, Mode::Idle);
+        assert_eq!(app.wake_guard.stats().false_wakes, 1);
+    }
+
+    #[tokio::test]
+    async fn genuine_request_clears_threshold_boost() {
+        let mut app = test_app();
+        voice_wake(&mut app);
+        outcome(&mut app, Some(NoRequest::Unclear), "");
+        voice_wake(&mut app);
+        outcome(&mut app, None, "Сейчас полдень.");
+        assert_eq!(app.wake_guard.stats().confirmed, 1);
+        assert!((app.wake_threshold() - 0.4).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn reprompt_after_voice_wake_is_opt_in() {
+        let mut app = test_app();
+        app.dialog.reprompt_unclear = true;
+        voice_wake(&mut app);
+        outcome(&mut app, Some(NoRequest::Unclear), "");
+        assert!(app.announcement.is_some());
     }
 
     #[tokio::test]
