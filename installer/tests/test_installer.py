@@ -64,6 +64,65 @@ class Tests(unittest.TestCase):
             self.assertTrue((d / "release-0.3.19-abc").is_dir())
             self.assertEqual(ji.prune_host_backups(d, 0), [])
 
+    def _fake_root(self, tmp: str) -> Path:
+        d = Path(tmp) / "petrovich"
+        for rel in ("0.3.20", "0.3.19"):
+            r = d / "releases" / rel
+            r.mkdir(parents=True)
+            (r / "petrovichd").write_bytes(b"bin")
+            (r / "petrovichd").chmod(0o755)
+            (r / "libtensorflowlite_c.so").write_bytes(b"tflite")
+        (d / "current").symlink_to("releases/0.3.20")
+        cache = d / "state" / "tts_cache"
+        cache.mkdir(parents=True)
+        (cache / "a.pcm").write_bytes(b"x")
+        (d / "state" / "memory.json").write_text("{}")
+        return d
+
+    def test_free_space_keeps_current_release_and_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._fake_root(tmp)
+            script = ji.FREE_SPACE_SCRIPT.replace("__ROOT__", str(d))
+            out = ji.subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)
+            self.assertTrue((d / "releases/0.3.20/petrovichd").is_file())
+            self.assertFalse((d / "releases/0.3.19").exists())
+            self.assertEqual(list((d / "state/tts_cache").iterdir()), [])
+            self.assertTrue((d / "state/memory.json").is_file())
+            self.assertIn("кэш озвучки", out.stdout)
+
+    def test_tflite_is_hard_linked_not_copied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._fake_root(tmp)
+            new = d / "releases" / "0.3.21"
+            new.mkdir()
+            script = (
+                ji.TFLITE_LINK_SCRIPT.replace("__ROOT__", str(d)).replace("__DST__", str(new))
+            )
+            ji.subprocess.run(["sh", "-c", script], check=True, capture_output=True)
+            old = d / "releases/0.3.20/libtensorflowlite_c.so"
+            self.assertEqual((new / "libtensorflowlite_c.so").stat().st_ino, old.stat().st_ino)
+
+    def test_unchanged_file_is_not_uploaded_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp, "oww.bin")
+            local.write_bytes(b"model")
+            t = Mock()
+            t.script.return_value.stdout = f"{ji.sha256(local)}  /x/oww.bin\n".encode()
+            ji.upload_file(t, local, "/x/oww.bin", skip_unchanged=True)
+            t.push.assert_not_called()
+            t.script.return_value.stdout = b""
+            ji.upload_file(t, local, "/x/oww.bin", skip_unchanged=True)
+            t.push.assert_called_once()
+
+    def test_space_reserve_fits_station_after_cleanup(self):
+        # Станция Мини 2, 13.12.2026: после очистки кэша озвучки df показал
+        # 21 684 КиБ свободных.
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, ctl = Path(tmp, "d"), Path(tmp, "c")
+            daemon.write_bytes(b"\0" * 11_993_420)
+            ctl.write_bytes(b"\0" * 4_980_348)
+            self.assertLessEqual(ji.space_needed_kb(daemon, ctl), 21_684)
+
     def test_parse_compatible(self):
         self.assertEqual(ji.parse_compatible("yandex,station-mini2\x00amlogic,axg"), "station-mini2")
         self.assertEqual(ji.parse_compatible("amlogic,axg"), "")

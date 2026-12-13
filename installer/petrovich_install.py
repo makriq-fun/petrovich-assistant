@@ -303,9 +303,26 @@ def upload_secret(t: Transport, local: Path, remote: str):
     )
 
 
+def remote_sha256(t: Transport, remote: str) -> str:
+    out = t.script(f"sha256sum {shlex.quote(remote)} 2>/dev/null || true", check=False)
+    parts = out.stdout.decode("utf-8", "replace").split()
+    return parts[0] if parts else ""
+
+
 def upload_file(
-    t: Transport, local: Path, remote: str, mode: str = "644", verify: bool = False
+    t: Transport,
+    local: Path,
+    remote: str,
+    mode: str = "644",
+    verify: bool = False,
+    skip_unchanged: bool = False,
 ):
+    # Модель и oww.bin обычно не меняются между выпусками. Повторная заливка
+    # держала бы рядом временную копию, а на заполненной колонке это
+    # мегабайты, которых не хватает.
+    if skip_unchanged and remote_sha256(t, remote) == sha256(local):
+        t.script(f"set -eu\nchmod {mode} {shlex.quote(remote)}\n")
+        return
     tmp = remote + ".tmp"
     t.push(local, tmp)
     check = ""
@@ -695,6 +712,54 @@ def verify_release(folder: Path) -> str:
         raise InstallError(f"неполная копия релиза {folder}: {e}") from e
 
 
+# Сверх самих бинарников на пике обновления нужны backup (~1,5 МБ) и запас
+# под журнал. libtensorflowlite_c.so связывается жёсткой ссылкой, а
+# неизменённые oww.bin и модель не заливаются заново.
+SPACE_RESERVE_KB = 4 * 1024
+
+
+def space_needed_kb(artifact: Path, ctl: Path) -> int:
+    return (artifact.stat().st_size + ctl.stat().st_size) // 1024 + SPACE_RESERVE_KB
+
+
+# При нехватке места: работающий релиз остаётся для отката, старые релизы
+# удаляются, кэш озвучки очищается (демон синтезирует фразы заново).
+# На Станции Мини 2 под /data меньше 90 МБ, и кэш в 8 МБ съедал весь запас.
+FREE_SPACE_SCRIPT = r"""
+set -eu
+D=__ROOT__
+cur=$(readlink -f "$D/current")
+[ -x "$cur/petrovichd" ] || exit 1
+for r in "$D"/releases/*; do
+  [ -d "$r" ] || continue
+  if [ "$(readlink -f "$r")" != "$cur" ]; then
+    rm -rf "$r"
+    echo "место: удалён старый релиз $(basename "$r")"
+  fi
+done
+if [ -d "$D/state/tts_cache" ] && [ -n "$(ls -A "$D/state/tts_cache")" ]; then
+  rm -f "$D"/state/tts_cache/*
+  echo "место: очищен кэш озвучки"
+fi
+"""
+
+# TFLite C API не входит в релиз (бинарь прошивки/лицензия), но нужен рядом
+# с petrovichd. Иначе загрузчик уходит на старый
+# /system/vendor/quasar/libs/libtflite.so и падает на модели OWW. Жёсткая
+# ссылка не занимает места и переживает удаление прежнего релиза; копия —
+# запасной путь, если ссылку создать нельзя.
+TFLITE_LINK_SCRIPT = r"""
+set -eu
+D=__ROOT__
+src=$(readlink -f "$D/current" 2>/dev/null || true)
+dst=__DST__/libtensorflowlite_c.so
+if [ ! -f "$dst" ] && [ -n "$src" ] && [ -f "$src/libtensorflowlite_c.so" ]; then
+  ln "$src/libtensorflowlite_c.so" "$dst" 2>/dev/null || cp -p "$src/libtensorflowlite_c.so" "$dst"
+  echo "TFLite: взят из $src"
+fi
+"""
+
+
 def deploy_release(t: Transport, artifact: Path, ctl: Path, version: str, dry: bool):
     version = validate_version(version)
     remote_dir = f"{DEVICE_ROOT}/releases/{version}"
@@ -718,19 +783,7 @@ def deploy_release(t: Transport, artifact: Path, ctl: Path, version: str, dry: b
         raise InstallError(
             f"артефакт не подтвердил версию {version}: {reported or 'нет вывода'}"
         )
-    # TFLite C API не входит в релиз (бинарь прошивки/лицензия), но нужен
-    # рядом с petrovichd. Иначе загрузчик уходит на старый
-    # /system/vendor/quasar/libs/libtflite.so и падает на модели OWW.
-    t.script(
-        f"set -eu\n"
-        f"D={DEVICE_ROOT}\n"
-        f"src=$(readlink -f \"$D/current\" 2>/dev/null || true)\n"
-        f"dst={remote_dir}/libtensorflowlite_c.so\n"
-        f"if [ ! -f \"$dst\" ] && [ -n \"$src\" ] && [ -f \"$src/libtensorflowlite_c.so\" ]; then\n"
-        f"  cp -p \"$src/libtensorflowlite_c.so\" \"$dst\"\n"
-        f"  echo \"TFLite: сохранён из $src\"\n"
-        f"fi\n"
-    )
+    t.script(TFLITE_LINK_SCRIPT.replace("__ROOT__", DEVICE_ROOT).replace("__DST__", remote_dir))
 
 
 def package_version() -> str:
@@ -758,20 +811,11 @@ def install(args) -> int:
     ctl = Path(args.petrovichctl) if args.petrovichctl else _default_binary("petrovichctl")
     if not artifact.is_file() or not ctl.is_file():
         raise InstallError("нет артефактов petrovichd/petrovichctl; соберите: scripts/build.sh")
-    # Новый релиз + временные копии при загрузке + backup.
-    need = (artifact.stat().st_size + ctl.stat().st_size) // 1024 + 8192
+    need = space_needed_kb(artifact, ctl)
     if info.data_free_kb and info.data_free_kb < need and info.installed and not args.dry_run:
-        # При нехватке места оставляем работающий релиз для отката.
-        t.script(
-            "set -eu\n"
-            f"D={DEVICE_ROOT}\n"
-            'cur=$(readlink -f "$D/current")\n'
-            '[ -x "$cur/petrovichd" ] || exit 1\n'
-            'for r in "$D"/releases/*; do\n'
-            '  [ -d "$r" ] || continue\n'
-            '  [ "$(readlink -f "$r")" = "$cur" ] || rm -rf "$r"\n'
-            'done\n'
-        )
+        out = t.script(FREE_SPACE_SCRIPT.replace("__ROOT__", DEVICE_ROOT))
+        for line in out.stdout.decode("utf-8", "replace").splitlines():
+            print(line)
         info = require_device(t, allow_unknown=args.allow_unknown_model)
     if info.data_free_kb and info.data_free_kb < need:
         raise InstallError(
@@ -811,7 +855,9 @@ cp -f "$D/current/supervise.sh" "$D/supervise.sh" 2>/dev/null || true
             f"{DEVICE_ROOT}/packaging/S99petrovich",
             "755",
         )
-        upload_file(t, ROOT / "assets/oww.bin", f"{DEVICE_ROOT}/assets/oww.bin", "644")
+        upload_file(
+            t, ROOT / "assets/oww.bin", f"{DEVICE_ROOT}/assets/oww.bin", "644", skip_unchanged=True
+        )
         if args.pc_ssh_bin:
             upload_file(
                 t, Path(args.pc_ssh_bin), f"{DEVICE_ROOT}/pc/dbclient", "755"
@@ -844,7 +890,7 @@ cp -f "$D/current/supervise.sh" "$D/supervise.sh" 2>/dev/null || true
             raise InstallError(f"нет модели активации: {local_model}")
         uploads = model_uploads(local_model)
         for src, dst in uploads:
-            upload_file(t, src, dst, "644")
+            upload_file(t, src, dst, "644", skip_unchanged=True)
         model_dest = next(dst for src, dst in uploads if src == local_model)
         print(f"модель активации: {local_model.name}")
         rewrite_config(t, args.dry_run, model_dest)
