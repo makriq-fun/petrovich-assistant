@@ -527,6 +527,9 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         cfg.hardware.volume_step,
     )
     .with_volume_chimes(cfg.dialog.state_chimes);
+    if let Err(e) = tools.reload_plugins(&cfg.plugins) {
+        tracing::warn!("{e:#}");
+    }
     #[cfg(feature = "youtube")]
     if let Some(yt) = &youtube {
         tools = tools.with_youtube(yt.clone());

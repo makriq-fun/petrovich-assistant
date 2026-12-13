@@ -45,6 +45,7 @@ pub enum ControlCommand {
         speak: bool,
     },
     Reload,
+    PluginsReload,
     MemoryList,
     EditFact {
         old: String,

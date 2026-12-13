@@ -235,6 +235,13 @@ chat-модель (например, Gemini через VoidAI), когда от�
 у провайдера нет. Для `command`-провайдеров — `command` (argv, без оболочки).
 Полные схемы и примеры — [providers.md](providers.md).
 
+## `[plugins]`
+
+Внешние инструменты выключены по умолчанию. В `dir` задаётся абсолютный путь
+(по умолчанию `/data/petrovich/plugins`), в `enabled` перечисляются имена
+доверенных плагинов. Применить изменения можно через `petrovichctl plugins reload`.
+[Пример, права файлов и протокол](plugins.md).
+
 ## `[tools]`
 
 | Ключ | По умолчанию | Смысл |
@@ -246,7 +253,7 @@ chat-модель (например, Gemini через VoidAI), когда от�
 | `search_proxy` | `""` | прокси только для Tavily; пусто — общий `[network] proxy` |
 | `search_api_key_env` | `""` | переменная secrets.env с ключом Tavily; пусто — `web_search` выключен |
 | `web_allow_private` | `false` | только отладка: частные адреса и HTTP |
-| `guard_after_web` | `true` | после текста из интернета до конца хода отклонять `computer`, `smart_home`, `bluetooth`, `remember`, `forget`, `run_code` |
+| `guard_after_web` | `true` | после веб-контента или ответа плагина до конца хода отклонять вызовы плагинов, `computer`, `smart_home`, `bluetooth`, `remember`, `forget`, `run_code` |
 | `weather_url` | `https://api.open-meteo.com/v1/forecast` | endpoint погоды |
 | `weather_geocoding_url` | `https://geocoding-api.open-meteo.com/v1/search` | геокодинг для города; пусто — только координаты |
 | `weather_latitude` | нет | широта |

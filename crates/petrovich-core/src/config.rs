@@ -42,6 +42,8 @@ pub struct Config {
     #[serde(default)]
     pub tools: ToolsConfig,
     #[serde(default)]
+    pub plugins: PluginsConfig,
+    #[serde(default)]
     pub modules: ModulesConfig,
     #[serde(default)]
     pub spotify: SpotifyConfig,
@@ -226,6 +228,23 @@ fn expand_secrets(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Разрешены только явно перечисленные внешние инструменты.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginsConfig {
+    pub dir: PathBuf,
+    pub enabled: Vec<String>,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            dir: "/data/petrovich/plugins".into(),
+            enabled: Vec::new(),
+        }
+    }
 }
 
 /// Необязательные подсистемы. Выключенный модуль не инициализируется и не
@@ -2244,6 +2263,19 @@ impl Config {
         if self.memory.prompt_chars < 100 || self.memory.prompt_chars > self.memory.max_chars {
             return invalid("memory.prompt_chars должен быть 100..max_chars".into());
         }
+        if !self.plugins.dir.is_absolute() {
+            return invalid("plugins.dir должен быть абсолютным путём".into());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        if self.plugins.enabled.len() > 32
+            || self
+                .plugins
+                .enabled
+                .iter()
+                .any(|name| name.is_empty() || !names.insert(name))
+        {
+            return invalid("plugins.enabled допускает до 32 непустых имён без повторений".into());
+        }
         if self.tools.enabled.iter().any(|t| t.trim().is_empty()) {
             return invalid("tools.enabled содержит пустое имя".into());
         }
@@ -2619,6 +2651,18 @@ mod tests {
         let again: Config = toml::from_str(&text).expect("roundtrip");
         assert_eq!(again.audio.sample_rate, cfg.audio.sample_rate);
         assert_eq!(again.tools.enabled, cfg.tools.enabled);
+    }
+
+    #[test]
+    fn plugins_are_opt_in_and_require_unique_names() {
+        let mut cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.plugins.enabled.is_empty());
+        cfg.plugins.enabled = vec!["hello".into(), "hello".into()];
+        assert!(cfg.validate().is_err());
+        cfg.plugins.enabled.pop();
+        assert!(cfg.validate().is_ok());
+        cfg.plugins.dir = "relative".into();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

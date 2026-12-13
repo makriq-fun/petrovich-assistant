@@ -227,7 +227,13 @@ async fn handle_conn(
         ("GET", "/api/history") => Ok(ControlCommand::History),
         ("GET", "/api/routines") => Ok(ControlCommand::Routines),
         ("GET", "/api/settings") => Ok(ControlCommand::Settings),
-        ("POST", "/api/control") => parse_body::<ControlCommand>(body),
+        ("POST", "/api/control") => parse_body::<ControlCommand>(body).and_then(|cmd| {
+            if matches!(cmd, ControlCommand::PluginsReload) {
+                Err("управление плагинами доступно только через локальный сокет".into())
+            } else {
+                Ok(cmd)
+            }
+        }),
         ("GET", "/api/status") => Ok(ControlCommand::Status),
         ("GET", "/api/memory") => Ok(ControlCommand::MemoryList),
         ("GET", "/api/timers") => Ok(ControlCommand::Timers),

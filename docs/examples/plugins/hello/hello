@@ -1,0 +1,8 @@
+#!/bin/sh
+# Демон уже проверил единственное поле и передаёт компактный JSON.
+IFS= read -r request || exit 1
+case "$request" in
+  '{"language":"ru"}') echo '{"success":true,"message":"Привет из плагина!"}' ;;
+  '{"language":"en"}') echo '{"success":true,"message":"Hello from the plugin!"}' ;;
+  *) echo '{"success":false,"message":"Неизвестный язык"}' ;;
+esac

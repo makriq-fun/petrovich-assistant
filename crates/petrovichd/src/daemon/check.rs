@@ -10,6 +10,10 @@ pub fn check(loaded: &LoadedConfig) -> Result<()> {
     crate::routines::Routines::open(effective.daemon.state_dir.join("routines.json"))?;
     let cfg = &effective;
     cfg.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (_, errors) = petrovich_tools::plugins::Plugins::load(&cfg.plugins);
+    if !errors.is_empty() {
+        bail!("плагины: {}", errors.join(", "));
+    }
     let profile: &'static HardwareProfile = petrovich_core::profile::resolve(&cfg.hardware.model)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("модель: {} ({})", profile.model_name, profile.codename);
