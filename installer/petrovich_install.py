@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -377,7 +378,40 @@ ls -l "$out"
 """
 
 
-def backup(t: Transport, host_dir: Path, label: str = "install") -> tuple[str, Path]:
+HOST_BACKUPS_KEEP = 10
+_BACKUP_NAME = re.compile(r"^[a-z]+-\d{8}T\d{6}Z$")
+
+
+def prune_host_backups(host_dir: Path, keep: int) -> list[Path]:
+    """Оставляет на ПК `keep` последних архивов backup, остальные удаляет.
+
+    Каждая установка сохраняет архив около 2 МБ, и без чистки каталог
+    разрастается до сотен файлов. Трогаем только архивы с именем
+    `<метка>-<UTC-время>.tar.gz` и их `.json`; чужие файлы и копии релизов
+    для отката остаются.
+    """
+    if keep <= 0 or not host_dir.is_dir():
+        return []
+    archives = sorted(
+        (p for p in host_dir.glob("*.tar.gz") if _BACKUP_NAME.match(p.name[: -len(".tar.gz")])),
+        key=lambda p: p.name.split("-", 1)[1],
+    )
+    removed = []
+    for old in archives[:-keep]:
+        for path in (old, old.with_name(old.name[: -len(".tar.gz")] + ".json")):
+            try:
+                path.unlink()
+                removed.append(path)
+            except FileNotFoundError:
+                pass
+    if removed:
+        print(f"удалены старые backup на ПК ({len(removed)} файлов), осталось архивов: {keep}")
+    return removed
+
+
+def backup(
+    t: Transport, host_dir: Path, label: str = "install", keep: int = HOST_BACKUPS_KEEP
+) -> tuple[str, Path]:
     name = f"{label}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     script = BACKUP_SCRIPT.replace("__NAME__", shlex.quote(name))
     out = t.script(script).stdout.decode("utf-8", "replace").strip().splitlines()
@@ -398,6 +432,7 @@ def backup(t: Transport, host_dir: Path, label: str = "install") -> tuple[str, P
         # В backup лежит secrets.env: права важнее удобства.
         print(f"предупреждение: не удалось ограничить права backup: {e}", file=sys.stderr)
     print(f"backup: {local} ({digest[:12]}…)")
+    prune_host_backups(host_dir, keep)
     return digest, local
 
 
@@ -760,7 +795,7 @@ cp -f "$D/current/supervise.sh" "$D/supervise.sh" 2>/dev/null || true
         if args.dry_run:
             print(f"[dry-run] backup в {host_dir}")
         else:
-            backup_digest, _ = backup(t, host_dir)
+            backup_digest, _ = backup(t, host_dir, keep=args.keep_backups)
             if info.current and not info.legacy and Path(info.current).name != version:
                 cache_release(t, host_dir, Path(info.current).name)
 
@@ -1100,7 +1135,7 @@ def make_backup(args) -> int:
         return 0
     host_dir = Path(args.backup_dir)
     host_dir.mkdir(parents=True, exist_ok=True)
-    backup(t, host_dir, "manual")
+    backup(t, host_dir, "manual", keep=args.keep_backups)
     return 0
 
 
@@ -1294,6 +1329,12 @@ def main(argv=None) -> int:
     p.add_argument("--ssh-config", help="путь к ssh config")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--backup-dir", default=str(ROOT / "backups"))
+    p.add_argument(
+        "--keep-backups",
+        type=int,
+        default=HOST_BACKUPS_KEEP,
+        help="сколько последних архивов backup хранить на ПК (0 — все)",
+    )
     p.add_argument("--timeout", type=int, default=15)
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("install", "upgrade"):

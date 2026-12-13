@@ -39,6 +39,31 @@ class Tests(unittest.TestCase):
                 ji.rollback(args)
         self.assertEqual(switch.call_args_list, [call(transport, "1"), call(transport, "2")])
 
+    def test_prune_host_backups_keeps_latest_and_foreign_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            names = [f"install-202611{day:02d}T080000Z" for day in range(1, 6)]
+            names.append("manual-20261210T080000Z")
+            for name in names:
+                (d / f"{name}.tar.gz").write_bytes(b"x")
+                (d / f"{name}.json").write_text("{}")
+            (d / "my-notes.tar.gz").write_bytes(b"x")
+            (d / "release-0.3.19-abc").mkdir()
+            ji.prune_host_backups(d, 3)
+            left = sorted(p.name for p in d.glob("*.tar.gz"))
+            self.assertEqual(
+                left,
+                [
+                    "install-20261104T080000Z.tar.gz",
+                    "install-20261105T080000Z.tar.gz",
+                    "manual-20261210T080000Z.tar.gz",
+                    "my-notes.tar.gz",
+                ],
+            )
+            self.assertFalse((d / "install-20261101T080000Z.json").exists())
+            self.assertTrue((d / "release-0.3.19-abc").is_dir())
+            self.assertEqual(ji.prune_host_backups(d, 0), [])
+
     def test_parse_compatible(self):
         self.assertEqual(ji.parse_compatible("yandex,station-mini2\x00amlogic,axg"), "station-mini2")
         self.assertEqual(ji.parse_compatible("amlogic,axg"), "")
