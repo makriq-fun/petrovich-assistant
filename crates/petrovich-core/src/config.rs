@@ -127,6 +127,22 @@ fn default_web_ui_token_env() -> String {
     "PETROVICH_WEB_TOKEN".into()
 }
 
+/// `"direct"` в поле прокси: соединяться напрямую, не наследуя общий прокси.
+pub fn is_direct_proxy(p: &str) -> bool {
+    p.trim().eq_ignore_ascii_case("direct")
+}
+
+/// Допустимое значение поля прокси: пусто, `"direct"` или SOCKS5/HTTP(S) URL.
+fn proxy_url_ok(p: &str) -> bool {
+    let p = p.trim();
+    p.is_empty()
+        || is_direct_proxy(p)
+        || p.starts_with("socks5h://")
+        || p.starts_with("socks5://")
+        || p.starts_with("http://")
+        || p.starts_with("https://")
+}
+
 /// Общие сетевые настройки. `proxy` — прокси по умолчанию для всех сетевых
 /// компонентов; явный proxy у провайдера или инструмента имеет приоритет.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -138,11 +154,18 @@ pub struct NetworkConfig {
 
 impl Config {
     /// Прокси компонента: явный, иначе общий `[network] proxy`.
+    /// `"direct"` у компонента означает «без прокси»:
+    /// тогда возвращается пустая строка.
     pub fn proxy_for<'a>(&'a self, specific: &'a str) -> &'a str {
-        if specific.trim().is_empty() {
+        let p = if specific.trim().is_empty() {
             self.network.proxy.trim()
         } else {
             specific.trim()
+        };
+        if is_direct_proxy(p) {
+            ""
+        } else {
+            p
         }
     }
 
@@ -2281,11 +2304,7 @@ impl Config {
         }
         if !self.tools.youtube_proxy.trim().is_empty() {
             let p = self.tools.youtube_proxy.trim();
-            if !(p.starts_with("socks5h://")
-                || p.starts_with("socks5://")
-                || p.starts_with("http://")
-                || p.starts_with("https://"))
-            {
+            if is_direct_proxy(p) || !proxy_url_ok(p) {
                 return invalid(
                     "tools.youtube_proxy должен начинаться с socks5h://, socks5://, http:// или https://"
                         .into(),
@@ -2349,13 +2368,9 @@ impl Config {
         }
         if !self.tools.smart_home.proxy.trim().is_empty() {
             let p = self.tools.smart_home.proxy.trim();
-            if !(p.starts_with("socks5h://")
-                || p.starts_with("socks5://")
-                || p.starts_with("http://")
-                || p.starts_with("https://"))
-            {
+            if !proxy_url_ok(p) {
                 return invalid(
-                    "tools.smart_home.proxy должен начинаться с socks5h://, socks5://, http:// или https://"
+                    "tools.smart_home.proxy должен начинаться с socks5h://, socks5://, http:// или https:// либо быть \"direct\""
                         .into(),
                 );
             }
@@ -2413,20 +2428,21 @@ impl Config {
         }
         for (name, proxy) in [
             ("network.proxy", &self.network.proxy),
+            ("spotify.proxy", &self.spotify.proxy),
+        ] {
+            if is_direct_proxy(proxy) || !proxy_url_ok(proxy) {
+                return invalid(format!("{name} должен быть адресом SOCKS5 или HTTP(S)"));
+            }
+        }
+        for (name, proxy) in [
             ("stt.proxy", &self.stt.proxy),
             ("llm.proxy", &self.llm.proxy),
             ("tts.proxy", &self.tts.proxy),
-            ("spotify.proxy", &self.spotify.proxy),
         ] {
             let p = proxy.trim();
-            if !p.is_empty()
-                && !(p.starts_with("socks5h://")
-                    || p.starts_with("socks5://")
-                    || p.starts_with("http://")
-                    || p.starts_with("https://"))
-            {
+            if !proxy_url_ok(p) {
                 return invalid(format!(
-                    "{name} должен начинаться с socks5h://, socks5://, http:// или https://"
+                    "{name} должен начинаться с socks5h://, socks5://, http:// или https:// либо быть \"direct\""
                 ));
             }
         }
@@ -2467,14 +2483,9 @@ impl Config {
                 }
             }
             let p = fb.proxy.trim();
-            if !p.is_empty()
-                && !(p.starts_with("socks5h://")
-                    || p.starts_with("socks5://")
-                    || p.starts_with("http://")
-                    || p.starts_with("https://"))
-            {
+            if !proxy_url_ok(p) {
                 return invalid(format!(
-                    "llm.fallbacks[{i}].proxy должен начинаться с socks5h://, socks5://, http:// или https://"
+                    "llm.fallbacks[{i}].proxy должен начинаться с socks5h://, socks5://, http:// или https:// либо быть \"direct\""
                 ));
             }
         }
@@ -2538,13 +2549,9 @@ impl Config {
         }
         if !self.tools.search_proxy.trim().is_empty() {
             let p = self.tools.search_proxy.trim();
-            if !(p.starts_with("socks5h://")
-                || p.starts_with("socks5://")
-                || p.starts_with("http://")
-                || p.starts_with("https://"))
-            {
+            if !proxy_url_ok(p) {
                 return invalid(
-                    "tools.search_proxy должен начинаться с socks5h://, socks5://, http:// или https://"
+                    "tools.search_proxy должен начинаться с socks5h://, socks5://, http:// или https:// либо быть \"direct\""
                         .into(),
                 );
             }
@@ -2691,6 +2698,22 @@ mod tests {
         assert_eq!(cfg.proxy_for(&cfg.stt.proxy), cfg.network.proxy);
         assert_eq!(cfg.proxy_for(&cfg.llm.proxy), cfg.llm.proxy);
         cfg.network.proxy = "ftp://127.0.0.1:21".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn direct_proxy_disables_network_proxy_for_component() {
+        let mut cfg = example();
+        cfg.network.proxy = "socks5h://127.0.0.1:1080".into();
+        cfg.llm.proxy = "direct".into();
+        cfg.tts.proxy = " DIRECT ".into();
+        cfg.stt.proxy.clear();
+        assert_eq!(cfg.proxy_for(&cfg.llm.proxy), "");
+        assert_eq!(cfg.proxy_for(&cfg.tts.proxy), "");
+        assert_eq!(cfg.proxy_for(&cfg.stt.proxy), "socks5h://127.0.0.1:1080");
+        cfg.tools.smart_home.proxy = "direct".into();
+        assert!(cfg.validate().is_ok());
+        cfg.network.proxy = "direct".into();
         assert!(cfg.validate().is_err());
     }
 

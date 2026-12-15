@@ -161,6 +161,10 @@ retries = 2
 # tls_ca_file = "/data/petrovich/certs/ca.pem"
 
 [llm]
+# Для VoidAI укажите base_url = "https://api.voidai.app/v1", model = "gpt-4.1-mini"
+# и положите ключ VoidAI в PETROVICH_LLM_API_KEY. Уберите ключи других провайдеров из api_key_envs.
+# В [llm], [stt] и [tts] пустой proxy наследует [network], "direct" отключает прокси.
+# proxy = "direct"
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 # Резервные модели того же endpoint: включаются при 429/404 и при отказе

@@ -19,6 +19,7 @@ const ERROR_BODY_LIMIT: usize = 64 * 1024;
 /// своим тайм-аутом, а чтение потока — тайм-аутом простоя.
 pub fn client_with_ca_proxy(ca_file: Option<&std::path::Path>, proxy: &str) -> Result<Client> {
     let mut builder = Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("petrovich-assistant/", env!("CARGO_PKG_VERSION")));
     if let Some(path) = ca_file {
@@ -27,7 +28,7 @@ pub fn client_with_ca_proxy(ca_file: Option<&std::path::Path>, proxy: &str) -> R
             .with_context(|| format!("разбор сертификата {}", path.display()))?;
         builder = builder.add_root_certificate(cert);
     }
-    if !proxy.trim().is_empty() {
+    if !proxy.trim().is_empty() && !petrovich_core::config::is_direct_proxy(proxy) {
         builder = builder.proxy(reqwest::Proxy::all(proxy.trim()).with_context(|| {
             format!(
                 "прокси провайдера {}",
