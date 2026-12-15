@@ -233,3 +233,13 @@ pub enum ChimeSound {
     /// Ошибка.
     Error,
 }
+
+/// Управление постоянными сценариями (фраза, расписание, напоминания) из
+/// инструмента LLM `routine`. Реализация живёт в демоне (`routines.rs`).
+#[async_trait::async_trait]
+pub trait RoutineControl: Send + Sync {
+    async fn list(&self) -> Result<String>;
+    async fn add(&self, spec: serde_json::Value) -> Result<String>;
+    async fn delete(&self, id: u64) -> Result<String>;
+    async fn run(&self, id: u64) -> Result<String>;
+}

@@ -143,8 +143,18 @@ impl App {
             ControlCommand::PluginsReload => {
                 match Config::load(&self.config_path)
                     .map_err(anyhow::Error::from)
-                    .and_then(|loaded| self.turn.tools.reload_plugins(&loaded.config.plugins))
-                {
+                    .and_then(|loaded| {
+                        let cfg = loaded.config;
+                        let runtime = petrovich_tools::plugins::PluginRuntime::from_config(
+                            cfg.plugins_state_dir(),
+                            loaded.secrets,
+                            cfg.network.proxy,
+                            &cfg.plugins,
+                        );
+                        self.turn
+                            .tools
+                            .reload_plugins_with_runtime(&cfg.plugins, runtime)
+                    }) {
                     Ok(msg) => ControlResponse::ok_msg(msg),
                     Err(e) => ControlResponse::err(format!("{e:#}")),
                 }

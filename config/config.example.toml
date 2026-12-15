@@ -1,15 +1,11 @@
-# Конфигурация petrovichd. Скопируйте в /data/petrovich/config.toml.
-# Секреты — в отдельный файл /data/petrovich/secrets.env с правами 0600.
-version = 1
+# Конфигурация petrovichd (формат v2). Скопируйте в /data/petrovich/config.toml.
+# Секреты храните отдельно в /data/petrovich/secrets.env с правами 0600.
+version = 2
 
 [network]
-# Единый прокси для всех сетевых компонентов: STT, LLM, TTS, Tavily,
-# web_fetch, погода, Nightscout, Spotify API и librespot.
-# Явный proxy у компонента имеет приоритет. SOCKS5 и HTTP(S) работают для
-# всех компонентов: для librespot поднимается локальный HTTP CONNECT мост.
-# Пример: "socks5h://127.0.0.1:1080" или "http://127.0.0.1:8080".
-# Прокси с авторизацией: "socks5h://user:pass@host:1080". Пароль можно не
-# писать в этом файле: "${PROXY_URL}" подставляется из secrets.env.
+# Общий прокси для сетевых компонентов (STT, LLM, TTS, web, погода, Nightscout,
+# Spotify, облако Tuya). Явный proxy у компонента имеет приоритет; "direct"
+# отключает общий прокси. Поддерживается подстановка "${VAR}" из secrets.env.
 proxy = ""
 
 [daemon]
@@ -17,182 +13,43 @@ log_level = "info"
 state_dir = "/data/petrovich/state"
 pid_file = "/run/petrovichd.pid"
 secrets_file = "/data/petrovich/secrets.env"
-# Для устройств без zoneinfo: "MSK-3"; иначе "Europe/Moscow".
 timezone = "Europe/Moscow"
-# Unix-сокет локального управления (`petrovichctl live/say/ask/reload`).
-# По умолчанию — /run/petrovichd.sock.
 # control_socket = "/run/petrovichd.sock"
-
-[audio]
-capture_pcm = "default"
-playback_pcm = "default"
-capture_rate = 48000
-capture_channels = 6
-mic_channels = [0, 1, 2, 3]
-reference_channels = [4, 5]
-sample_rate = 16000
-playback_rate = 48000
-period_ms = 20
-# auto: использовать VQE из прошивки, если он есть; off: только собственный DSP.
-vqe = "auto"
-vqe_preset = "yandexmini_2"
-vqe_models = "/system/vendor/quasar/vqe_models"
-aec = true
-denoise = true
-# Усиление PDM-микрофона на Мини 2; 0 — не трогать.
-mic_gain = 0
-aec_delay_ms = 0
-
-[wakeword]
-enabled = true
-# Встроенная openWakeWord-голова «Петрович» (assets/wakeword/petrovich.tflite).
-# Для другой модели укажите свой файл и assets/oww.bin.
-model = "/data/petrovich/models/petrovich.tflite"
-assets = "/data/petrovich/assets/oww.bin"
-# 0.4 при двух подряд кадрах: тихая речь срабатывает, шум — нет.
-threshold = 0.5
-# Смещение к порогу модели: -0.1 делает срабатывание чаще.
-sensitivity = 0.0
-refractory_ms = 2000
-# Микрофоны Станции Мини 2 тихие: +6 дБ до детектора.
-gain = 2
-# Ложные срабатывания (docs/configuration.md#ложные-срабатывания).
-# Не менее 60 мс звука за последние 1,2 с должны превышать фон на столько дБ.
-min_snr_db = 10.0
-# После каждой ложной активации порог временно растёт: +0.1, не больше
-# +0.3, за 15 минут возвращается. Настоящий запрос снимает надбавку.
-adaptive_step = 0.1
-adaptive_max = 0.3
-adaptive_decay_s = 900
-# Ночью ([night]) порог выше на столько.
-night_boost = 0.1
-
-[commands]
-# Штатный command spotter прошивки: быстрые команды без слова активации.
-# Модель уже есть на Станции Мини 2; в репозиторий не входит.
-# «дальше/назад/играй/продолжи» управляют музыкой, «громче/тише» — звуком,
-# «пауза/стоп/хватит» останавливают только то, что сейчас на переднем плане.
-enabled = true
-model = "/system/vendor/quasar/spotter_models/command"
-
-[vad]
-# energy (по умолчанию) или tflite (например Silero VAD при наличии tflite_model).
-mode = "energy"
-# tflite_model = "/data/petrovich/models/silero_vad.tflite"
-tflite_threshold = 0.5
-min_speech_ms = 300
-silence_ms = 1000
-short_silence_ms = 700
-short_utterance_ms = 4000
-resume_pause_ms = 900
-max_utterance_ms = 12000
-energy_margin_db = 6.0
-pre_roll_ms = 300
-absolute_db = -62.0
-# После активации порог временно ниже: человек стоит рядом и не должен
-# кричать. 0 dB выключает послабление.
-activation_boost_db = 6.0
-activation_boost_ms = 10000
-# Запас порога в пассивном окне follow-up (дБ), чтобы фон не вызывал лишних ответов.
-follow_up_margin_bonus_db = 2.5
-
-[dialog]
-follow_up_ms = 5000
-listen_timeout_ms = 10000
-history_turns = 6
-history_chars = 6000
-history_ttl_s = 900
-barge_in = true
-# Перебивание голосом поверх ответа; без надёжного AEC выключено.
-barge_in_voice = false
-wake_chime = true
-# Звуки «услышал», «перестал слушать», «остановлено», «диалог очищен».
-state_chimes = true
-response_timeout_ms = 180000
-max_tool_rounds = 20
-# Быстрый локальный роутер для частых команд (время, громкость, простой таймер, лампа) без LLM.
-local_intents = true
-# Открывать ли follow-up после выполнения законченной команды (лампа, таймер, громкость).
-follow_up_after_command = true
-# После активации словом неразборчивая речь чаще всего — ложное срабатывание.
-# false: молча вернуться в ожидание; true: переспросить «Не расслышал».
-reprompt_unclear = false
-# Модель может молча пропустить реплику из телевизора или чужого разговора.
-addressee_check = true
-
-[night]
-# Время колонки. После полуночи режим работает до end_hour.
-enabled = false
-start_hour = 23
-end_hour = 7
-# Проценты амплитуды относительно текущего уровня Master.
-speech_percent = 35
-# Громкость сигнала будильника действует и днём.
-alarm_percent = 100
-silent_lights = true
-
-[memory]
-# Долговременная память: факты, которые ассистент сохраняет инструментом
-# remember и помнит после сброса диалога и перезапуска. Файл создаётся с
-# правами 0600. Поддерживает закреплённые факты (pinned).
-enabled = true
-# Пусто — <daemon.state_dir>/memory.json.
-# path = "/data/petrovich/state/memory.json"
-max_entries = 200
-max_chars = 12000
-# Сколько символов памяти добавлять в системный промпт.
-prompt_chars = 3000
+# run_gid = 2200
 
 [stt]
-# openai, fish или command
+# openai, fish, chat_audio или command
 provider = "openai"
 base_url = "https://api.openai.com/v1"
 model = "whisper-1"
 api_key_env = "PETROVICH_STT_API_KEY"
 language = "ru"
-# Словарь-подсказка для Whisper: имена и команды, которые звучат каждый
-# день. Без неё модель пишет «Петмович» и «Рэки». Пусто — без подсказки.
 prompt = "Петрович, включи музыку, поставь таймер, будильник, какая погода, громкость, следующий трек, пауза, стоп, Spotify, YouTube."
-# Формат аудио для отправки в STT: "wav" или "flac" (сжатие без потерь).
 format = "wav"
 timeout_ms = 30000
 retries = 2
-# Дополнительный корневой сертификат для self-hosted HTTPS (PEM).
+# proxy = "direct"
 # tls_ca_file = "/data/petrovich/certs/ca.pem"
 
 [llm]
-# Для VoidAI укажите base_url = "https://api.voidai.app/v1", model = "gpt-4.1-mini"
-# и положите ключ VoidAI в PETROVICH_LLM_API_KEY. Уберите ключи других провайдеров из api_key_envs.
-# В [llm], [stt] и [tts] пустой proxy наследует [network], "direct" отключает прокси.
-# proxy = "direct"
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
-# Резервные модели того же endpoint: включаются при 429/404 и при отказе
-# разбора вызова инструмента. Пусто — только основная модель.
-fallback_models = []
 api_key_env = "PETROVICH_LLM_API_KEY"
-# Дополнительные ключи того же провайдера: при 429/401 ключи перебираются
-# до перехода на fallback_models.
-api_key_envs = []
-# Резервные провайдеры с собственным base_url и ключом (если основной упал):
+# api_key_envs = []
+# fallback_models = []
+temperature = 0.4
+max_tokens = 2000
+timeout_ms = 60000
+retries = 2
+stream = true
+# proxy = "direct"
+# tls_ca_file = "/data/petrovich/certs/ca.pem"
+# Задайте system_prompt только если хотите полностью заменить встроенный:
+# system_prompt = """..."""
 # [[llm.fallbacks]]
 # base_url = "https://openrouter.ai/api/v1"
 # model = "openai/gpt-4o-mini"
 # api_key_env = "OPENROUTER_API_KEY"
-temperature = 0.4
-max_tokens = 2000
-# Для потокового ответа это тайм-аут ожидания очередного фрагмента, а не
-# всего ответа: длинная, но живая речь не обрывается.
-timeout_ms = 60000
-retries = 2
-stream = true
-tools = true
-# Дополнительный корневой сертификат для self-hosted HTTPS (PEM).
-# tls_ca_file = "/data/petrovich/certs/ca.pem"
-# Встроенный промпт задаёт разговорный стиль, короткие ответы
-# и правила вызова инструментов. Задавайте ключ, чтобы заменить его целиком;
-# без ключа обновления промпта приходят вместе с бинарником.
-# system_prompt = """..."""
 
 [tts]
 # openai, fish или command
@@ -206,151 +63,110 @@ sample_rate = 24000
 timeout_ms = 30000
 retries = 2
 max_bytes = 16777216
-# Дополнительный корневой сертификат для self-hosted HTTPS (PEM).
-# tls_ca_file = "/data/petrovich/certs/ca.pem"
-# Пусто — общий [network] proxy.
-proxy = ""
-# LRU-кэш коротких фраз (в памяти и на диске для мгновенных/офлайн ответов).
 cache_max_entries = 64
 cache_disk_max_bytes = 8388608
-# Запасной провайдер TTS (например, локальная команда или другой сервис):
+# proxy = "direct"
 # [tts.fallback]
 # provider = "command"
 # command = ["espeak-ng", "-v", "ru", "--stdout"]
 # format = "wav"
 # sample_rate = 22050
 
-# Внешние программы запускаются с правами демона. Разрешайте только доверенные.
-# Установка и протокол описаны в docs/plugins.md.
+[dialog]
+follow_up_ms = 5000
+listen_timeout_ms = 10000
+history_turns = 8
+history_chars = 12000
+history_ttl_s = 900
+barge_in = true
+barge_in_voice = false
+wake_chime = true
+state_chimes = true
+response_timeout_ms = 180000
+max_tool_rounds = 20
+local_intents = true
+follow_up_after_command = true
+reprompt_unclear = false
+addressee_check = true
+
+[night]
+enabled = false
+start_hour = 23
+end_hour = 7
+speech_percent = 35
+alarm_percent = 100
+silent_lights = true
+
+[memory]
+enabled = true
+max_entries = 200
+max_chars = 12000
+prompt_chars = 3000
+
+[alarms]
+max_ring_s = 300
+repeat_s = 10
+snooze_min = 5
+
+# Внешние плагины (docs/plugins.md). Перечисляйте только доверенные.
 [plugins]
 dir = "/data/petrovich/plugins"
 enabled = []
+# Произвольные настройки плагина передаются ему в PETROVICH_CONFIG (JSON):
+# [plugins.config.my_plugin]
+# host = "192.168.1.50"
 
+# Базовые инструменты (time, timer, alarm, volume, emotion, wait, schedule, subagent,
+# routine, bluetooth, remember, forget, reset_dialog, stop) включены по умолчанию.
 [tools]
-enabled = ["time", "timer", "alarm", "volume", "music", "youtube", "web_search", "emotion", "web_fetch", "weather", "sugar", "computer", "bluetooth", "smart_home", "remember", "forget", "reset_dialog", "stop"]
+disabled = []
 timeout_ms = 10000
-web_timeout_ms = 15000
-web_max_bytes = 1048576
-# Поиск только через Tavily: ключ в secrets.env под этим именем.
-# Пусто — инструмент web_search недоступен.
-search_proxy = ""
-search_api_key_env = "TAVILY_API_KEY"
-# Только для отладки: разрешить web_fetch к частным адресам и HTTP.
-web_allow_private = false
-# После веб-контента или ответа плагина до конца хода блокировать плагины,
-# управление ПК, умным домом, Bluetooth, изменение памяти и run_code.
+# После чтения страниц/поиска в интернете блокировать критичные системные
+# действия, включая управление устройствами, сценарии и плагины, до конца хода.
 guard_after_web = true
-# Погода: Open-Meteo, ключ не нужен. Координаты задают место по умолчанию;
-# без них погода работает только по названному городу через геокодинг.
-weather_url = "https://api.open-meteo.com/v1/forecast"
-weather_geocoding_url = "https://geocoding-api.open-meteo.com/v1/search"
-weather_latitude = 55.7558
-weather_longitude = 37.6173
-weather_place = "Москва"
-# Сахар: базовый URL Nightscout и переменная secrets.env с access token.
-# Пусто — инструмент sugar выключен; пустой token_env — запросы без токена.
-nightscout_url = ""
-nightscout_token_env = ""
-# Песочница для run_code: пусто — инструмент выключен.
-sandbox_command = []
-sandbox_timeout_ms = 5000
-# Устаревший внешний backend. При включённом Spotify не используется.
-# music_command = ["/data/opt/spotify-connect/spotiya", "--{action}"]
-music_command = []
-# YouTube только звуком. Пусто — встроенный ByeDPI; явный прокси имеет
-# приоритет. Глобальные настройки сети не меняются.
-youtube_proxy = ""
-# Управление домашним ПК. Без секции [tools.computer] инструмент недоступен.
-# Включение и пробуждение — magic packet (WOL); остальные действия идут
-# одной командой на ограниченный SSH-endpoint ПК (dbclient из прошивки или
-# свой). Свободных команд нет.
-# [tools.computer]
-# host = "192.168.3.2"
-# mac = "fc:34:97:17:d1:00"
-# broadcast = "192.168.3.255"
-# wake_port = 9
-# ssh_port = 2222
-# ssh_bin = "/data/petrovich/pc/dbclient"
-# key = "/data/petrovich/pc/client-key"
-# home = "/data/petrovich/pc"
-# timeout_ms = 12000
 
-# Умный дом Tuya. Секретов в конфиге нет: после `petrovichctl smart-home
-# login` сессия облака и локальные ключи лежат в state_dir с правами 0600.
-# Модуль работает только при сохранённой сессии; без неё smart_home
-# недоступен, а демон пишет в журнал одну строку.
-# [tools.smart_home]
-# Подсеть для поиска. Пусто — локальная подсеть маршрута по умолчанию.
-# scan_subnet = "192.168.3.0/24"
-# Период фонового поиска пропавших устройств; 0 — только по требованию.
-# scan_interval_s = 300
-# Период проверки облака на новые устройства; 0 — только вручную
-# (`petrovichctl smart-home refresh`). Меньше 300 с не применяется.
-# cloud_refresh_s = 3600
-# timeout_ms = 3000
-# cloud_timeout_ms = 20000
-# max_scan_hosts = 254
-# max_parallel = 32
-# allow_v31 = true
-# qr_timeout_s = 180
-# Прокси только для облачных запросов Tuya; пусто — общий [network],
-# "direct" — без прокси (если общий прокси не пропускает Tuya).
-# proxy = ""
-# Основное устройство по умолчанию (для «включи лампу» без уточнений):
-# default_device = "A61"
-# [tools.smart_home.default_by_category]
-# light = "A61"
-# Псевдонимы комнат и устройств для голосовых команд.
-# [tools.smart_home.room_aliases]
-# зал = "Гостиная"
-# [tools.smart_home.aliases]
-# лампа = "A61"
-# свет = "A61"
+[tools.web]
+enabled = true
+timeout_ms = 15000
+max_bytes = 1048576
+allow_private = false
+# Ключ Tavily в secrets.env; пусто — web_search выключен.
+search_api_key_env = "TAVILY_API_KEY"
+search_proxy = ""
 
-[modules]
-# Отключённый модуль не инициализируется и не запускает фоновые задачи.
-youtube = true
-web_search = true
-weather = true
-nightscout = true
-display = true
-# Spotify Connect работает в petrovichd через librespot. Без логина/пароля
-# или access token из secrets.env модуль остаётся выключенным.
-spotify = true
-byedpi = true
-# Tuya: QR-вход один раз, затем локальное управление. false полностью
-# отключает инструмент и фоновый поиск.
-smart_home = true
-# Встроенная веб-панель диагностики, памяти и озвучки (выключена по умолчанию).
-web_ui = false
+[tools.weather]
+enabled = true
+url = "https://api.open-meteo.com/v1/forecast"
+geocoding_url = "https://geocoding-api.open-meteo.com/v1/search"
+latitude = 55.7558
+longitude = 37.6173
+place = "Москва"
 
-[web_ui]
-bind = "127.0.0.1:8080"
-# Для внешнего адреса (например "0.0.0.0:8080") обязателен токен в secrets.env.
-token_env = "PETROVICH_WEB_TOKEN"
+[tools.nightscout]
+enabled = true
+url = ""
+token_env = ""
 
-[spotify]
+[tools.spotify]
+enabled = true
 device_name = "Петрович"
 username = ""
-# Секреты secrets.env: пароль или OAuth access token.
 password_env = "PETROVICH_SPOTIFY_PASSWORD"
 access_token_env = "PETROVICH_SPOTIFY_TOKEN"
-# Поиск идёт токеном Connect-сессии; client_id/секрет — только резерв,
-# если сессия авторизована access token без keymaster.
 client_id = ""
 client_secret_env = "PETROVICH_SPOTIFY_CLIENT_SECRET"
 market = "RU"
-# Пусто — <state_dir>/spotify. Кэш librespot ограничен 8 МБ.
-# cache_dir = "/data/petrovich/state/spotify"
 bitrate = 160
 search_limit = 10
-# Пусто — общий [network] proxy; SOCKS5 подключается через встроенный мост.
 proxy = ""
 
-[byedpi]
-# 0 — свободный порт loopback; системные настройки не меняются.
+[tools.youtube]
+enabled = true
+proxy = ""
+
+[tools.youtube.byedpi]
+enabled = true
 listen_port = 0
-# Пресеты в формате ByeByeDPI: -d split, -f fake, -o OOB, -s split.
 strategies = [
   "-d1 -s1+s -s3+s -s6+s -s12+s -s14+s -s20+s -s24+s -s30+s -a1",
   "-d 1 -s 1",
@@ -364,10 +180,88 @@ strategies = [
 ]
 refresh_s = 300
 probe_timeout_ms = 4000
-# Проверка настоящего медиапотока, а не только доступности сайта.
 probe_video = "jNQXAC9IVRw"
-# Пусто — <state_dir>/byedpi.json.
-# state_path = "/data/petrovich/state/byedpi.json"
+
+[tools.smart_home]
+enabled = true
+# scan_subnet = "192.168.3.0/24"
+scan_interval_s = 300
+cloud_refresh_s = 3600
+timeout_ms = 3000
+cloud_timeout_ms = 20000
+max_scan_hosts = 254
+max_parallel = 32
+allow_v31 = true
+qr_timeout_s = 180
+proxy = ""
+# default_device = "Настольная лампа"
+# [tools.smart_home.default_by_category]
+# light = "Настольная лампа"
+# [tools.smart_home.room_aliases]
+# зал = "Гостиная"
+# [tools.smart_home.aliases]
+# свет = "Люстра"
+
+[tools.sandbox]
+command = []
+timeout_ms = 5000
+
+[web_ui]
+enabled = false
+bind = "127.0.0.1:8080"
+token_env = "PETROVICH_WEB_TOKEN"
+
+[audio]
+capture_pcm = "default"
+playback_pcm = "default"
+capture_rate = 48000
+capture_channels = 6
+mic_channels = [0, 1, 2, 3]
+reference_channels = [4, 5]
+sample_rate = 16000
+playback_rate = 48000
+period_ms = 20
+vqe = "auto"
+vqe_preset = "yandexmini_2"
+vqe_models = "/system/vendor/quasar/vqe_models"
+aec = true
+denoise = true
+mic_gain = 0
+aec_delay_ms = 0
+
+[wakeword]
+enabled = true
+model = "/data/petrovich/models/petrovich.tflite"
+assets = "/data/petrovich/assets/oww.bin"
+threshold = 0.5
+refractory_ms = 2000
+gain = 2
+min_snr_db = 10.0
+adaptive_step = 0.1
+adaptive_max = 0.3
+adaptive_decay_s = 900
+night_boost = 0.1
+
+[commands]
+enabled = true
+model = "/system/vendor/quasar/spotter_models/command"
+
+[vad]
+mode = "energy"
+tflite_threshold = 0.5
+min_speech_ms = 300
+silence_ms = 1000
+short_silence_ms = 700
+short_utterance_ms = 4000
+resume_pause_ms = 900
+activation_pre_roll_ms = 2500
+max_utterance_ms = 12000
+energy_margin_db = 6.0
+pre_roll_ms = 300
+absolute_db = -62.0
+activation_boost_db = 6.0
+activation_boost_ms = 10000
+follow_up_margin_bonus_db = 2.5
 
 [hardware]
 model = "auto"
@@ -378,24 +272,15 @@ action_key = 582
 volume_step = 5
 led_brightness = 0.8
 clock_brightness = 0.35
-# Автояркость по датчику ltr308als01 (in_intensity_input / 120).
 auto_brightness = true
-# Переопределение: каталог IIO-устройства или файл значения.
-light_sensor = ""
-# Минимальная доля яркости в темноте.
+# light_sensor = ""
 night_brightness = 0.15
-# Порог длинного удержания центральной кнопки (вызов ассистента), мс.
 long_press_ms = 550
-# Окно распознавания свайпа по трём сенсорным кнопкам (влево/вправо), мс.
 swipe_window_ms = 900
 
-[privacy]
-check_yandex_connections = true
-yandex_hosts = [
-  "yandex.net",
-  "yandex.ru",
-  "yandex.com",
-  "uniproxy.alice.yandex.net",
-  "clck.yandex.net",
-  "quasar.yandex.net",
-]
+[hardware.indication]
+weather = true
+glucose = true
+playback = true
+timer = true
+hold_s = 6

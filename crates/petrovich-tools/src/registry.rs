@@ -10,15 +10,17 @@ use petrovich_core::chat::ToolDefinition;
 use petrovich_core::config::ToolsConfig;
 use petrovich_core::events::{Emotion, UiEvent};
 use petrovich_core::memory::SharedMemory;
-use petrovich_core::ports::{Chime, ChimeSound, MusicControl, VolumeControl, YouTubeControl};
+use petrovich_core::ports::{
+    Chime, ChimeSound, MusicControl, RoutineControl, VolumeControl, YouTubeControl,
+};
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::bluetooth::{Bluetooth, BluetoothAction};
-use crate::computer::{Computer, ComputerAction};
 use crate::nightscout::Nightscout;
-use crate::plugins::Plugins;
+use crate::plugins::{PluginRuntime, Plugins};
+use crate::scheduler::{ScheduledStep, Scheduler};
 use crate::smart_home::SmartHome;
 use crate::timers::{AlarmManager, TimerManager};
 use crate::weather::Weather;
@@ -54,19 +56,21 @@ pub struct ToolContext {
     volume: Arc<dyn VolumeControl>,
     music: Option<Arc<dyn MusicControl>>,
     youtube: Option<Arc<dyn YouTubeControl>>,
+    routines: Option<Arc<dyn RoutineControl>>,
     timers: TimerManager,
     alarms: AlarmManager,
+    scheduler: Scheduler,
     web: Web,
     weather: Option<Weather>,
     nightscout: Option<Nightscout>,
-    computer: Option<Computer>,
     bluetooth: Bluetooth,
     smart_home: Option<Arc<SmartHome>>,
     memory: Option<SharedMemory>,
     chime: Arc<dyn Chime>,
     ui: mpsc::UnboundedSender<UiEvent>,
     cfg: ToolsConfig,
-    plugins: Arc<Plugins>,
+    turn_plugins: Option<Arc<Plugins>>,
+    plugins: tokio::sync::watch::Sender<Arc<Plugins>>,
     volume_step: i32,
     volume_chimes: bool,
 }
@@ -85,16 +89,18 @@ impl ToolContext {
         volume_step: i32,
     ) -> Self {
         Self {
-            plugins: Arc::default(),
+            turn_plugins: None,
+            plugins: tokio::sync::watch::channel(Arc::default()).0,
             volume,
             music,
             youtube: None,
+            routines: None,
             timers,
             alarms,
+            scheduler: Scheduler::default(),
             web,
             weather: None,
             nightscout: None,
-            computer: None,
             bluetooth: Bluetooth::default(),
             smart_home: None,
             memory: None,
@@ -106,6 +112,20 @@ impl ToolContext {
         }
     }
 
+    pub fn with_scheduler(mut self, scheduler: Scheduler) -> Self {
+        self.scheduler = scheduler;
+        self
+    }
+
+    pub fn with_routines(mut self, routines: Arc<dyn RoutineControl>) -> Self {
+        self.routines = Some(routines);
+        self
+    }
+
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
+    }
+
     pub fn with_weather(mut self, weather: Weather) -> Self {
         self.weather = Some(weather);
         self
@@ -113,11 +133,6 @@ impl ToolContext {
 
     pub fn with_nightscout(mut self, nightscout: Nightscout) -> Self {
         self.nightscout = Some(nightscout);
-        self
-    }
-
-    pub fn with_computer(mut self, computer: Computer) -> Self {
-        self.computer = Some(computer);
         self
     }
 
@@ -216,39 +231,87 @@ impl ToolContext {
         self
     }
 
+    fn plugin_set(&self) -> Arc<Plugins> {
+        self.turn_plugins
+            .clone()
+            .unwrap_or_else(|| self.plugins.borrow().clone())
+    }
+
+    /// Схемы и обработчики фиксируются на время одного диалога с моделью.
+    pub fn for_turn(&self) -> Self {
+        Self {
+            turn_plugins: Some(self.plugin_set()),
+            ..self.clone()
+        }
+    }
+
+    pub fn for_background(&self) -> Self {
+        Self {
+            turn_plugins: None,
+            ..self.clone()
+        }
+    }
+
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         Self::BUILTINS
             .iter()
             .filter_map(|n| self.definition(n))
-            .chain(self.plugins.definitions())
+            .chain(self.plugin_set().definitions())
             .collect()
     }
 
     pub fn is_plugin(&self, name: &str) -> bool {
-        self.plugins.contains(name)
+        self.plugin_set().contains(name)
     }
 
-    /// Уже начавшийся ход сохраняет свой набор схем и обработчиков.
+    pub fn is_untrusted_plugin(&self, name: &str) -> bool {
+        self.plugin_set().is_untrusted(name)
+    }
+
+    pub fn has_plugins(&self) -> bool {
+        self.plugin_set().tool_count() > 0
+    }
+
+    pub fn plugin_prompts(&self) -> Option<String> {
+        self.plugin_set().prompt_fragment()
+    }
+
+    /// Перезагрузка плагинов без рантайма (для тестов и простой диагностики).
     pub fn reload_plugins(
         &mut self,
         cfg: &petrovich_core::config::PluginsConfig,
     ) -> Result<String> {
-        let (plugins, errors) = Plugins::load(cfg);
-        self.plugins = Arc::new(plugins);
+        self.reload_plugins_with_runtime(cfg, PluginRuntime::default())
+    }
+
+    /// Сценарии и фоновые задачи видят обновления перед следующим шагом.
+    pub fn reload_plugins_with_runtime(
+        &mut self,
+        cfg: &petrovich_core::config::PluginsConfig,
+        runtime: PluginRuntime,
+    ) -> Result<String> {
+        let (plugins, errors) = Plugins::load_with_runtime(cfg, runtime);
+        let tools_count = plugins.tool_count();
+        self.plugins.send_replace(Arc::new(plugins));
         let count = cfg.enabled.len() - errors.len();
         if !errors.is_empty() {
             bail!(
-                "Загружено плагинов: {count}. Пропущены: {}",
+                "Загружено плагинов: {count} (инструментов: {tools_count}). Пропущены: {}",
                 errors.join(", ")
             );
         }
-        Ok(format!("Загружено плагинов: {count}"))
+        Ok(format!(
+            "Загружено плагинов: {count} (инструментов: {tools_count})"
+        ))
     }
 
     pub(crate) const BUILTINS: &'static [&'static str] = &[
         "time",
         "timer",
         "alarm",
+        "wait",
+        "schedule",
+        "routine",
         "volume",
         "music",
         "youtube",
@@ -257,7 +320,6 @@ impl ToolContext {
         "web_fetch",
         "weather",
         "sugar",
-        "computer",
         "bluetooth",
         "smart_home",
         "remember",
@@ -268,20 +330,21 @@ impl ToolContext {
     ];
 
     fn enabled(&self, name: &str) -> bool {
-        self.cfg.enabled.iter().any(|t| t == name)
+        Self::BUILTINS.contains(&name) && !self.cfg.is_disabled(name)
     }
 
     fn available(&self, name: &str) -> bool {
         match name {
             "music" => self.music.is_some(),
             "youtube" => self.youtube.is_some(),
-            "web_search" => self.web.has_search_api(),
+            "routine" => self.routines.is_some(),
+            "web_search" => self.cfg.web.enabled && self.web.has_search_api(),
+            "web_fetch" => self.cfg.web.enabled,
             "weather" => self.weather.is_some(),
             "sugar" => self.nightscout.is_some(),
-            "computer" => self.computer.is_some(),
             "smart_home" => self.smart_home.is_some(),
             "remember" | "forget" => self.memory.is_some(),
-            "run_code" => !self.cfg.sandbox_command.is_empty(),
+            "run_code" => !self.cfg.sandbox.command.is_empty(),
             _ => true,
         }
     }
@@ -294,12 +357,12 @@ impl ToolContext {
         Some(match name {
             "time" => ToolDefinition::new(
                 "time",
-                "Текущие дата и время на колонке",
+                "Текущие дата и время на колонке.",
                 obj(json!({}), json!([])),
             ),
             "timer" => ToolDefinition::new(
                 "timer",
-                "Таймеры: add (seconds 1..86400), list, cancel по id. Таймеры переживают перезапуск и не зависят от разговора.",
+                "Таймеры со звуковым сигналом: add (seconds 1..86400, label), list, cancel по id. Переживают перезапуск.",
                 obj(
                     json!({
                         "action": {"type":"string","enum":["add","list","cancel"]},
@@ -312,7 +375,7 @@ impl ToolContext {
             ),
             "alarm" => ToolDefinition::new(
                 "alarm",
-                "Будильники: set на ближайшее HH:MM, repeat — дни недели 1..7/пн..вс/daily/будни/выходные; cancel, list, snooze и dismiss для звонящего.",
+                "Будильники: set на ближайшее HH:MM (repeat: дни 1..7, пн..вс, daily, будни, выходные), cancel, list, snooze, dismiss.",
                 obj(
                     json!({
                         "action": {"type":"string","enum":["set","cancel","list","snooze","dismiss"]},
@@ -325,9 +388,87 @@ impl ToolContext {
                     json!(["action"]),
                 ),
             ),
+            "wait" => ToolDefinition::new(
+                "wait",
+                "Короткая пауза внутри текущего хода (0.1..60 сек). Удобно, когда нужно подождать и проверить результат (например, разбудить ПК -> wait -> status). Для отложенных или длинных цепочек без блокировки разговора используй schedule.",
+                obj(
+                    json!({
+                        "seconds": {"type":"number","minimum":0.1,"maximum":60.0}
+                    }),
+                    json!(["seconds"]),
+                ),
+            ),
+            "schedule" => ToolDefinition::new(
+                "schedule",
+                "Фоновый планировщик отложенных и последовательных действий (работает с любыми инструментами и плагинами, не блокирует диалог). action=run: запустить шаги steps ([{delay_s, tool, args, say}]), опционально repeat (1..100), name и replace=true (остановить прежнюю задачу с тем же именем). Пример: включить режим ленты, через 5 с другой, ещё через 5 с третий; выключить свет через 15 минут; помигать лампой 5 раз. action=list — активные задачи; action=cancel — отменить по id, name или all=true.",
+                obj(
+                    json!({
+                        "action": {"type":"string","enum":["run","list","cancel"]},
+                        "name": {"type":"string","maxLength":80},
+                        "id": {"type":"integer","minimum":1},
+                        "all": {"type":"boolean"},
+                        "repeat": {"type":"integer","minimum":1,"maximum":100},
+                        "replace": {"type":"boolean"},
+                        "steps": {
+                            "type":"array",
+                            "minItems":1,
+                            "maxItems":50,
+                            "items": {
+                                "type":"object",
+                                "properties": {
+                                    "delay_s": {"type":"number","minimum":0,"maximum":86400,"description":"Пауза в секундах перед этим шагом"},
+                                    "tool": {"type":"string","maxLength":64,"description":"Имя инструмента или плагина"},
+                                    "args": {"type":"object","additionalProperties":true,"description":"Аргументы инструмента"},
+                                    "say": {"type":"string","maxLength":400,"description":"Фраза, которую озвучить на этом шаге"}
+                                },
+                                "additionalProperties": false
+                            }
+                        }
+                    }),
+                    json!(["action"]),
+                ),
+            ),
+            "routine" => ToolDefinition::new(
+                "routine",
+                "Постоянные автоматизации (переживают перезапуск). action=add: сохранить сценарий с trigger (type: phrase|daily|once|computer, phrase для фразы, time HH:MM для daily, delay_s для once) и шагами steps ([{tool, args} | {wait_s} | {say}]). Поддерживает любые встроенные инструменты и плагины. action=list — список; action=run — запустить по id; action=delete — удалить по id.",
+                obj(
+                    json!({
+                        "action": {"type":"string","enum":["add","list","delete","run"]},
+                        "id": {"type":"integer","minimum":1},
+                        "name": {"type":"string","maxLength":120},
+                        "trigger": {
+                            "type":"object",
+                            "properties": {
+                                "type": {"type":"string","enum":["phrase","daily","once","computer"]},
+                                "phrase": {"type":"string","maxLength":120},
+                                "time": {"type":"string","pattern":"^([01]?[0-9]|2[0-3]):[0-5][0-9]$"},
+                                "delay_s": {"type":"integer","minimum":1,"maximum":31536000}
+                            },
+                            "required": ["type"],
+                            "additionalProperties": false
+                        },
+                        "steps": {
+                            "type":"array",
+                            "minItems":1,
+                            "maxItems":20,
+                            "items": {
+                                "type":"object",
+                                "properties": {
+                                    "tool": {"type":"string","maxLength":64},
+                                    "args": {"type":"object","additionalProperties":true},
+                                    "wait_s": {"type":"number","minimum":0.1,"maximum":300},
+                                    "say": {"type":"string","maxLength":400}
+                                },
+                                "additionalProperties": false
+                            }
+                        }
+                    }),
+                    json!(["action"]),
+                ),
+            ),
             "emotion" => ToolDefinition::new(
                 "emotion",
-                "Показать эмоцию на часах и кольце коротким звуком",
+                "Показать эмоцию на часах и кольце коротким звуком.",
                 obj(
                     json!({"name":{"type":"string","enum":["happy","sad","surprised","angry","calm","greeting","neutral"]}}),
                     json!(["name"]),
@@ -335,7 +476,7 @@ impl ToolContext {
             ),
             "volume" => ToolDefinition::new(
                 "volume",
-                "Громкость колонки: set (0..100), up, down, get",
+                "Громкость колонки: set (0..100), up, down, get.",
                 obj(
                     json!({
                         "action": {"type":"string","enum":["set","up","down","get"]},
@@ -346,7 +487,7 @@ impl ToolContext {
             ),
             "music" => ToolDefinition::new(
                 "music",
-                "Spotify: liked — коллекция «Мне нравится» без названия (любимые, залайканные треки); play (поиск по названию), pause, resume, next, previous, status, seek (секунды, ±), seek_to (секунды), queue, sleep (минуты), save (пауза), continue (сохранённая позиция)",
+                "Spotify: liked — коллекция «Мне нравится» (любимые/залайканные треки); play (поиск трека, альбома, плейлиста, подкаста или продолжение без query); pause, resume, next, previous, status; seek (±секунды), seek_to (секунды), queue, sleep (минуты), save (пауза с сохранением), continue (сохранённая позиция).",
                 obj(
                     json!({
                         "action":{"type":"string","enum":["play","liked","pause","resume","next","previous","status","seek","seek_to","queue","sleep","save","continue"]},
@@ -359,7 +500,7 @@ impl ToolContext {
             ),
             "youtube" => ToolDefinition::new(
                 "youtube",
-                "Звук YouTube. play по ссылке, id или названию; search (limit 1..50, page — токен продолжения); details (субтитры и комментарии); pause, resume, stop, status; seek (±секунды), seek_to, queue, sleep (минуты), resume (сохранённая позиция)",
+                "Звук YouTube: play (ссылка, id или запрос), search (limit 1..50, page — токен следующей страницы), details (описание, субтитры, комментарии по id), pause, resume, stop, status, seek (±секунды), seek_to (секунды), queue, sleep (минуты), continue (сохранённая позиция).",
                 obj(
                     json!({
                         "action":{"type":"string","enum":["play","search","details","pause","resume","stop","status","seek","seek_to","queue","sleep","continue"]},
@@ -375,15 +516,19 @@ impl ToolContext {
             ),
             "web_search" => ToolDefinition::new(
                 "web_search",
-                "Поиск в интернете",
+                "Поиск актуальной информации в интернете. Вызывай проактивно и без спроса, когда нужны свежие данные, факты, цены, новости, характеристики или ответ не на 100% уверен. Можно делать несколько запросов подряд или параллельно; depth=advanced для глубокого поиска, max_results 1..10.",
                 obj(
-                    json!({"query":{"type":"string","minLength":1,"maxLength":300}}),
+                    json!({
+                        "query":{"type":"string","minLength":1,"maxLength":300},
+                        "max_results":{"type":"integer","minimum":1,"maximum":10},
+                        "depth":{"type":"string","enum":["basic","advanced"]}
+                    }),
                     json!(["query"]),
                 ),
             ),
             "web_fetch" => ToolDefinition::new(
                 "web_fetch",
-                "Прочитать текст HTTPS-страницы",
+                "Прочитать текст HTTPS-страницы. Вызывай проактивно после web_search, если в сниппете не хватает подробностей.",
                 obj(
                     json!({"url":{"type":"string","minLength":8,"maxLength":2000}}),
                     json!(["url"]),
@@ -391,7 +536,7 @@ impl ToolContext {
             ),
             "weather" => ToolDefinition::new(
                 "weather",
-                "Текущая погода и прогноз на день. location — город или место; без него берётся настроенное место",
+                "Текущая погода и прогноз на день. location — город или место; без него берётся настроенное место или город из памяти.",
                 obj(
                     json!({"location":{"type":"string","maxLength":120}}),
                     json!([]),
@@ -399,25 +544,15 @@ impl ToolContext {
             ),
             "sugar" => ToolDefinition::new(
                 "sugar",
-                "Сахар (глюкоза) из Nightscout: текущее значение, тренд, изменение и диапазон за последние часы. hours — глубина истории, 1..24, по умолчанию 3",
+                "Сахар (глюкоза) из Nightscout: текущее значение, тренд, изменение и диапазон. hours — глубина истории 1..24, по умолчанию 3.",
                 obj(
                     json!({"hours":{"type":"integer","minimum":1,"maximum":24}}),
                     json!([]),
                 ),
             ),
-            "computer" => ToolDefinition::new(
-                "computer",
-                "Управление домашним ПК: power_on — включить, power_off — выключить, sleep — спящий режим, wake — разбудить, lock — заблокировать, coffee_on/coffee_off — не давать засыпать, status — проверить связь",
-                obj(
-                    json!({
-                        "action": {"type":"string","enum":["power_on","power_off","sleep","wake","lock","coffee_on","coffee_off","status"]}
-                    }),
-                    json!(["action"]),
-                ),
-            ),
             "bluetooth" => ToolDefinition::new(
                 "bluetooth",
-                "Bluetooth колонки: on — включить и сделать видимой для сопряжения телефона, off — выключить, status — узнать состояние. Других возможностей Bluetooth нет",
+                "Bluetooth колонки: on — включить и сделать видимой для сопряжения, off — выключить, status — состояние.",
                 obj(
                     json!({
                         "action": {"type":"string","enum":["on","off","status"]}
@@ -428,7 +563,7 @@ impl ToolContext {
             "smart_home" => return self.smart_home.as_ref().map(|s| s.definition()),
             "remember" => ToolDefinition::new(
                 "remember",
-                "Сохранить факт о пользователе в долговременную память (имя, город, предпочтения, привычки, любимые устройства умного дома вроде «Умный дом: лампа -> A61»). Вызывай проактивно, когда пользователь упоминает что-то полезное для будущих разговоров. Для важных постоянных фактов ставь pinned=true. Не сохраняй пароли и ключи",
+                "Сохранить факт о пользователе в долговременную память (имя, город, привычки, предпочтения, названия и прозвища устройств). Вызывай проактивно, для ключевых постоянных фактов ставь pinned=true. Не сохраняй пароли и ключи.",
                 obj(
                     json!({
                         "text":{"type":"string","minLength":1,"maxLength":500},
@@ -439,7 +574,7 @@ impl ToolContext {
             ),
             "forget" => ToolDefinition::new(
                 "forget",
-                "Удалить из долговременной памяти факты, содержащие text. Пустой text очищает всю память",
+                "Удалить из долговременной памяти факты, содержащие text. Пустой text очищает всю память.",
                 obj(
                     json!({"text":{"type":"string","maxLength":200}}),
                     json!([]),
@@ -447,7 +582,7 @@ impl ToolContext {
             ),
             "run_code" => ToolDefinition::new(
                 "run_code",
-                "Выполнить код в настроенной администратором песочнице",
+                "Выполнить код в настроенной песочнице.",
                 obj(
                     json!({"code":{"type":"string","minLength":1,"maxLength":20000}}),
                     json!(["code"]),
@@ -455,12 +590,12 @@ impl ToolContext {
             ),
             "reset_dialog" => ToolDefinition::new(
                 "reset_dialog",
-                "Забыть историю диалога",
+                "Очистить историю текущего диалога (долговременная память сохраняется).",
                 obj(json!({}), json!([])),
             ),
             "stop" => ToolDefinition::new(
                 "stop",
-                "Завершить разговор или прекратить текущий ответ и вернуться в режим ожидания (вызывай при «стоп», «хватит», «спасибо, всё», «пока», «отбой»)",
+                "Завершить разговор или остановить текущий ответ и вернуться в режим ожидания.",
                 obj(json!({}), json!([])),
             ),
             _ => return None,
@@ -468,8 +603,9 @@ impl ToolContext {
     }
 
     pub async fn execute(&self, name: &str, args: &str) -> Result<ToolResult> {
-        if self.is_plugin(name) {
-            return self.plugins.run(name, args).await.map(ToolResult::text);
+        let plugins = self.plugin_set();
+        if plugins.contains(name) {
+            return plugins.run(name, args).await.map(ToolResult::text);
         }
         if !self.enabled(name) {
             bail!("инструмент {name} запрещён конфигурацией");
@@ -486,17 +622,18 @@ impl ToolContext {
             bail!("{name}: аргументы должны быть JSON-объектом");
         }
         let timeout = match name {
-            "web_fetch" | "web_search" | "weather" | "sugar" => {
-                Duration::from_millis(self.cfg.web_timeout_ms)
+            "wait" => {
+                let secs = args
+                    .get("seconds")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.1, 60.0);
+                Duration::from_secs_f64(secs) + Duration::from_secs(2)
             }
-            "computer" => Duration::from_millis(
-                self.computer
-                    .as_ref()
-                    .map(|c| c.config().timeout_ms)
-                    .unwrap_or(self.cfg.timeout_ms)
-                    + 1_000,
-            ),
-            "run_code" => Duration::from_millis(self.cfg.sandbox_timeout_ms),
+            "web_fetch" | "web_search" | "weather" | "sugar" => {
+                Duration::from_millis(self.cfg.web.timeout_ms)
+            }
+            "run_code" => Duration::from_millis(self.cfg.sandbox.timeout_ms),
             "smart_home" => Duration::from_millis(
                 self.cfg
                     .smart_home
@@ -504,6 +641,7 @@ impl ToolContext {
                     .saturating_mul(4)
                     .clamp(30_000, 120_000),
             ),
+            "routine" => Duration::from_millis(self.cfg.timeout_ms.max(60_000)),
             // Разрешение ссылки и проверка первого сегмента ходят в сеть;
             // при заблокированном googlevideo это занимает несколько секунд.
             "youtube" => Duration::from_millis(self.cfg.timeout_ms.max(20_000)),
@@ -515,9 +653,7 @@ impl ToolContext {
             Err(_) => bail!("{name}: тайм-аут {} мс", timeout.as_millis()),
         };
         result.map(|mut r| {
-            // Один ответ не должен раздувать контекст модели и RAM колонки:
-            // субтитры и поиск иногда приходят на сотни килобайт.
-            const MAX_CHARS: usize = 8_000;
+            const MAX_CHARS: usize = 12_000;
             if r.content.chars().count() > MAX_CHARS {
                 let mut cut: String = r.content.chars().take(MAX_CHARS).collect();
                 cut.push_str("\n… (ответ инструмента обрезан)");
@@ -724,6 +860,120 @@ impl ToolContext {
                         )))
                     }
                     _ => bail!("alarm: неизвестное действие {action}"),
+                }
+            }
+            "wait" => {
+                let seconds = args
+                    .get("seconds")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow::anyhow!("wait: нет seconds"))?;
+                if !seconds.is_finite() || !(0.1..=60.0).contains(&seconds) {
+                    bail!("wait: seconds={seconds} вне 0.1..60");
+                }
+                tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+                Ok(ToolResult::text(format!("Подождал {seconds:.1} с.")))
+            }
+            "schedule" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+                match action {
+                    "run" => {
+                        let raw_steps = args
+                            .get("steps")
+                            .ok_or_else(|| anyhow::anyhow!("schedule: нет steps"))?;
+                        let steps: Vec<ScheduledStep> =
+                            serde_json::from_value(raw_steps.clone())
+                                .context("schedule: неверный формат steps")?;
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("задача")
+                            .to_owned();
+                        let repeat = args
+                            .get("repeat")
+                            .map(|v| {
+                                v.as_u64()
+                                    .and_then(|n| u32::try_from(n).ok())
+                                    .context("schedule: repeat должен быть целым числом")
+                            })
+                            .transpose()?
+                            .unwrap_or(1);
+                        let replace = args
+                            .get("replace")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let step_count = steps.len();
+                        let id = self
+                            .scheduler
+                            .start(self.for_background(), name.clone(), steps, repeat, replace)
+                            .await?;
+                        if repeat > 1 {
+                            Ok(ToolResult::text(format!(
+                                "Запустил в фоне «{name}» (id {id}): {step_count} шагов × {repeat} повторов."
+                            )))
+                        } else {
+                            Ok(ToolResult::text(format!(
+                                "Запустил в фоне «{name}» (id {id}): шагов {step_count}."
+                            )))
+                        }
+                    }
+                    "list" => {
+                        let list = self.scheduler.list().await;
+                        if list.is_empty() {
+                            return Ok(ToolResult::text("Активных фоновых задач нет."));
+                        }
+                        let mut out = String::new();
+                        for t in list {
+                            out.push_str(&format!(
+                                "id {}: «{}» (шаг {}/{})\n",
+                                t.id, t.name, t.current_step, t.total_steps
+                            ));
+                        }
+                        Ok(ToolResult::text(out.trim_end().to_owned()))
+                    }
+                    "cancel" => {
+                        if args.get("all").and_then(Value::as_bool).unwrap_or(false) {
+                            let n = self.scheduler.cancel_all().await;
+                            return Ok(ToolResult::text(format!("Отменено задач: {n}.")));
+                        }
+                        if let Some(id) = args.get("id").and_then(Value::as_u64) {
+                            if self.scheduler.cancel_id(id).await {
+                                return Ok(ToolResult::text(format!("Задача {id} отменена.")));
+                            }
+                            return Ok(ToolResult::text(format!("Задачи {id} нет.")));
+                        }
+                        if let Some(name) = args.get("name").and_then(Value::as_str) {
+                            let n = self.scheduler.cancel_by_name(name).await;
+                            return Ok(ToolResult::text(format!("Отменено задач: {n}.")));
+                        }
+                        bail!("schedule: для cancel укажите id, name или all=true");
+                    }
+                    _ => bail!("schedule: неизвестное действие {action}"),
+                }
+            }
+            "routine" => {
+                let routines = self
+                    .routines
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("routine не настроен"))?;
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+                match action {
+                    "list" => Ok(ToolResult::text(routines.list().await?)),
+                    "add" => Ok(ToolResult::text(routines.add(args.clone()).await?)),
+                    "delete" => {
+                        let id = args
+                            .get("id")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| anyhow::anyhow!("routine: для delete нужен id"))?;
+                        Ok(ToolResult::text(routines.delete(id).await?))
+                    }
+                    "run" => {
+                        let id = args
+                            .get("id")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| anyhow::anyhow!("routine: для run нужен id"))?;
+                        Ok(ToolResult::text(routines.run(id).await?))
+                    }
+                    _ => bail!("routine: неизвестное действие {action}"),
                 }
             }
             "emotion" => {
@@ -1077,19 +1327,32 @@ impl ToolContext {
                     .get("query")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("web_search: нет query"))?;
-                let hits = self.web.search(query).await?;
+                let max_results = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 10) as usize;
+                let depth = args.get("depth").and_then(Value::as_str).unwrap_or("basic");
+                let hits = self
+                    .web
+                    .search_with_options(query, max_results, depth)
+                    .await?;
                 if hits.is_empty() {
                     return Ok(ToolResult::text("Ничего не найдено."));
                 }
                 let mut out = String::new();
                 for (i, h) in hits.iter().enumerate() {
-                    out.push_str(&format!(
-                        "{}. {}\n{}\n{}\n\n",
-                        i + 1,
-                        h.title,
-                        h.url,
-                        h.snippet
-                    ));
+                    if h.url.is_empty() {
+                        out.push_str(&format!("{}: {}\n\n", h.title, h.snippet));
+                    } else {
+                        out.push_str(&format!(
+                            "{}. {}\n{}\n{}\n\n",
+                            i + 1,
+                            h.title,
+                            h.url,
+                            h.snippet
+                        ));
+                    }
                 }
                 Ok(ToolResult::text(out))
             }
@@ -1148,19 +1411,6 @@ impl ToolContext {
                 });
                 Ok(ToolResult::text(now.text))
             }
-            "computer" => {
-                let computer = self
-                    .computer
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("ПК не настроен"))?;
-                let name = args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("computer: нет action"))?;
-                let action = ComputerAction::parse(name)
-                    .ok_or_else(|| anyhow::anyhow!("computer: неизвестное действие {name}"))?;
-                Ok(ToolResult::text(computer.perform(action).await?))
-            }
             "bluetooth" => {
                 let name = args
                     .get("action")
@@ -1206,14 +1456,14 @@ impl ToolContext {
                 Ok(ToolResult::text(format!("Удалено записей: {removed}.")))
             }
             "run_code" => {
-                if self.cfg.sandbox_command.is_empty() {
+                if self.cfg.sandbox.command.is_empty() {
                     bail!("run_code: песочница не настроена");
                 }
                 let code = args
                     .get("code")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("run_code: нет code"))?;
-                let argv = &self.cfg.sandbox_command;
+                let argv = &self.cfg.sandbox.command;
                 let out = Command::new(&argv[0])
                     .args(&argv[1..])
                     .arg(code)
@@ -1412,8 +1662,13 @@ mod tests {
         let (ui, ui_rx) = mpsc::unbounded_channel();
         let (ann, _) = mpsc::channel(4);
         let (alarm_ann, _) = mpsc::channel(4);
+        let disabled: Vec<String> = ToolContext::BUILTINS
+            .iter()
+            .filter(|name| !enabled.contains(name))
+            .map(|s| (*s).to_owned())
+            .collect();
         let cfg = ToolsConfig {
-            enabled: enabled.iter().map(|s| s.to_string()).collect(),
+            disabled,
             ..ToolsConfig::default()
         };
         let ctx = ToolContext::new(
@@ -1442,6 +1697,7 @@ mod tests {
             dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../docs/examples/plugins"),
             enabled: vec!["hello".into(), "time".into()],
+            config: Default::default(),
         };
         let args = r#"{"language":"ru"}"#;
         assert!(tools.execute("hello", args).await.is_err());
@@ -1449,15 +1705,121 @@ mod tests {
         assert!(tools.is_tool_enabled("hello"));
         assert!(!tools.is_plugin("time"));
         assert_eq!(tools.definitions().len(), 2);
-        let current = tools.clone();
+        let current = tools.for_turn();
+        let background = current.for_background();
         cfg.enabled.clear();
         tools.reload_plugins(&cfg).unwrap();
         assert!(!tools.is_tool_enabled("hello"));
+        assert!(!background.is_tool_enabled("hello"));
         assert!(tools.execute("hello", args).await.is_err());
         assert_eq!(
             current.execute("hello", args).await.unwrap().content,
             "Привет из плагина!"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_and_schedule_run_plugin_sequences_in_background() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.log");
+        let plugin_dir = dir.path().join("strip");
+        std::fs::create_dir(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.toml"),
+            r#"
+protocol = 1
+name = "strip"
+description = "Лента"
+executable = "./run"
+timeout_ms = 2000
+[parameters.mode]
+type = "string"
+required = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("run"),
+            format!(
+                "#!/bin/sh\nIFS= read -r req\necho \"$req\" >> {}\necho '{{\"success\":true,\"message\":\"ок\"}}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            plugin_dir.join("run"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let (say_tx, mut say_rx) = mpsc::channel(4);
+        let mut tools = ctx(&["wait", "schedule"]).with_scheduler(Scheduler::new(Some(say_tx)));
+        tools
+            .reload_plugins(&petrovich_core::config::PluginsConfig {
+                dir: dir.path().to_path_buf(),
+                enabled: vec!["strip".into()],
+                config: Default::default(),
+            })
+            .unwrap();
+
+        let waited = tools.execute("wait", r#"{"seconds":0.1}"#).await.unwrap();
+        assert!(waited.content.contains("0.1"), "{}", waited.content);
+
+        let started = tools
+            .execute(
+                "schedule",
+                r#"{"action":"run","name":"шоу","steps":[
+                    {"delay_s":0,"tool":"strip","args":{"mode":"rainbow"}},
+                    {"delay_s":0.1,"tool":"strip","args":{"mode":"fire"}},
+                    {"delay_s":0.1,"tool":"strip","args":{"mode":"ocean"},"say":"Шоу закончено."}
+                ]}"#,
+            )
+            .await
+            .unwrap();
+        assert!(started.content.contains("Запустил"), "{}", started.content);
+
+        let active = tools
+            .execute("schedule", r#"{"action":"list"}"#)
+            .await
+            .unwrap();
+        assert!(active.content.contains("шоу"), "{}", active.content);
+
+        let spoken = tokio::time::timeout(Duration::from_secs(2), say_rx.recv())
+            .await
+            .expect("say timeout")
+            .unwrap();
+        assert_eq!(spoken, "Шоу закончено.");
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert!(lines.contains("rainbow") && lines.contains("fire") && lines.contains("ocean"));
+
+        assert!(tools
+            .execute(
+                "schedule",
+                r#"{"action":"run","repeat":0,"steps":[{"say":"ошибка"}]}"#
+            )
+            .await
+            .is_err());
+        tools.execute("schedule",r#"{"action":"run","steps":[{"tool":"strip","args":{"invalid":true},"say":"Успех"}]}"#).await.unwrap();
+        let failure = tokio::time::timeout(Duration::from_secs(2), say_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(failure.contains("не выполнено"), "{failure}");
+
+        // Отмена длинной задачи.
+        tools
+            .execute(
+                "schedule",
+                r#"{"action":"run","name":"долгая","steps":[{"delay_s":60,"say":"поздно"}]}"#,
+            )
+            .await
+            .unwrap();
+        let cancelled = tools
+            .execute("schedule", r#"{"action":"cancel","all":true}"#)
+            .await
+            .unwrap();
+        assert!(cancelled.content.contains("Отменено задач: 1"));
     }
 
     #[tokio::test]

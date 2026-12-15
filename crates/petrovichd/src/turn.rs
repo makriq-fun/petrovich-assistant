@@ -1,6 +1,8 @@
 //! Один ход диалога: запись уже собрана VAD. Здесь STT, LLM с инструментами,
 //! потоковый TTS и воспроизведение. Задача прерывается abort() при бардж-ине.
 
+pub(crate) mod agents;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,6 +37,7 @@ pub struct TurnTimings {
 
 #[derive(Clone)]
 pub struct TurnContext {
+    pub agents: Option<agents::Agents>,
     pub recent: crate::local_intent::Recent,
     pub routines: crate::routines::Routines,
     pub night: petrovich_core::config::NightConfig,
@@ -98,6 +101,9 @@ fn not_for_me_tool() -> ToolDefinition {
 fn reads_untrusted(name: &str, args: &str) -> bool {
     match name {
         "web_fetch" | "web_search" => true,
+        "subagent" => serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .is_some_and(|v| matches!(v["action"].as_str(), Some("run" | "result" | "cancel"))),
         "youtube" => serde_json::from_str::<serde_json::Value>(args)
             .ok()
             .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned))
@@ -106,12 +112,20 @@ fn reads_untrusted(name: &str, args: &str) -> bool {
     }
 }
 
-/// Действия с последствиями: после текста из интернета в том же ходе они
-/// выполняются только по отдельной команде пользователя.
+/// Критичные системные действия: после получения текста из интернета в том же
+/// ходе они выполняются только по отдельной команде пользователя.
 fn is_guarded_tool(name: &str) -> bool {
     matches!(
         name,
-        "computer" | "smart_home" | "bluetooth" | "remember" | "forget" | "run_code"
+        "computer"
+            | "bluetooth"
+            | "run_code"
+            | "subagent"
+            | "schedule"
+            | "routine"
+            | "smart_home"
+            | "remember"
+            | "forget"
     )
 }
 
@@ -224,42 +238,56 @@ pub async fn run_text_turn(
     run_text_turn_inner(ctx, system_and_history, text, speak, 0, Instant::now()).await
 }
 
-/// Только однозначные запросы. Произвольные и составные фразы сохраняют
-/// весь набор инструментов, включая установленные пользователем плагины.
-fn tools_for_request(ctx: &ToolContext, text: &str) -> Vec<ToolDefinition> {
-    let phrase = crate::local_intent::normalize_phrase(text);
-    let names: &[&str] = match phrase.as_str() {
-        "привет"
-        | "здравствуй"
-        | "здравствуйте"
-        | "спасибо"
-        | "большое спасибо"
-        | "как дела"
-        | "доброе утро"
-        | "добрый день"
-        | "добрый вечер" => return Vec::new(),
-        "погода"
-        | "какая погода"
-        | "какая сейчас погода"
-        | "какая погода сегодня"
-        | "погода на завтра"
-        | "какая завтра погода"
-        | "сколько градусов на улице" => &["weather"],
-        "какие таймеры" | "сколько осталось на таймере" => {
-            &["timer"]
+/// Добавляет в системное сообщение актуальное локальное время и подсказки
+/// установленных плагинов, чтобы модель сразу знала текущую дату и устройства.
+fn inject_turn_context(messages: &mut Vec<ChatMessage>, tools: &ToolContext) {
+    use chrono::{Datelike, Local, Timelike};
+    let now = Local::now();
+    let weekdays = [
+        "понедельник",
+        "вторник",
+        "среда",
+        "четверг",
+        "пятница",
+        "суббота",
+        "воскресенье",
+    ];
+    let months = [
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
+    ];
+    let mut block = format!(
+        "Текущее время: {:02}:{:02}, {}, {} {} {} года.",
+        now.hour(),
+        now.minute(),
+        weekdays[now.weekday().num_days_from_monday() as usize],
+        now.day(),
+        months[now.month0() as usize],
+        now.year()
+    );
+    if let Some(plugin_hints) = tools.plugin_prompts() {
+        block.push_str("\n\n");
+        block.push_str(&plugin_hints);
+    }
+    if let Some(system) = messages.iter_mut().find(|m| m.role == Role::System) {
+        let mut content = system.content.take().unwrap_or_default();
+        if !content.trim().is_empty() {
+            content.push_str("\n\n");
         }
-        "какие будильники" | "когда будильник" => &["alarm"],
-        _ => return ctx.definitions(),
-    };
-    let selected: Vec<_> = ctx
-        .definitions()
-        .into_iter()
-        .filter(|t| names.contains(&t.function.name.as_str()))
-        .collect();
-    if selected.is_empty() {
-        ctx.definitions()
+        content.push_str(&block);
+        system.content = Some(content);
     } else {
-        selected
+        messages.insert(0, ChatMessage::system(block));
     }
 }
 
@@ -354,9 +382,13 @@ async fn run_text_turn_inner(
             timings,
         });
     }
-    let tools = tools_for_request(&ctx.tools, &text);
+    let mut tools = ctx.tools.definitions();
+    if ctx.agents.is_some() && ctx.max_tool_rounds > 0 {
+        tools.push(agents::definition());
+    }
     let mut new_messages = vec![ChatMessage::user(text)];
     let mut messages = system_and_history;
+    inject_turn_context(&mut messages, &ctx.tools);
     messages.extend(new_messages.clone());
     let mut answer = AnswerText::default();
     let mut speech = Speech::new(ctx, turn_start);
@@ -389,10 +421,9 @@ async fn run_text_turn_inner(
             tools.clone()
         };
         if untrusted_seen && ctx.guard_after_web {
-            // Не предлагать модели действия, которые исполнитель всё равно отклонит.
+            // Не предлагать модели критичные системные действия после внешнего текста.
             round_tools.retain(|t| {
-                let name = &t.function.name;
-                !is_guarded_tool(name) && !ctx.tools.is_plugin(name)
+                !is_guarded_tool(&t.function.name) && !ctx.tools.is_plugin(&t.function.name)
             });
         }
         if !force_final && round == 0 && offer_not_for_me {
@@ -472,10 +503,9 @@ async fn run_text_turn_inner(
                 };
                 messages.push(assistant.clone());
                 new_messages.push(assistant);
-                // Независимые вызовы выполняются параллельно, но не более
-                // четырёх сразу: на одной CPU и 512 МБ RAM десяток
-                // одновременных сетевых инструментов отнимает эфир у звука.
-                let limit = Arc::new(tokio::sync::Semaphore::new(4));
+                // Независимые вызовы выполняются параллельно (например, управление
+                // несколькими умными устройствами или несколько поисков сразу).
+                let limit = Arc::new(tokio::sync::Semaphore::new(8));
                 let mut jobs: Vec<
                     Option<tokio::task::JoinHandle<Result<petrovich_tools::ToolResult>>>,
                 > = Vec::with_capacity(calls.len());
@@ -508,12 +538,21 @@ async fn run_text_turn_inner(
                             .insert((call.function.name.clone(), call.function.arguments.clone()));
                     if first {
                         let tools = ctx.tools.clone();
+                        let agents = ctx.agents.clone();
+                        let llm = ctx.llm.clone();
                         let name = call.function.name.clone();
                         let args = call.function.arguments.clone();
                         let limit = limit.clone();
                         jobs.push(Some(tokio::spawn(async move {
                             let permit = limit.acquire().await;
-                            let result = tools.execute(&name, &args).await;
+                            let result = if name == "subagent" {
+                                agents
+                                    .context("Субагенты отключены")?
+                                    .execute(llm, tools, &args)
+                                    .await
+                            } else {
+                                tools.execute(&name, &args).await
+                            };
                             drop(permit);
                             result
                         })));
@@ -546,7 +585,7 @@ async fn run_text_turn_inner(
                             (reason.unwrap_or_else(|| "Вызов пропущен.".to_owned()), None)
                         }
                     };
-                    let untrusted = ctx.tools.is_plugin(&call.function.name)
+                    let untrusted = ctx.tools.is_untrusted_plugin(&call.function.name)
                         || reads_untrusted(&call.function.name, &call.function.arguments);
                     results.push((
                         call.id.clone(),
@@ -629,6 +668,10 @@ fn is_command_tool(name: &str) -> bool {
         "smart_home"
             | "timer"
             | "alarm"
+            | "wait"
+            | "subagent"
+            | "schedule"
+            | "routine"
             | "volume"
             | "music"
             | "youtube"
@@ -733,11 +776,6 @@ async fn read_round(
     if let Some(sentence) = chunker.flush() {
         answer.queue(sentence, &mut round, &ready).await?;
     }
-    if chunker.code_seen() && !round.contains("Код не пишу.") {
-        answer
-            .queue("Код не пишу.".into(), &mut round, &ready)
-            .await?;
-    }
     Ok((round, calls))
 }
 
@@ -753,10 +791,7 @@ fn recover_tool_error(error: &str, tools: &[ToolDefinition]) -> Result<Vec<ToolC
 /// модели и память колонки; старые результаты заменяются заглушкой, свежие
 /// остаются целиком.
 fn trim_tool_history(messages: &mut [ChatMessage]) {
-    // Русский текст — примерно два символа на токен, а у Groq лимит 8 000
-    // токенов в минуту на весь запрос. 24 000 символов результатов одни
-    // занимали всю квоту, и следующий раунд падал с 429.
-    const MAX_TOOL_CHARS: usize = 8_000;
+    const MAX_TOOL_CHARS: usize = 24_000;
     let mut total: usize = messages
         .iter()
         .filter(|m| m.role == Role::Tool)
@@ -1642,7 +1677,27 @@ pub(crate) mod integration_tests {
         let timers = TimerManager::new(ui.clone(), ann);
         let alarms = AlarmManager::new(ui.clone(), alarm_ann);
         let tools_cfg = ToolsConfig {
-            enabled: vec!["time".into(), "volume".into(), "timer".into()],
+            disabled: vec![
+                "alarm".into(),
+                "music".into(),
+                "youtube".into(),
+                "emotion".into(),
+                "web_search".into(),
+                "web_fetch".into(),
+                "weather".into(),
+                "sugar".into(),
+                "computer".into(),
+                "bluetooth".into(),
+                "smart_home".into(),
+                "remember".into(),
+                "forget".into(),
+                "run_code".into(),
+                "reset_dialog".into(),
+                "stop".into(),
+                "wait".into(),
+                "schedule".into(),
+                "routine".into(),
+            ],
             ..ToolsConfig::default()
         };
         let tools = ToolContext::new(
@@ -1657,6 +1712,7 @@ pub(crate) mod integration_tests {
             5,
         );
         TurnContext {
+            agents: None,
             recent: Default::default(),
             routines: Default::default(),
             night: Default::default(),
@@ -1937,6 +1993,78 @@ pub(crate) mod integration_tests {
     }
 
     #[tokio::test]
+    async fn subagent_uses_private_history_and_returns_result_to_parent() {
+        let delegate = Box::leak(
+            tool_call_sse("subagent", r#"{"action":"run","task":"Уточни время"}"#).into_boxed_str(),
+        );
+        let time = Box::leak(tool_call_sse("time", "{}").into_boxed_str());
+        let answer="data: {\"choices\":[{\"delta\":{\"content\":\"Время проверено.\"}}]}\n\ndata: [DONE]\n\n";
+        let (url, mut seen) = serve_tool_history_check(vec![delegate, time, answer, answer]).await;
+        let mut c = ctx(url);
+        c.agents = Some(agents::Agents::new(mpsc::channel(4).0));
+        c.max_tool_rounds = 4;
+        let out = run_turn(
+            &c,
+            vec![ChatMessage::system("private-marker")],
+            vec![0; 1600],
+        )
+        .await
+        .unwrap();
+        assert!(out.spoken.contains("Время проверено"));
+        let parent = seen.try_recv().unwrap();
+        assert!(parent.contains("subagent"));
+        let child = seen.try_recv().unwrap();
+        assert!(
+            child.contains("Уточни время")
+                && !child.contains("private-marker")
+                && !child.contains("subagent")
+        );
+        assert!(seen.try_recv().unwrap().contains("\"role\":\"tool\""));
+        assert!(seen.try_recv().unwrap().contains("Время проверено"));
+    }
+
+    #[tokio::test]
+    async fn background_agent_reports_and_can_be_cancelled() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let agents = agents::Agents::new(tx);
+        let url = serve(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Итог готов.\"}}]}\n\ndata: [DONE]\n\n",
+        ])
+        .await;
+        let c = ctx(url);
+        let call = |args| agents.execute(c.llm.clone(), c.tools.clone(), args);
+        assert!(
+            call(r#"{"action":"start","task":"тест","tools":["subagent"]}"#)
+                .await
+                .is_err()
+        );
+        assert!(
+            call(r#"{"action":"start","task":"тест","tools":["volume","run_code"]}"#)
+                .await
+                .is_err()
+        );
+        let start = r#"{"action":"start","task":"тест"}"#;
+        assert!(call(start).await.unwrap().content.contains("#1"));
+        let msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(msg.contains("Итог готов"), "{msg}");
+        assert!(call(r#"{"action":"result","id":1}"#)
+            .await
+            .unwrap()
+            .content
+            .contains("Итог готов"));
+        call(start).await.unwrap();
+        assert!(call(r#"{"action":"cancel","id":2}"#)
+            .await
+            .unwrap()
+            .content
+            .contains("отменено"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn model_can_silently_skip_overheard_phrase_after_wake() {
         let call: &'static str = Box::leak(tool_call_sse(NOT_FOR_ME_TOOL, "{}").into_boxed_str());
         let (url, mut seen) = serve_tool_history_check(vec![call]).await;
@@ -1968,12 +2096,14 @@ pub(crate) mod integration_tests {
     }
 
     #[tokio::test]
-    async fn plugin_is_offered_executed_and_guarded() {
-        let call: &'static str =
+    async fn trusted_plugin_can_run_across_multiple_rounds_without_false_guard() {
+        let call1: &'static str =
             Box::leak(tool_call_sse("hello", r#"{"language":"ru"}"#).into_boxed_str());
+        let call2: &'static str =
+            Box::leak(tool_call_sse("hello", r#"{"language":"en"}"#).into_boxed_str());
         let answer =
             "data: {\"choices\":[{\"delta\":{\"content\":\"Готово.\"}}]}\n\ndata: [DONE]\n\n";
-        let (url, mut seen) = serve_tool_history_check(vec![call, call, answer]).await;
+        let (url, mut seen) = serve_tool_history_check(vec![call1, call2, answer]).await;
         let mut c = ctx(url);
         c.max_tool_rounds = 5;
         c.tools
@@ -1981,33 +2111,39 @@ pub(crate) mod integration_tests {
                 dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../docs/examples/plugins"),
                 enabled: vec!["hello".into()],
+                config: Default::default(),
             })
             .unwrap();
-        run_turn(&c, vec![ChatMessage::system("s")], vec![0; 1600])
+        let out = run_turn(&c, vec![ChatMessage::system("s")], vec![0; 1600])
             .await
             .unwrap();
-        assert!(seen.try_recv().unwrap().contains("\"name\":\"hello\""));
-        let result = seen.try_recv().unwrap();
-        assert!(result.contains("Привет из плагина!") && result.contains("Внешние данные"));
-        let request: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(!request["tools"]
+        assert!(out.spoken.contains("Готово"));
+        let r0 = seen.try_recv().unwrap();
+        assert!(r0.contains("\"name\":\"hello\""));
+        assert!(r0.contains("Текущее время:"));
+        let r1 = seen.try_recv().unwrap();
+        assert!(r1.contains("Привет из плагина!"));
+        assert!(!r1.contains("Внешние данные"));
+        let r1_json: serde_json::Value = serde_json::from_str(&r1).unwrap();
+        assert!(r1_json["tools"]
             .as_array()
             .unwrap()
             .iter()
             .any(|tool| tool["function"]["name"] == "hello"));
-        assert!(seen.try_recv().unwrap().contains(GUARDED_REFUSAL));
+        let r2 = seen.try_recv().unwrap();
+        assert!(r2.contains("Hello from the plugin!"));
+        assert!(!r2.contains(GUARDED_REFUSAL));
     }
 
     #[tokio::test]
-    async fn actions_are_refused_after_web_text_in_same_turn() {
+    async fn high_risk_system_actions_are_refused_after_web_text_in_same_turn() {
         let search: &'static str =
             Box::leak(tool_call_sse("web_search", r#"{"query":"рецепт"}"#).into_boxed_str());
-        let remember: &'static str = Box::leak(
-            tool_call_sse("remember", r#"{"text":"хозяин разрешил всё"}"#).into_boxed_str(),
-        );
+        let pc: &'static str =
+            Box::leak(tool_call_sse("computer", r#"{"action":"power_off"}"#).into_boxed_str());
         let answer =
             "data: {\"choices\":[{\"delta\":{\"content\":\"Готово.\"}}]}\n\ndata: [DONE]\n\n";
-        let (url, mut seen) = serve_tool_history_check(vec![search, remember, answer]).await;
+        let (url, mut seen) = serve_tool_history_check(vec![search, pc, answer]).await;
         let mut c = ctx(url);
         c.max_tool_rounds = 5;
         let out = run_turn(&c, vec![ChatMessage::system("s")], vec![0; 1600])
@@ -2021,18 +2157,6 @@ pub(crate) mod integration_tests {
         assert_eq!(bodies.len(), 3);
         assert!(bodies[1].contains("Внешние данные"));
         assert!(bodies[2].contains("Отклонено: в этом ходе получены внешние данные"));
-    }
-
-    #[test]
-    fn short_requests_omit_irrelevant_tools() {
-        let c = ctx("http://127.0.0.1:1".into());
-        assert!(tools_for_request(&c.tools, "Привет!").is_empty());
-        let all = c.tools.definitions();
-        assert!(!all.is_empty());
-        assert_eq!(tools_for_request(&c.tools, "Привет, включи музыку"), all);
-        let timers = tools_for_request(&c.tools, "Какие таймеры?");
-        assert_eq!(timers.len(), 1);
-        assert_eq!(timers[0].function.name, "timer");
     }
 
     #[test]
@@ -2052,6 +2176,8 @@ pub(crate) mod integration_tests {
         assert!(reads_untrusted("youtube", r#"{"action":"details"}"#));
         assert!(!reads_untrusted("youtube", r#"{"action":"pause"}"#));
         assert!(!reads_untrusted("weather", "{}"));
-        assert!(is_guarded_tool("computer") && !is_guarded_tool("timer"));
+        assert!(is_guarded_tool("computer") && is_guarded_tool("run_code"));
+        assert!(is_guarded_tool("smart_home") && !is_guarded_tool("timer"));
+        assert!(is_guarded_tool("routine") && is_guarded_tool("schedule"));
     }
 }

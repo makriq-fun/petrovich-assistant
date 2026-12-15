@@ -445,9 +445,6 @@ impl AudioFrontend {
                 cfg.capture_channels
             );
         }
-        if cfg.downmix_before_vqe {
-            tracing::warn!("downmix_before_vqe игнорируется: VQE требует отдельные каналы");
-        }
         let vqe = match cfg.vqe {
             VqeMode::Off => None,
             VqeMode::Auto | VqeMode::Required => {

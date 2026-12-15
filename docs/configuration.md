@@ -6,6 +6,17 @@
 
 Пример: [config/config.example.toml](../config/config.example.toml).
 
+## Переход на версию 2
+
+Управление ПК вынесено из демона. Для существующего плагина `computer` перенесите `[tools.computer]` в `[plugins.config.computer]` и включите его через `[plugins] enabled`.
+
+Сохраните копию старого файла. Начните с примера v2 и перенесите свои адреса, модели, пути, пороги и настройки устройств. Проверьте конфигурацию командой `petrovichd --config config.toml --check-config` до перезапуска. Установщик не переводит старые параметры автоматически.
+
+- В корне укажите `version = 2`. Вместо `[modules]` задавайте `enabled` в секциях интеграций и `[web_ui]`. Настройки индикации находятся в `[hardware.indication]`.
+- Вместо списка разрешённых встроенных инструментов укажите в `[tools] disabled` все запрещённые. Пустой список открывает все настроенные инструменты. Разрешения плагинов по-прежнему задаются отдельно через `[plugins] enabled`.
+- Настройки веба, погоды, Nightscout, песочницы, Spotify и YouTube находятся в подразделах `[tools.*]`. Встроенный прокси YouTube настраивается в `[tools.youtube.byedpi]`.
+- Удалите `llm.tools`, `audio.downmix_before_vqe`, `[privacy]` и `tools.music_command`. Если использовали смещение `wakeword.sensitivity`, прибавьте его к `threshold` и удалите смещение. Чтобы получить новые инструкции модели, уберите старый `llm.system_prompt`.
+
 ## `[network]`
 
 | Ключ | По умолчанию | Смысл |
@@ -22,8 +33,8 @@
 такой же секрет, как ключ API, поэтому в `config.toml` его можно не писать:
 `${PROXY_URL}` подставляется из `secrets.env` при загрузке, а неизвестная
 переменная останавливает запуск с понятной ошибкой. Подстановка работает во
-всех адресах прокси: `[network] proxy`, `stt/llm/tts/spotify.proxy`,
-`tools.youtube_proxy`, `tools.search_proxy`, `tools.smart_home.proxy`.
+всех адресах прокси: `[network] proxy`, `stt/llm/tts/tools.spotify.proxy`,
+`tools.youtube.proxy`, `tools.web.search_proxy`, `tools.smart_home.proxy`.
 В журналах и в `petrovichctl doctor` пароль заменяется на `***`.
 
 ## `[daemon]`
@@ -57,7 +68,6 @@
 | `aec` | `true` | собственный NLMS, если VQE нет |
 | `denoise` | `true` | шумовой затвор в fallback-тракте |
 | `aec_delay_ms` | `0` | компенсация задержки тракта |
-| `downmix_before_vqe` | `false` | не используется VQE; оставлен для совместимости |
 | `mic_gain` | `0` | усиление PDM-микрофона карты 0, %; 0 — не менять |
 
 `vqe = "required"` останавливает запуск, если библиотека прошивки недоступна.
@@ -71,7 +81,6 @@
 | `model` | `/data/petrovich/models/petrovich.tflite` | openWakeWord-голова «Петрович» |
 | `assets` | `/data/petrovich/assets/oww.bin` | мел + эмбеддинги для openWakeWord |
 | `threshold` | `0.5` | порог срабатывания |
-| `sensitivity` | `0.0` | смещение порога; отрицательное — чувствительнее |
 | `refractory_ms` | `2000` | пауза между срабатываниями |
 | `gain` | `2` | усиление PCM до детектора (0..64) |
 | `min_snr_db` | `10.0` | запас над фоном для 60 мс звука за последние 1,2 с; 0 — без проверки |
@@ -188,7 +197,7 @@ personal/non-commercial использования; не добавляйте и
 | `wake_chime` | `true` | звук активации |
 | `state_chimes` | `true` | звуки «услышал», ожидания ответа, готовности к следующей реплике, «перестал слушать», «остановлено», «очищено», тики громкости |
 | `response_timeout_ms` | `180000` | предел одного хода вместе с озвучкой |
-| `max_tool_rounds` | `20` | раундов вызова инструментов (0..20) |
+| `max_tool_rounds` | `20` | раундов вызова инструментов (0..50) |
 | `local_intents` | `true` | локальный разбор времени, громкости, таймеров и света |
 | `follow_up_after_command` | `false` | слушать уточнение сразу после действия, в примере включено |
 | `reprompt_unclear` | `false` | переспрашивать голосом «Не расслышал» после активации словом; после кнопки переспрос есть всегда |
@@ -250,34 +259,24 @@ chat-модель (например, Gemini через VoidAI), когда от�
 
 | Ключ | По умолчанию | Смысл |
 |---|---|---|
-| `enabled` | `time,timer,alarm,volume,music,youtube,web_search,emotion,web_fetch,weather,sugar,computer,bluetooth,smart_home,remember,forget,reset_dialog,stop` | белый список |
+| `disabled` | `[]` | запрещённые встроенные инструменты |
 | `timeout_ms` | `10000` | обычные инструменты |
-| `web_timeout_ms` | `15000` | веб, погода и сахар |
-| `web_max_bytes` | `1048576` | предел ответа |
-| `search_proxy` | `""` | прокси только для Tavily; пусто — общий `[network] proxy` |
-| `search_api_key_env` | `""` | переменная secrets.env с ключом Tavily; пусто — `web_search` выключен |
-| `web_allow_private` | `false` | только отладка: частные адреса и HTTP |
-| `guard_after_web` | `true` | после веб-контента или ответа плагина до конца хода отклонять вызовы плагинов, `computer`, `smart_home`, `bluetooth`, `remember`, `forget`, `run_code` |
-| `weather_url` | `https://api.open-meteo.com/v1/forecast` | endpoint погоды |
-| `weather_geocoding_url` | `https://geocoding-api.open-meteo.com/v1/search` | геокодинг для города; пусто — только координаты |
-| `weather_latitude` | нет | широта |
-| `weather_longitude` | нет | долгота |
-| `weather_place` | `""` | название в ответе |
-| `nightscout_url` | `""` | базовый URL Nightscout (`https://ns.example`); пусто — `sugar` выключен |
-| `nightscout_token_env` | `""` | переменная secrets.env с access token Nightscout; пусто — без токена |
-| `sandbox_command` | `[]` | argv песочницы; пусто — `run_code` выключен |
-| `sandbox_timeout_ms` | `5000` | предел кода |
-| `music_command` | `[]` | устаревший внешний backend; при включённом Spotify не используется |
-| `youtube_proxy` | `""` | внешний прокси для `youtube`; пусто — встроенный ByeDPI |
-| `computer.host` | нет | адрес ПК; без `[tools.computer]` инструмент выключен |
-| `computer.mac` | нет | MAC для magic packet |
-| `computer.broadcast` | нет | broadcast локальной сети |
-| `computer.wake_port` | `9` | UDP-порт WOL |
-| `computer.ssh_port` | `2222` | порт ограниченного endpoint ПК |
-| `computer.ssh_bin` | нет | клиент SSH (`dbclient`) |
-| `computer.key` | нет | приватный ключ endpoint'а |
-| `computer.home` | `/data/petrovich/pc` | HOME для `dbclient`; ключ хоста — в `<home>/.ssh/known_hosts` |
-| `computer.timeout_ms` | `12000` | предел одной команды ПК |
+| `web.timeout_ms` | `15000` | веб, погода и сахар |
+| `web.max_bytes` | `1048576` | предел ответа |
+| `web.search_proxy` | `""` | прокси только для Tavily; пусто — общий `[network] proxy` |
+| `web.search_api_key_env` | `""` | переменная secrets.env с ключом Tavily; пусто — `web_search` выключен |
+| `web.allow_private` | `false` | только отладка: частные адреса и HTTP |
+| `guard_after_web` | `true` | блокировка чувствительных действий после внешних данных, см. [защиту](security.md) |
+| `weather.url` | `https://api.open-meteo.com/v1/forecast` | endpoint погоды |
+| `weather.geocoding_url` | `https://geocoding-api.open-meteo.com/v1/search` | геокодинг для города; пусто — только координаты |
+| `weather.latitude` | нет | широта |
+| `weather.longitude` | нет | долгота |
+| `weather.place` | `""` | название в ответе |
+| `nightscout.url` | `""` | базовый URL Nightscout (`https://ns.example`); пусто — `sugar` выключен |
+| `nightscout.token_env` | `""` | переменная secrets.env с access token Nightscout; пусто — без токена |
+| `sandbox.command` | `[]` | argv песочницы; пусто — `run_code` выключен |
+| `sandbox.timeout_ms` | `5000` | предел кода |
+| `youtube.proxy` | `""` | внешний прокси для `youtube`; пусто — встроенный ByeDPI |
 | `smart_home.scan_subnet` | `""` | подсеть поиска Tuya; пусто — локальная подсеть |
 | `smart_home.scan_interval_s` | `300` | период поиска пропавших устройств; `0` — только по требованию |
 | `smart_home.cloud_refresh_s` | `3600` | период проверки облака на новые устройства; `0` — только вручную, минимум 300 |
@@ -291,36 +290,22 @@ chat-модель (например, Gemini через VoidAI), когда от�
 | `smart_home.room_aliases` | `{}` | псевдонимы комнат для голоса |
 | `smart_home.aliases` | `{}` | псевдонимы устройств для голоса |
 
-Инструмент доступен, только если он одновременно в `enabled`, настроен и
-разрешён. `weather` требует `weather_url`, а без координат — названного
-города; `web_search` — ключ Tavily в `search_api_key_env`,
-`search_proxy` — отдельный прокси для него (иначе общий); `run_code` — `sandbox_command`;
-`music` — Spotify или `music_command`; `youtube` — `youtube_proxy` или
-встроенный ByeDPI; `remember`/`forget` — `memory.enabled`;
-`sugar` — `nightscout_url`; `computer` — `[tools.computer]`;
-`bluetooth` — программа `bluetoothctl` из BlueZ на колонке;
-`smart_home` — сохранённая сессия после `petrovichctl smart-home login`.
+Для поиска нужен ключ Tavily, для музыки — Spotify, для погоды без координат — название города. Доступ к устройствам Tuya появляется после `petrovichctl smart-home login`. О последовательностях действий читайте в [сценариях](routines.md).
 
 `bluetooth` управляет адаптером колонки: `on` включает его, разрешает
 сопряжение и делает колонку видимой с телефона, `off` выключает, `status`
 только читает состояние. Произвольных команд и оболочки нет. Проверка —
 `petrovichctl bluetooth-test on|off|status`.
 
-`computer` управляет домашним ПК закрытым набором действий: `power_on` и
-`wake` шлют magic packet (включение из выключенного состояния и пробуждение
-из сна), `power_off`, `sleep`, `lock`, `coffee_on`/`coffee_off` и `status`
-идут одной командой на ограниченный SSH-endpoint ПК. Endpoint принимает
-только эти действия; произвольные команды и оболочка невозможны.
-На прошивке нет `openssh-client`, поэтому `ssh_bin` — это `dbclient`
-(dropbear). Ключ и `known_hosts` готовятся при установке; проверка —
-`petrovichctl computer-test`.
+Управление ПК вынесено во [внешний плагин](installation.md#переход-на-внешний-плагин-пк).
+
 `sugar` читает `/api/v1/entries/sgv.json` (только чтение), переводит mg/dL в
 ммоль/л и отдаёт значение, тренд, изменение за ~15 минут и диапазон за
 последние часы; `hours` в вызове задаёт глубину 1..24, по умолчанию 3.
-`nightscout_token_env` — имя переменной из `secrets.env` с access token
+`nightscout.token_env` — имя переменной из `secrets.env` с access token
 Nightscout; для публичного чтения токен не нужен.
 `youtube` не требует отдельной программы: звук извлекается и декодируется
-самим демоном. При пустом `youtube_proxy` включается встроенный ByeDPI;
+самим демоном. При пустом `youtube.proxy` включается встроенный ByeDPI;
 заданный внешний прокси имеет приоритет. Ролик разрешается клиентом visionOS
 через HLS, поэтому длина не ограничена; если он не сработал, остаётся IOS, и
 тогда плеер предупреждает, сколько сервер готов отдать (подробности —
@@ -328,24 +313,7 @@ Nightscout; для публичного чтения токен не нужен.
 Таймеры и будильники сохраняются в `state_dir` и восстанавливаются после
 перезапуска; будильник звонит до `dismiss`/`snooze`.
 
-## `[modules]`
-
-| Ключ | По умолчанию | Смысл |
-|---|---|---|
-| `youtube` | `true` | поиск и звук YouTube в процессе |
-| `web_search` | `true` | Tavily (нужен ключ) |
-| `weather` | `true` | погода Open-Meteo |
-| `nightscout` | `true` | глюкоза, если задан URL |
-| `display` | `true` | экран и светодиоды |
-| `spotify` | `true` | встроенный Spotify Connect |
-| `byedpi` | `true` | встроенный обход YouTube |
-| `smart_home` | `true` | Tuya: QR-вход и локальное управление |
-
-Выключенный модуль не создаёт клиентов, потоков и фоновых задач.
-У `smart_home` без сохранённой сессии инструмент не появляется; после входа
-перезапустите демон.
-
-## `[spotify]`
+## `[tools.spotify]`
 
 | Ключ | По умолчанию | Смысл |
 |---|---|---|
@@ -367,10 +335,10 @@ Connect-устройство регистрируется сразу после 
 сохранение позиции (librespot/Spotify Connect). Для поиска нужен Web API-токен:
 Connect-сессия с паролем/многоразовыми credentials получает его через keymaster,
 а сессия, импортированная access token, — нет. В этом случае поиск идёт через
-Tavily по `site:open.spotify.com` (ключ `[tools] search_api_key_env`), либо
+Tavily по `site:open.spotify.com` (ключ `[tools.web] search_api_key_env`), либо
 нужно задать `client_id` и client secret приложения Spotify.
 
-## `[byedpi]`
+## `[tools.youtube.byedpi]`
 
 | Ключ | По умолчанию | Смысл |
 |---|---|---|
@@ -390,7 +358,7 @@ TCP-сокета ломает поток и исполняется как disord
 разрезов с флагами SNI, например:
 
 ```toml
-[byedpi]
+[tools.youtube.byedpi]
 strategies = [
   "-d1 -s1+s -s3+s -s6+s -s12+s -s14+s -s20+s -s24+s -s30+s -a1",
   "split_sni",
@@ -419,13 +387,6 @@ HTTP-доступностью; при сбое стратегии перебор
 | `auto_brightness` | `true` | подстраивать по датчику света |
 | `light_sensor` | `""` | каталог IIO или файл; пусто — автопоиск `ltr308` |
 | `night_brightness` | `0.15` | минимальная доля яркости ночью |
-
-## `[privacy]`
-
-| Ключ | По умолчанию | Смысл |
-|---|---|---|
-| `check_yandex_connections` | `true` | проверка в диагностике |
-| `yandex_hosts` | список доменов | что считать обращением к Яндексу |
 
 ## Переопределения
 

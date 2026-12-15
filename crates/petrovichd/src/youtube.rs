@@ -90,11 +90,11 @@ fn build_client(cfg: &ToolsConfig, tls12_only: bool) -> Result<reqwest::Client> 
             .with_no_client_auth();
         builder = builder.use_preconfigured_tls(tls);
     }
-    let proxy = cfg.youtube_proxy.trim();
+    let proxy = cfg.youtube.proxy.trim();
     if !proxy.is_empty() {
         builder = builder.proxy(reqwest::Proxy::all(proxy).with_context(|| {
             format!(
-                "youtube_proxy {}",
+                "youtube.proxy {}",
                 petrovich_core::config::redact_proxy(proxy)
             )
         })?);
@@ -167,7 +167,7 @@ impl YouTubePlayer {
             client: build_client(cfg, false)?,
             tls12: build_client(cfg, true)?,
             playback_pcm,
-            proxy: cfg.youtube_proxy.trim().to_owned(),
+            proxy: cfg.youtube.proxy.trim().to_owned(),
             ducked: Arc::new(AtomicBool::new(false)),
             session: Mutex::new(None),
             queue: Mutex::new(VecDeque::new()),
@@ -2596,10 +2596,10 @@ pub async fn check(cfg: &ToolsConfig, query: &str) -> Result<String> {
     );
     out.push_str(&format!(
         "\nпрокси: {}",
-        if cfg.youtube_proxy.trim().is_empty() {
+        if cfg.youtube.proxy.trim().is_empty() {
             "нет"
         } else {
-            cfg.youtube_proxy.trim()
+            cfg.youtube.proxy.trim()
         }
     ));
     Ok(out)

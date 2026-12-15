@@ -404,11 +404,11 @@ async fn parse_sse(resp: Response, tx: mpsc::Sender<LlmEvent>, idle: Duration) {
     }
     if !calls.is_empty() {
         let calls: Vec<ToolCall> = calls
-            .into_values()
-            .filter(|c| !c.name.is_empty())
-            .map(|c| ToolCall {
+            .into_iter()
+            .filter(|(_, c)| !c.name.is_empty())
+            .map(|(idx, c)| ToolCall {
                 id: if c.id.is_empty() {
-                    format!("call_{}", c.name)
+                    format!("call_{idx}_{}", c.name)
                 } else {
                     c.id
                 },
@@ -489,17 +489,21 @@ async fn parse_full(resp: Response, tx: mpsc::Sender<LlmEvent>, idle: Duration) 
     {
         let calls: Vec<ToolCall> = tcs
             .iter()
-            .filter_map(|tc| {
+            .enumerate()
+            .filter_map(|(i, tc)| {
                 let f = tc.get("function")?;
+                let name = f.get("name")?.as_str()?.to_owned();
+                let id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("call_{i}_{name}"));
                 Some(ToolCall {
-                    id: tc
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("call")
-                        .to_owned(),
+                    id,
                     kind: "function".into(),
                     function: FunctionCall {
-                        name: f.get("name")?.as_str()?.to_owned(),
+                        name,
                         arguments: f
                             .get("arguments")
                             .and_then(Value::as_str)

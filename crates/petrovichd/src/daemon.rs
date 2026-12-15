@@ -26,9 +26,10 @@ use petrovich_core::profile::HardwareProfile;
 use petrovich_hw::ButtonEvent;
 use petrovich_providers::llm::OpenAiLlm;
 use petrovich_providers::{stt_from_config, tts_from_config};
+use petrovich_tools::plugins::PluginRuntime;
 use petrovich_tools::timers::{AlarmFired, TimerFired};
 use petrovich_tools::{
-    AlarmManager, Computer, ControlAction, Nightscout, SmartHome, TimerManager, ToolContext,
+    AlarmManager, ControlAction, Nightscout, Scheduler, SmartHome, TimerManager, ToolContext,
     Weather, Web,
 };
 use petrovich_wakeword::WakeWord;
@@ -40,7 +41,6 @@ use tokio::task::JoinHandle;
 use crate::byedpi::ByeDpi;
 use crate::detector_worker::{self, AnalyzedAudio, DetectStage, DetectorControl};
 use crate::ipc::{self, ControlCommand, ControlRequest, ControlResponse};
-use crate::music::CommandMusic;
 #[cfg(feature = "spotify")]
 use crate::netbridge::HttpConnectBridge;
 #[cfg(feature = "spotify")]
@@ -140,7 +140,6 @@ impl Settings {
         cfg.tts.model = self.tts.clone();
         cfg.tts.voice = self.voice.clone();
         cfg.wakeword.threshold = Some(self.threshold);
-        cfg.wakeword.sensitivity = 0.;
         cfg.validate()?;
         Ok(())
     }
@@ -285,7 +284,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             &cfg.wakeword.model,
             &cfg.wakeword.assets,
             cfg.wakeword.threshold,
-            cfg.wakeword.sensitivity,
+            0.0,
             cfg.wakeword.gain,
             cfg.wakeword.refractory_ms,
         )?)
@@ -334,38 +333,33 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     timers.restore().await;
     alarms.restore().await;
     let chime = Arc::new(LocalChime::new(playback.clone(), volume.clone()));
-    let search_key = if cfg.modules.web_search {
+    let search_key = if cfg.tools.web.enabled && !cfg.tools.is_disabled("web_search") {
         loaded
             .secrets
-            .get(&cfg.tools.search_api_key_env)
+            .get(&cfg.tools.web.search_api_key_env)
             .map(str::to_owned)
             .unwrap_or_default()
     } else {
         tracing::info!("веб-поиск выключен в конфигурации");
         String::new()
     };
-    let search_proxy = cfg.proxy_for(&cfg.tools.search_proxy);
+    let search_proxy = cfg.proxy_for(&cfg.tools.web.search_proxy);
     let web = Web::with_search_proxy(
-        cfg.tools.web_timeout_ms,
-        cfg.tools.web_max_bytes,
-        cfg.tools.web_allow_private,
+        cfg.tools.web.timeout_ms,
+        cfg.tools.web.max_bytes,
+        cfg.tools.web.allow_private,
         search_proxy,
     )?
-    .with_fetch_client_proxy(cfg.tools.web_timeout_ms, cfg.network.proxy.trim())?
+    .with_fetch_client_proxy(cfg.tools.web.timeout_ms, cfg.network.proxy.trim())?
     .with_search_api(search_key.clone());
     #[cfg(feature = "spotify")]
     let mut spotify_bridge = None;
-    let command_music = || {
-        CommandMusic::new(cfg.tools.music_command.clone()).map(|m| {
-            let backend = Arc::new(m);
-            backend.monitor_status();
-            backend as Arc<dyn MusicControl>
-        })
-    };
-    let music: Option<Arc<dyn MusicControl>> = if cfg.modules.spotify {
+    let music: Option<Arc<dyn MusicControl>> = if cfg.tools.spotify.enabled
+        && !cfg.tools.is_disabled("music")
+    {
         #[cfg(feature = "spotify")]
         {
-            let mut scfg = cfg.spotify.clone();
+            let mut scfg = cfg.tools.spotify.clone();
             if scfg.cache_dir.is_none() {
                 scfg.cache_dir = Some(cfg.spotify_cache_dir());
             }
@@ -387,8 +381,6 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                     Err(e) => tracing::warn!("Spotify: SOCKS5-мост не запущен: {e:#}"),
                 }
             }
-            // Демон стартует раньше hysteria2: первая попытка может не пройти.
-            // Тогда музыкальный backend остаётся доступен и подключается в фоне.
             match start_resilient(
                 scfg,
                 loaded.secrets.clone(),
@@ -401,18 +393,18 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                 Some(spotify) => Some(spotify),
                 None => {
                     tracing::warn!("Spotify включён, но нет учётных данных; модуль не запущен");
-                    command_music()
+                    None
                 }
             }
         }
         #[cfg(not(feature = "spotify"))]
         {
             tracing::warn!("Spotify включён в конфиге, но бинарник собран без feature `spotify`");
-            command_music()
+            None
         }
     } else {
         tracing::info!("Spotify выключен в конфигурации");
-        command_music()
+        None
     };
     // Мост должен жить столько же, сколько демон: librespot держит
     // постоянные TCP-соединения к Spotify.
@@ -437,12 +429,15 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         None
     };
     #[cfg(feature = "youtube")]
-    let youtube_on = cfg.modules.youtube && cfg.tools.enabled.iter().any(|t| t == "youtube");
+    let youtube_on = cfg.tools.youtube.enabled && !cfg.tools.is_disabled("youtube");
     #[allow(unused_mut)]
     let mut tools_cfg = cfg.tools.clone();
     #[cfg(all(feature = "youtube", feature = "byedpi"))]
-    let byedpi = if youtube_on && cfg.modules.byedpi && cfg.tools.youtube_proxy.trim().is_empty() {
-        match ByeDpi::start(&cfg.byedpi, cfg.byedpi_state_path()).await {
+    let byedpi = if youtube_on
+        && cfg.tools.youtube.byedpi.enabled
+        && cfg.tools.youtube.proxy.trim().is_empty()
+    {
+        match ByeDpi::start(&cfg.tools.youtube.byedpi, cfg.byedpi_state_path()).await {
             Ok(b) => Some(b),
             Err(e) => {
                 tracing::warn!("ByeDPI недоступен: {e:#}");
@@ -450,7 +445,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             }
         }
     } else {
-        if cfg.modules.byedpi && !cfg.tools.youtube_proxy.trim().is_empty() {
+        if cfg.tools.youtube.byedpi.enabled && !cfg.tools.youtube.proxy.trim().is_empty() {
             tracing::info!("YouTube: внешний прокси важнее встроенного ByeDPI");
         }
         None
@@ -460,7 +455,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         if b.is_direct() {
             tracing::info!("YouTube: выбран passthrough, прокси прозрачен");
         }
-        tools_cfg.youtube_proxy = b.proxy_url();
+        tools_cfg.youtube.proxy = b.proxy_url();
     }
     #[cfg(feature = "youtube")]
     let youtube = if youtube_on {
@@ -516,6 +511,8 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         None
     };
     let app_alarms = alarms.clone();
+    let (schedule_notice_tx, mut schedule_notices) = mpsc::channel(16);
+    let scheduler = Scheduler::new(Some(schedule_notice_tx.clone()));
     let mut tools = ToolContext::new(
         volume.clone(),
         music,
@@ -527,70 +524,69 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         tools_cfg.clone(),
         cfg.hardware.volume_step,
     )
+    .with_scheduler(scheduler)
     .with_volume_chimes(cfg.dialog.state_chimes);
-    if let Err(e) = tools.reload_plugins(&cfg.plugins) {
+    let plugin_runtime = PluginRuntime::from_config(
+        cfg.plugins_state_dir(),
+        loaded.secrets.clone(),
+        cfg.network.proxy.clone(),
+        &cfg.plugins,
+    );
+    if let Err(e) = tools.reload_plugins_with_runtime(&cfg.plugins, plugin_runtime) {
         tracing::warn!("{e:#}");
     }
     #[cfg(feature = "youtube")]
     if let Some(yt) = &youtube {
         tools = tools.with_youtube(yt.clone());
     }
-    if cfg.modules.weather && !cfg.tools.weather_url.is_empty() {
-        let weather = match (cfg.tools.weather_latitude, cfg.tools.weather_longitude) {
+    if cfg.tools.weather.enabled && !cfg.tools.weather.url.is_empty() {
+        let weather = match (cfg.tools.weather.latitude, cfg.tools.weather.longitude) {
             (Some(lat), Some(lon)) => Weather::new(
-                cfg.tools.weather_url.clone(),
+                cfg.tools.weather.url.clone(),
                 lat,
                 lon,
-                cfg.tools.weather_place.clone(),
-                cfg.tools.web_timeout_ms,
-                cfg.tools.web_allow_private,
+                cfg.tools.weather.place.clone(),
+                cfg.tools.web.timeout_ms,
+                cfg.tools.web.allow_private,
             )?,
             _ => Weather::without_coordinates(
-                cfg.tools.weather_url.clone(),
-                cfg.tools.web_timeout_ms,
-                cfg.tools.web_allow_private,
+                cfg.tools.weather.url.clone(),
+                cfg.tools.web.timeout_ms,
+                cfg.tools.web.allow_private,
             )?,
         };
         tools = tools.with_weather(
             weather
-                .with_geocoding(cfg.tools.weather_geocoding_url.clone())
+                .with_geocoding(cfg.tools.weather.geocoding_url.clone())
                 .with_proxy(cfg.network.proxy.trim()),
         );
     }
-    if cfg.modules.nightscout && !cfg.tools.nightscout_url.is_empty() {
+    if cfg.tools.nightscout.enabled && !cfg.tools.nightscout.url.is_empty() {
         let token = loaded
             .secrets
-            .get(&cfg.tools.nightscout_token_env)
+            .get(&cfg.tools.nightscout.token_env)
             .unwrap_or_default();
-        if !cfg.tools.nightscout_token_env.is_empty() && token.is_empty() {
+        if !cfg.tools.nightscout.token_env.is_empty() && token.is_empty() {
             tracing::warn!(
                 "Nightscout: {} не задан в secrets.env; запросы без токена",
-                cfg.tools.nightscout_token_env
+                cfg.tools.nightscout.token_env
             );
         }
         tools = tools.with_nightscout(
             Nightscout::new(
-                cfg.tools.nightscout_url.clone(),
+                cfg.tools.nightscout.url.clone(),
                 token,
-                cfg.tools.web_timeout_ms,
-                cfg.tools.web_allow_private,
+                cfg.tools.web.timeout_ms,
+                cfg.tools.web.allow_private,
             )?
             .with_proxy(cfg.network.proxy.trim()),
         );
     }
-    if cfg.tools.enabled.iter().any(|t| t == "computer") {
-        match &cfg.tools.computer {
-            Some(pc) => tools = tools.with_computer(Computer::new(pc.clone())?),
-            None => tracing::warn!(
-                "инструмент computer включён, но [tools.computer] не задан; ПК не управляется"
-            ),
-        }
-    }
     if let Some(memory) = &memory {
         tools = tools.with_memory(memory.clone());
     }
-    if cfg.modules.smart_home
-        && cfg.tools.enabled.iter().any(|t| t == "smart_home")
+    if cfg.tools.smart_home.enabled
+        && !cfg.tools.is_disabled("smart_home")
         && SmartHome::session_present(&cfg.daemon.state_dir)
     {
         match SmartHome::open(
@@ -609,22 +605,10 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             }
             Err(e) => tracing::warn!("умный дом Tuya: {e}"),
         }
-    } else if cfg.modules.smart_home {
+    } else if cfg.tools.smart_home.enabled {
         tracing::debug!("умный дом Tuya: нет сохранённой сессии");
     }
-    let mut hw_cfg = cfg.hardware.clone();
-    let mut indication = cfg.indication.clone();
-    if !cfg.modules.display {
-        hw_cfg.leds = false;
-        hw_cfg.clock = false;
-        hw_cfg.auto_brightness = false;
-        indication.weather = false;
-        indication.glucose = false;
-        indication.playback = false;
-        indication.timer = false;
-        tracing::info!("экран и светодиоды выключены в конфигурации");
-    }
-    let hardware = petrovich_hw::start(profile, &hw_cfg, &indication, ui_rx);
+    let hardware = petrovich_hw::start(profile, &cfg.hardware, &cfg.hardware.indication, ui_rx);
     let mut buttons = hardware.buttons;
 
     let tts_cache = crate::tts_cache::TtsCache::with_disk(
@@ -635,7 +619,11 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     .for_voice(&cfg.tts.model, &cfg.tts.voice);
     let routines = crate::routines::Routines::open(cfg.daemon.state_dir.join("routines.json"))?;
     let mut notices = routines.spawn(tools.clone().with_volume_chimes(false));
+    let routine_tool = routines.clone().into_tool(tools.clone());
+    tools = tools.with_routines(routine_tool);
     let turn = TurnContext {
+        agents: (!cfg.tools.is_disabled("subagent"))
+            .then(|| crate::turn::agents::Agents::new(schedule_notice_tx)),
         routines,
         recent: Default::default(),
         night: cfg.night.clone(),
@@ -716,7 +704,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         }
     };
     #[cfg(feature = "web-ui")]
-    let _webui_guard = if cfg.modules.web_ui {
+    let _webui_guard = if cfg.web_ui.enabled {
         match crate::webui::start(&cfg.web_ui, &loaded.secrets, ipc_tx.clone()).await {
             Ok(g) => Some(g),
             Err(e) => {
@@ -868,6 +856,9 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                 }
             }
             Some(text)=notices.recv(), if app.mode==Mode::Idle && app.announcement.is_none()=>{
+                app.announce(text,None,AfterAnnouncement::Idle);
+            }
+            Some(text)=schedule_notices.recv(), if app.mode==Mode::Idle && app.announcement.is_none()=>{
                 app.announce(text,None,AfterAnnouncement::Idle);
             }
             fired = announce_rx.recv() => {
@@ -1047,7 +1038,7 @@ impl App {
         let threshold = cfg
             .wakeword
             .threshold
-            .map(|v| (v + cfg.wakeword.sensitivity).clamp(0.05, 0.999))
+            .map(|v| v.clamp(0.05, 0.999))
             .unwrap_or(self.initial_threshold);
         self.wake_base_threshold = threshold;
         self.wake_guard.update_config(&cfg.wakeword);
@@ -1056,6 +1047,19 @@ impl App {
         self.apply_wake_threshold();
         self.turn.addressee_check = cfg.dialog.addressee_check;
         self.turn.guard_after_web = cfg.tools.guard_after_web;
+        let plugin_runtime = PluginRuntime::from_config(
+            cfg.plugins_state_dir(),
+            loaded.secrets.clone(),
+            cfg.network.proxy.clone(),
+            &cfg.plugins,
+        );
+        if let Err(e) = self
+            .turn
+            .tools
+            .reload_plugins_with_runtime(&cfg.plugins, plugin_runtime)
+        {
+            tracing::warn!("перезагрузка плагинов: {e:#}");
+        }
         self.turn.tts_cache = crate::tts_cache::TtsCache::with_disk(
             cfg.tts.cache_max_entries,
             cfg.tts_cache_dir(),
@@ -1560,6 +1564,7 @@ impl App {
         let generation = self.generation;
         self.turn.cancelled = Arc::default();
         let mut ctx = self.turn.clone();
+        ctx.tools = ctx.tools.for_turn();
         ctx.origin = origin;
         ctx.playback = self.playback.for_current_generation();
         ctx.tools = ctx

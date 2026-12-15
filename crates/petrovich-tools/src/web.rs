@@ -173,22 +173,41 @@ impl Web {
         !self.search_api_key.is_empty()
     }
 
-    /// Поиск только через Tavily. Устаревшие парсеры SearXNG и DuckDuckGo
-    /// удалены: они ломались от изменений разметки и не давали стабильных
-    /// результатов на колонке.
+    /// Поиск через Tavily с параметрами по умолчанию.
     pub async fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
+        self.search_with_options(query, 5, "basic").await
+    }
+
+    /// Поиск через Tavily с управляемой глубиной (`basic`/`advanced`) и числом результатов.
+    pub async fn search_with_options(
+        &self,
+        query: &str,
+        max_results: usize,
+        depth: &str,
+    ) -> Result<Vec<SearchHit>> {
         if !self.has_search_api() {
             bail!("веб-поиск не настроен: задайте Tavily API-ключ");
         }
-        self.search_tavily(query).await
+        let max_results = max_results.clamp(1, 10);
+        let depth = if depth.eq_ignore_ascii_case("advanced") {
+            "advanced"
+        } else {
+            "basic"
+        };
+        self.search_tavily(query, max_results, depth).await
     }
 
-    async fn search_tavily(&self, query: &str) -> Result<Vec<SearchHit>> {
+    async fn search_tavily(
+        &self,
+        query: &str,
+        max_results: usize,
+        depth: &str,
+    ) -> Result<Vec<SearchHit>> {
         let body = serde_json::json!({
             "query": query,
-            "search_depth": "basic",
-            "max_results": 5,
-            "include_answer": false,
+            "search_depth": depth,
+            "max_results": max_results,
+            "include_answer": true,
             "include_raw_content": false,
         });
         let resp = self
@@ -203,7 +222,7 @@ impl Web {
             bail!("Tavily: HTTP {}", resp.status());
         }
         let bytes = crate::http_read(resp, self.max_bytes).await?;
-        parse_tavily(&bytes)
+        parse_tavily(&bytes, max_results)
     }
 
     async fn validate(&self, raw: &str) -> Result<Url> {
@@ -256,29 +275,43 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-fn parse_tavily(bytes: &[u8]) -> Result<Vec<SearchHit>> {
+fn parse_tavily(bytes: &[u8], max_results: usize) -> Result<Vec<SearchHit>> {
     let v: serde_json::Value = serde_json::from_slice(bytes).context("Tavily: не JSON")?;
+    let mut out = Vec::new();
+    if let Some(answer) = v
+        .get("answer")
+        .and_then(|a| a.as_str())
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        out.push(SearchHit {
+            title: "Краткая сводка".into(),
+            url: String::new(),
+            snippet: answer.chars().take(800).collect(),
+        });
+    }
     let arr = v
         .get("results")
         .and_then(|r| r.as_array())
         .context("Tavily: нет results")?;
-    Ok(arr
-        .iter()
-        .filter_map(|r| {
-            Some(SearchHit {
-                title: r.get("title")?.as_str()?.to_owned(),
-                url: r.get("url")?.as_str()?.to_owned(),
-                snippet: r
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(300)
-                    .collect(),
+    out.extend(
+        arr.iter()
+            .filter_map(|r| {
+                Some(SearchHit {
+                    title: r.get("title")?.as_str()?.to_owned(),
+                    url: r.get("url")?.as_str()?.to_owned(),
+                    snippet: r
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(600)
+                        .collect(),
+                })
             })
-        })
-        .take(5)
-        .collect())
+            .take(max_results),
+    );
+    Ok(out)
 }
 
 fn check_scheme(url: &Url) -> Result<()> {
@@ -383,7 +416,7 @@ mod tests {
     #[test]
     fn parses_tavily_results() {
         let body = r#"{"results":[{"title":"A","url":"https://a","content":"one"},{"title":"B","url":"https://b","content":"two"}]}"#;
-        let hits = parse_tavily(body.as_bytes()).unwrap();
+        let hits = parse_tavily(body.as_bytes(), 5).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].title, "A");
         assert_eq!(hits[0].url, "https://a");

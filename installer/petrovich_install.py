@@ -835,7 +835,7 @@ def install(args) -> int:
             r"""
 set -eu
 D=/data/petrovich
-for d in releases backups models assets state log staging packaging pc/.ssh; do mkdir -p "$D/$d"; done
+for d in releases backups models assets state log staging packaging; do mkdir -p "$D/$d"; done
 cp -f "$D/current/supervise.sh" "$D/supervise.sh" 2>/dev/null || true
 """
         )
@@ -865,16 +865,6 @@ cp -f "$D/current/supervise.sh" "$D/supervise.sh" 2>/dev/null || true
         upload_file(
             t, ROOT / "assets/oww.bin", f"{DEVICE_ROOT}/assets/oww.bin", "644", skip_unchanged=True
         )
-        if args.pc_ssh_bin:
-            upload_file(
-                t, Path(args.pc_ssh_bin), f"{DEVICE_ROOT}/pc/dbclient", "755"
-            )
-        if args.pc_key:
-            upload_secret(t, Path(args.pc_key), f"{DEVICE_ROOT}/pc/client-key")
-        if args.pc_known_hosts:
-            upload_secret(
-                t, Path(args.pc_known_hosts), f"{DEVICE_ROOT}/pc/.ssh/known_hosts"
-            )
         # Конфигурация: существующую не затираем без явного файла.
         if args.config:
             upload_file(t, Path(args.config), f"{DEVICE_ROOT}/config.toml", "644")
@@ -1221,7 +1211,7 @@ def install_byedpi(args) -> int:
         return 0
     t.script(script)
     print("Внешний byedpi удалён: обход блокировок YouTube встроен в petrovichd.")
-    print("Он включается через [modules] byedpi = true, отдельный прокси не нужен.")
+    print("Он включается через [tools.youtube.byedpi] enabled = true, отдельный прокси не нужен.")
     return 0
 
 
@@ -1374,9 +1364,6 @@ def update(args) -> int:
         args.config = None
         args.secrets = None
         args.wakeword_model = None
-        args.pc_ssh_bin = None
-        args.pc_key = None
-        args.pc_known_hosts = None
         args.always_backup = True
         args.allow_unknown_model = False
         return install(args)
@@ -1406,9 +1393,6 @@ def main(argv=None) -> int:
         s.add_argument("--config")
         s.add_argument("--secrets")
         s.add_argument("--wakeword-model")
-        s.add_argument("--pc-ssh-bin", help="dbclient для управления ПК")
-        s.add_argument("--pc-key", help="приватный ключ endpoint'а ПК")
-        s.add_argument("--pc-known-hosts", help="known_hosts с ключом хоста ПК")
         s.add_argument("--always-backup", action="store_true")
         s.add_argument("--allow-unknown-model", action="store_true")
         s.set_defaults(func=install)

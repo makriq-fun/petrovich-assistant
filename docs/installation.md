@@ -51,19 +51,17 @@ $EDITOR config.toml secrets.env
 Минимум:
 
 - `[stt]`, `[llm]`, `[tts]` — провайдеры и ключи;
-- `[tools] weather_url` — погода; координаты задают место по умолчанию,
+- `[tools.weather] url` — погода; координаты задают место по умолчанию,
   без них работает поиск по названному городу;
-- `[tools] search_api_key_env` — имя переменной с ключом Tavily; без ключа
+- `[tools.web] search_api_key_env` — имя переменной с ключом Tavily; без ключа
   `web_search` недоступен;
-- `[tools] nightscout_url` — Nightscout для вопроса о сахаре; при закрытом
-  чтении `nightscout_token_env` — имя токена в `secrets.env`;
-- `[spotify]`/`[modules] spotify` — встроенный Spotify Connect; без логина
+- `[tools.nightscout] url` — Nightscout для вопроса о сахаре; при закрытом
+  чтении `nightscout.token_env` — имя токена в `secrets.env`;
+- `[tools.spotify]` — встроенный Spotify Connect; без логина
   или access token модуль не запускается. Для голосового поиска при входе
-  по access token нужен Tavily-ключ или `spotify.client_id` + secret;
-- `[tools] sandbox_command` — только если действительно нужен `run_code`;
-- `[tools.computer]` — управление домашним ПК; без секции инструмент
-  недоступен;
-- `[modules] smart_home` и `[tools.smart_home]` — локальное управление Tuya;
+  по access token нужен Tavily-ключ или `tools.spotify.client_id` + secret;
+- `[tools.sandbox] command` — только если действительно нужен `run_code`;
+- `[tools.smart_home]` — локальное управление Tuya;
   перед использованием один раз выполните `petrovichctl smart-home login`
   (QR-код). Без сохранённой сессии инструмент не появляется;
 - `[hardware] model = "auto"`.
@@ -129,33 +127,13 @@ python3 installer/petrovich_install.py --ssh-host station --dry-run install
 Старые модели из `/data/skynet`, `/data/jarvis` и `/data/opt/wakeword` не
 импортируются.
 
-## Управление ПК
+## Переход на внешний плагин ПК
 
-ПК должен принимать ограниченный SSH-endpoint: `command="..."` в
-`authorized_keys`, закрытый список действий, без PTY и проброса портов.
-Файлы для колонки — `dbclient`, приватный ключ и `known_hosts` с ключом хоста
-ПК. Установщик умеет положить их сразу:
-
-```bash
-python3 installer/petrovich_install.py --ssh-host station install \
-  --config config.toml --secrets secrets.env \
-  --pc-ssh-bin ./dbclient \
-  --pc-key ./client-key \
-  --pc-known-hosts ./known_hosts
-```
-
-Файлы окажутся в `/data/petrovich/pc/` с правами `0755` у `dbclient` и
-`0600` у ключей. Без флагов положите их туда вручную; путь к `dbclient`
-задаётся в `[tools.computer] ssh_bin`. Проверка:
-
-```bash
-/data/petrovich/current/petrovichctl --config /data/petrovich/config.toml computer-test
-```
-
-Добавьте `"computer"` в `[tools] enabled` (в примере он уже есть) и
-раскомментируйте `[tools.computer]`.
+Перед обновлением перенесите раздел `[tools.computer]` в `[plugins.config.computer]` и установите плагин `computer` по [инструкции для плагинов](plugins.md). Добавьте его в `plugins.enabled` только если хотите разрешить управление ПК. Если плагин не нужен, удалите старый раздел. Файлы в `/data/petrovich/pc` можно использовать повторно. Установщик больше не загружает их по флагам `--pc-*`.
 
 ## Обновление
+
+При переходе с v1 сначала [перенесите настройки](configuration.md#переход-на-версию-2).
 
 ```bash
 scripts/build.sh

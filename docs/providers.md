@@ -80,12 +80,11 @@ api_key_env = "PETROVICH_LLM_API_KEY"
 temperature = 0.4
 max_tokens = 2000
 stream = true
-tools = true
 timeout_ms = 60000
 retries = 2
 # self-hosted HTTPS с собственным CA:
 # tls_ca_file = "/data/petrovich/certs/local-ca.crt"
-system_prompt = "..."
+# system_prompt = "..."
 ```
 
 `POST {base_url}/chat/completions`. При `stream=true` разбирается SSE:
@@ -155,10 +154,7 @@ timeout_ms = 60000
 Стандартный путь — встроенный Spotify Connect на librespot в `petrovichd`:
 
 ```toml
-[modules]
-spotify = true
-
-[spotify]
+[tools.spotify]
 device_name = "Петрович"
 username = "user@example.com"
 # Для входа достаточно пароля или access token; после первого входа
@@ -176,21 +172,10 @@ username = "user@example.com"
 сохранение позиции. Поиск использует токен уже авторизованной Connect-сессии.
 Если сессия импортирована старым access token, keymaster недоступен: тогда
 работает резервный поиск Tavily по ссылкам `open.spotify.com` (нужен ключ
-`[tools] search_api_key_env`) или client credentials приложения Spotify.
+`[tools.web] search_api_key_env`) или client credentials приложения Spotify.
 Без этого поиск честно сообщает об ошибке, а не подменяет Spotify на YouTube.
 
-Устаревший внешний backend остаётся только как совместимость; при включённом
-Spotify он не используется:
-
-```toml
-[tools]
-music_command = ["/data/opt/spotify-connect/spotiya", "--{action}"]
-# альтернатива для своей обёртки:
-# music_command = ["/data/petrovich/music.sh", "{action}"]
-```
-
-Если Spotify выключен и `music_command` пуст, инструмент `music` не
-публикуется для LLM. `play` без названия продолжает текущий трек, `play` с
+При отключённом Spotify инструмент `music` недоступен. `play` без названия продолжает текущий трек, `play` с
 `query` запускает поиск; также доступны pause/resume/next/previous/status,
 seek, seek_to, queue и sleep.
 Перед `load`/`play` демон активирует устройство Connect: без этого librespot
@@ -230,20 +215,20 @@ LLM отдаёт текст дельтами; `SentenceChunker` режет ег�
 Погода — не отдельный провайдер, а инструмент:
 
 ```toml
-[tools]
-weather_url = "https://api.open-meteo.com/v1/forecast"
-weather_geocoding_url = "https://geocoding-api.open-meteo.com/v1/search"
-weather_latitude = 55.7558
-weather_longitude = 37.6173
-weather_place = "Москва"
+[tools.weather]
+url = "https://api.open-meteo.com/v1/forecast"
+geocoding_url = "https://geocoding-api.open-meteo.com/v1/search"
+latitude = 55.7558
+longitude = 37.6173
+place = "Москва"
 ```
 
 Open-Meteo не требует ключа. Ответ содержит текущую температуру, ощущаемую,
 влажность, ветер, осадки и дневной диапазон; коды WMO переводятся на русский.
 Endpoint можно заменить совместимым. Координаты задают место по умолчанию;
 `location` в вызове инструмента ищется через геокодинг. Без координат
-инструмент работает только с явно названным городом. Если `weather_url`
-пуст, инструмент не публикуется для LLM.
+инструмент работает только с явно названным городом. Если `weather.url`
+пуст, инструмент погоды недоступен.
 
 ## Проверка
 
@@ -267,11 +252,9 @@ DASH-аудио MP4: демон читает его range-запросами, н
 Пример:
 
 ```toml
-[tools]
-enabled = ["time", "timer", "alarm", "volume", "music", "youtube", "emotion",
-           "web_fetch", "weather", "reset_dialog", "stop"]
+[tools.youtube]
 # Пусто — встроенный ByeDPI. Заданный внешний прокси имеет приоритет.
-youtube_proxy = ""
+proxy = ""
 ```
 
 Действия: `play` (ссылка, id или поисковый запрос), `pause`, `resume`,
@@ -286,10 +269,7 @@ ByeDPI-подобный обход встроен в `petrovichd`; отдель�
 запросы YouTube. Остальной трафик идёт напрямую.
 
 ```toml
-[modules]
-byedpi = true
-
-[byedpi]
+[tools.youtube.byedpi]
 listen_port = 0          # 0 — свободный
 refresh_s = 300
 probe_timeout_ms = 4000
@@ -302,7 +282,7 @@ probe_video = "jNQXAC9IVRw"
 `state/byedpi.json` и периодически перепроверяет, когда YouTube не играет.
 При сбое перебирает заново, не меняя системные настройки сети.
 
-Если `tools.youtube_proxy` задан явно, он имеет приоритет: встроенный
+Если `tools.youtube.proxy` задан явно, он имеет приоритет: встроенный
 ByeDPI не запускается. Это оставляет возможность использовать внешний
 SOCKS5/HTTP-прокси.
 
@@ -324,4 +304,4 @@ SOCKS5/HTTP-прокси.
 или первый пакет (DASH). Если медиахост `googlevideo.com` недоступен,
 инструмент вернёт ошибку, а не включит тишину. Если провайдер режет сам
 `googlevideo.com` по SNI и встроенные стратегии не помогают, укажите в
-`youtube_proxy` рабочий SOCKS5/HTTP-прокси (подойдёт локальный VPN-туннель).
+`youtube.proxy` рабочий SOCKS5/HTTP-прокси (подойдёт локальный VPN-туннель).

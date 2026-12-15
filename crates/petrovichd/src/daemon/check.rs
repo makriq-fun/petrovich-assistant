@@ -113,8 +113,8 @@ pub fn check(loaded: &LoadedConfig) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("быстрые команды: {e:#}"))?;
         println!("быстрые команды: {}", cfg.commands.model.display());
     }
-    println!("инструменты: {:?}", cfg.tools.enabled);
-    if cfg.tools.weather_latitude.is_some() && cfg.tools.weather_longitude.is_some() {
+    println!("отключённые инструменты: {:?}", cfg.tools.disabled);
+    if cfg.tools.weather.latitude.is_some() && cfg.tools.weather.longitude.is_some() {
         println!("погода: включена");
     }
     println!("конфигурация корректна: {}", loaded.path.display());

@@ -64,6 +64,9 @@ struct Request {
     action: Action,
     #[serde(default)]
     target: Option<String>,
+    /// Список целей для одновременного управления несколькими устройствами.
+    #[serde(default)]
+    targets: Option<Vec<String>>,
     #[serde(default)]
     room: Option<String>,
     #[serde(default)]
@@ -221,6 +224,20 @@ impl SmartHome {
             }
         }
         Ok(msg)
+    }
+
+    /// Проверяет, однозначно ли разрешается цель в известное устройство Tuya.
+    /// Нужна локальному роутеру, чтобы не перехватывать команды для плагинов.
+    pub fn can_resolve_single(&self, target: &str) -> bool {
+        let Ok(records) = self.inner.records.read() else {
+            return false;
+        };
+        let eff = self.effective_config();
+        let policies = policies_for(&records);
+        matches!(
+            select(&records, &policies, &eff, Some(target), None, SelectMode::Control),
+            Ok(sel) if sel.clarification.is_none() && sel.indices.len() == 1
+        )
     }
 
     /// Только однозначная цель. Исходное состояние нужно для голосовой отмены.
@@ -455,13 +472,12 @@ impl SmartHome {
         }
         let description = format!(
             "Управление умным домом Tuya по локальной сети. Комнаты и устройства: {summary}.{hints} \
-             action=list — список; state — состояние; set — включить/выключить, яркость, цвет, \
-             температура, режим; adjust — изменить на delta (теплее/холоднее, ярче/тусклее); \
-             set_alias — запомнить псевдоним (alias + target, например «лампа» → «A61»); \
-             set_default — назначить основное устройство (target + опционально category). \
-             В target используй точное название устройства, псевдоним или «лампа»/«свет». \
-             Если задан псевдоним или основное устройство — сразу применяй его без уточнений. \
-             Неизвестные, запрещённые и критичные устройства недоступны."
+             action=list — список устройств и доступных режимов; state — состояние; set — включить/выключить, \
+             яркость, цвет (#RRGGBB), температура света, режим; adjust — изменить на delta (ярче/тусклее, теплее/холоднее); \
+             set_alias — запомнить псевдоним (alias + target); set_default — назначить основное устройство (target + опционально category). \
+             Для одновременного управления несколькими устройствами передавай targets: [\"Устройство 1\", \"Устройство 2\"], \
+             либо вызывай smart_home несколько раз параллельно (если у устройств разные параметры). \
+             Если задан псевдоним или основное устройство — сразу применяй без уточнений."
         );
         ToolDefinition::new(
             "smart_home",
@@ -471,6 +487,7 @@ impl SmartHome {
                 "properties": {
                     "action": {"type": "string", "enum": ["list", "state", "set", "adjust", "set_alias", "set_default"]},
                     "target": {"type": "string", "maxLength": 120},
+                    "targets": {"type": "array", "items": {"type": "string", "maxLength": 120}, "minItems": 1, "maxItems": 16},
                     "room": {"type": "string", "maxLength": 80},
                     "alias": {"type": "string", "maxLength": 80},
                     "category": {"type": "string", "maxLength": 40},
@@ -541,7 +558,19 @@ impl SmartHome {
             let kind = kind_of(record);
             let caps = catalog::capabilities(record);
             let features = match &caps {
-                Ok(caps) if caps.has_control() => caps.feature_labels().join(", "),
+                Ok(caps) if caps.has_control() => {
+                    let mut labels: Vec<String> = caps
+                        .feature_labels()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    if let Some(mode_dp) = &caps.mode {
+                        if !mode_dp.format.values.is_empty() {
+                            labels.push(format!("режимы: {}", mode_dp.format.values.join("/")));
+                        }
+                    }
+                    labels.join(", ")
+                }
                 Ok(_) => "только чтение".to_owned(),
                 Err(reason) => format!("локально недоступно: {reason}"),
             };
@@ -620,12 +649,17 @@ impl SmartHome {
 
     async fn apply_text(&self, request: &Request) -> Result<String> {
         let eff = self.effective_config();
-        if request
-            .target
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or_default()
-            .is_empty()
+        let has_targets = request
+            .targets
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|t| !t.trim().is_empty()));
+        if !has_targets
+            && request
+                .target
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
             && request
                 .room
                 .as_deref()
@@ -814,15 +848,83 @@ impl SmartHome {
         mode: SelectMode,
     ) -> Result<Selection> {
         let eff = self.effective_config();
-        select(
-            records,
-            policies,
-            &eff,
-            request.target.as_deref(),
-            request.room.as_deref(),
-            mode,
-        )
-        .map_err(anyhow::Error::msg)
+        let mut explicit_list: Vec<String> = request
+            .targets
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if explicit_list.is_empty() {
+            let direct = select(
+                records,
+                policies,
+                &eff,
+                request.target.as_deref(),
+                request.room.as_deref(),
+                mode,
+            );
+            if direct.is_ok() {
+                return direct.map_err(anyhow::Error::msg);
+            }
+            if let Some(raw) = request.target.as_deref() {
+                let parts: Vec<String> = raw
+                    .split(',')
+                    .flat_map(|seg| seg.split(" и "))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.len() > 1 {
+                    explicit_list = parts;
+                } else {
+                    return direct.map_err(anyhow::Error::msg);
+                }
+            } else {
+                return direct.map_err(anyhow::Error::msg);
+            }
+        }
+        let mut indices = Vec::new();
+        let mut clarifications = Vec::new();
+        let mut errors = Vec::new();
+        for item in &explicit_list {
+            match select(
+                records,
+                policies,
+                &eff,
+                Some(item.as_str()),
+                request.room.as_deref(),
+                mode,
+            ) {
+                Ok(sel) => {
+                    if let Some(c) = sel.clarification {
+                        clarifications.push(c);
+                    }
+                    for idx in sel.indices {
+                        if !indices.contains(&idx) {
+                            indices.push(idx);
+                        }
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            bail!("{}", errors.join("; "));
+        }
+        if !indices.is_empty() && clarifications.is_empty() {
+            return Ok(Selection {
+                indices,
+                clarification: None,
+            });
+        }
+        if !clarifications.is_empty() {
+            return Ok(Selection {
+                indices: Vec::new(),
+                clarification: Some(clarifications.join(" ")),
+            });
+        }
+        bail!("{}", errors.join("; "))
     }
 
     fn timeout(&self) -> Duration {
@@ -1358,6 +1460,16 @@ impl Request {
 }
 
 fn validate_request(request: &Request) -> Result<()> {
+    if let Some(targets) = &request.targets {
+        if request.target.is_some()
+            || !(1..=16).contains(&targets.len())
+            || targets
+                .iter()
+                .any(|t| t.trim().is_empty() || t.chars().count() > 120)
+        {
+            bail!("укажите либо target, либо targets с 1–16 непустыми названиями до 120 символов");
+        }
+    }
     if request.brightness.is_some_and(|v| v > 100) {
         bail!("яркость должна быть 0..100");
     }
@@ -1811,6 +1923,27 @@ mod tests {
         let home = SmartHome::open(SmartHomeConfig::default(), dir.path(), "")
             .await
             .unwrap();
+        let mut strip = record("dj", "Спальня");
+        strip.id = "strip".into();
+        strip.name = "Лента".into();
+        let records = vec![record("dj", "Спальня"), strip];
+        let policies = policies_for(&records);
+        let mut req: Request = serde_json::from_value(
+            json!({"action":"set","power":true,"targets":["Лампа","Лента","Лампа"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            home.select(&records, &policies, &req, SelectMode::Control)
+                .unwrap()
+                .indices,
+            vec![0, 1]
+        );
+        req.targets = Some(vec!["Лампа".into(), "Несуществующий прибор".into()]);
+        assert!(home
+            .select(&records, &policies, &req, SelectMode::Control)
+            .is_err());
+        req.targets = Some(vec![]);
+        assert!(validate_request(&req).is_err());
         let list = home.execute(&json!({"action":"list"})).await.unwrap();
         assert!(list.contains("Лампа"), "{list}");
         assert!(!list.contains("Замок"), "{list}");

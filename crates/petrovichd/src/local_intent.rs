@@ -292,29 +292,35 @@ pub async fn try_handle(text: &str, tools: &ToolContext, recent: &Recent) -> Opt
     }
     if tools.is_tool_enabled("smart_home") {
         if let Some((power, Some(target))) = parse_simple_power(&norm) {
-            let (id, old) = match snapshot(tools, &target).await {
-                Some((id, p, _)) => (id, p),
-                None => (target, None),
-            };
-            let args = json!({"action":"set","target":id,"power":power});
-            match tools.execute("smart_home", &args.to_string()).await {
-                Ok(r) if r.content.starts_with("Готово.") && !r.content.contains("Не удалось") =>
-                {
-                    if let Some(old) = old {
-                        recent.save(Action::Light(
-                            id.clone(),
-                            json!({"action":"set","target":id,"power":old}),
-                            0,
-                        ));
+            // Перехватываем только если Tuya однозначно знает это устройство.
+            // Иначе отдаём в LLM (например, устройством управляет плагин или
+            // требуется уточнение/несколько устройств).
+            if tools
+                .smart_home()
+                .is_some_and(|sh| sh.can_resolve_single(&target))
+            {
+                let (id, old) = match snapshot(tools, &target).await {
+                    Some((id, p, _)) => (id, p),
+                    None => (target, None),
+                };
+                let args = json!({"action":"set","target":id,"power":power});
+                if let Ok(r) = tools.execute("smart_home", &args.to_string()).await {
+                    if r.content.starts_with("Готово.") && !r.content.contains("Не удалось")
+                    {
+                        if let Some(old) = old {
+                            recent.save(Action::Light(
+                                id.clone(),
+                                json!({"action":"set","target":id,"power":old}),
+                                0,
+                            ));
+                        }
+                        return light_reply(if power {
+                            "Включил."
+                        } else {
+                            "Выключил."
+                        });
                     }
-                    return light_reply(if power {
-                        "Включил."
-                    } else {
-                        "Выключил."
-                    });
                 }
-                Ok(r) => return reply(r.content),
-                Err(_) => return reply("Не удалось переключить устройство."),
             }
         }
     }

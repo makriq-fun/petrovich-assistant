@@ -63,11 +63,6 @@ enum Cmd {
         #[arg(default_value_t = 3)]
         hours: u64,
     },
-    /// Проверить управление ПК; --wake дополнительно шлёт magic packet
-    ComputerTest {
-        #[arg(long)]
-        wake: bool,
-    },
     /// Проверить Bluetooth: on, off или status
     BluetoothTest {
         #[arg(default_value = "status")]
@@ -246,7 +241,6 @@ fn main() -> Result<()> {
         Cmd::LlmTest { text } => llm_test(&loaded, &text),
         Cmd::WeatherTest => weather_test(&loaded),
         Cmd::SugarTest { hours } => sugar_test(&loaded, hours),
-        Cmd::ComputerTest { wake } => computer_test(&loaded, wake),
         Cmd::BluetoothTest { action } => {
             tokio::runtime::Runtime::new()?.block_on(bluetooth_test(&action))
         }
@@ -513,7 +507,12 @@ fn plugins_cmd(loaded: &petrovich_core::LoadedConfig, cmd: PluginsCmd) -> Result
                         };
                         println!(
                             "{name} [{state}] {}",
-                            plugin.definition().function.description
+                            plugin
+                                .definitions()
+                                .iter()
+                                .map(|d| d.function.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         );
                     }
                     Err(e) => println!("{name} [ошибка] {e:#}"),
@@ -522,13 +521,16 @@ fn plugins_cmd(loaded: &petrovich_core::LoadedConfig, cmd: PluginsCmd) -> Result
         }
         PluginsCmd::Info { name } => {
             let plugin = Plugin::inspect(&cfg.dir, &name)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&plugin.definition().function)?
-            );
+            println!("{}", serde_json::to_string_pretty(&plugin.definitions())?);
         }
         PluginsCmd::Test { name, args } => {
-            let (plugins, errors) = Plugins::load(cfg);
+            let runtime = petrovich_tools::plugins::PluginRuntime::from_config(
+                loaded.config.plugins_state_dir(),
+                loaded.secrets.clone(),
+                loaded.config.network.proxy.clone(),
+                cfg,
+            );
+            let (plugins, errors) = Plugins::load_with_runtime(cfg, runtime);
             for error in errors {
                 eprintln!("{error}");
             }
@@ -824,7 +826,7 @@ fn status(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
     }
     println!("LLM: {} ({})", cfg.llm.model, cfg.llm.base_url);
     println!("STT: {:?}, TTS: {:?}", cfg.stt.provider, cfg.tts.provider);
-    println!("инструменты: {:?}", cfg.tools.enabled);
+    println!("отключённые инструменты: {:?}", cfg.tools.disabled);
     Ok(())
 }
 
@@ -878,8 +880,8 @@ fn doctor(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
         ("STT", cfg.proxy_for(&cfg.stt.proxy)),
         ("LLM", cfg.proxy_for(&cfg.llm.proxy)),
         ("TTS", cfg.proxy_for(&cfg.tts.proxy)),
-        ("Tavily", cfg.proxy_for(&cfg.tools.search_proxy)),
-        ("Spotify", cfg.proxy_for(&cfg.spotify.proxy)),
+        ("Tavily", cfg.proxy_for(&cfg.tools.web.search_proxy)),
+        ("Spotify", cfg.proxy_for(&cfg.tools.spotify.proxy)),
     ] {
         let p = proxy.trim();
         if p.is_empty() {
@@ -997,7 +999,7 @@ fn doctor(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
     } else {
         fail("Quasar или maind работают: возможны обращения к Яндексу");
     }
-    let ips = resolve_hosts(&cfg.privacy.yandex_hosts);
+    let ips = resolve_hosts(&default_yandex_hosts());
     if ips.is_empty() {
         ok("домены Яндекса не разрешаются");
     } else {
@@ -1096,7 +1098,7 @@ fn wake_test(loaded: &petrovich_core::LoadedConfig, path: &Path) -> Result<()> {
         &cfg.wakeword.model,
         &cfg.wakeword.assets,
         cfg.wakeword.threshold,
-        cfg.wakeword.sensitivity,
+        0.0,
         cfg.wakeword.gain,
         cfg.wakeword.refractory_ms,
     )?;
@@ -1147,6 +1149,21 @@ fn commands_test(loaded: &petrovich_core::LoadedConfig, path: &Path) -> Result<(
         pcm.len() * 1000 / 16_000
     );
     Ok(())
+}
+
+fn default_yandex_hosts() -> Vec<String> {
+    [
+        "yandex.net",
+        "yandex.ru",
+        "yandex.com",
+        "alice.yandex.net",
+        "uniproxy.alice.yandex.net",
+        "clck.yandex.net",
+        "quasar.yandex.net",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 fn resolve_hosts(hosts: &[String]) -> Vec<IpAddr> {
@@ -1278,18 +1295,20 @@ fn light_test(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
 fn weather_test(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
     let t = &loaded.config.tools;
     let lat = t
-        .weather_latitude
+        .weather
+        .latitude
         .ok_or_else(|| anyhow::anyhow!("нет weather_latitude"))?;
     let lon = t
-        .weather_longitude
+        .weather
+        .longitude
         .ok_or_else(|| anyhow::anyhow!("нет weather_longitude"))?;
     let w = petrovich_tools::Weather::new(
-        t.weather_url.clone(),
+        t.weather.url.clone(),
         lat,
         lon,
-        t.weather_place.clone(),
-        t.web_timeout_ms,
-        t.web_allow_private,
+        t.weather.place.clone(),
+        t.web.timeout_ms,
+        t.web.allow_private,
     )?
     .with_proxy(loaded.config.network.proxy.trim());
     let rt = tokio::runtime::Runtime::new()?;
@@ -1299,40 +1318,22 @@ fn weather_test(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
 
 fn sugar_test(loaded: &petrovich_core::LoadedConfig, hours: u64) -> Result<()> {
     let t = &loaded.config.tools;
-    if t.nightscout_url.is_empty() {
-        bail!("Nightscout не настроен: tools.nightscout_url пуст");
+    if t.nightscout.url.is_empty() {
+        bail!("Nightscout не настроен: tools.nightscout.url пуст");
     }
     let token = loaded
         .secrets
-        .get(&t.nightscout_token_env)
+        .get(&t.nightscout.token_env)
         .unwrap_or_default();
     let ns = petrovich_tools::Nightscout::new(
-        t.nightscout_url.clone(),
+        t.nightscout.url.clone(),
         token,
-        t.web_timeout_ms,
-        t.web_allow_private,
+        t.web.timeout_ms,
+        t.web.allow_private,
     )?
     .with_proxy(loaded.config.network.proxy.trim());
     let rt = tokio::runtime::Runtime::new()?;
     println!("{}", rt.block_on(ns.sugar(Some(hours)))?);
-    Ok(())
-}
-
-fn computer_test(loaded: &petrovich_core::LoadedConfig, wake: bool) -> Result<()> {
-    let cfg = loaded
-        .config
-        .tools
-        .computer
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("[tools.computer] не задан"))?;
-    let pc = petrovich_tools::Computer::new(cfg)?;
-    let rt = tokio::runtime::Runtime::new()?;
-    if wake {
-        rt.block_on(pc.wake())?;
-        println!("magic packet отправлен на {}", pc.config().mac);
-    }
-    let answer = rt.block_on(pc.probe())?;
-    println!("ПК на связи: {}", answer.trim());
     Ok(())
 }
 
@@ -1351,7 +1352,7 @@ fn fetch_test(loaded: &petrovich_core::LoadedConfig, url: &str, proxy: Option<&s
     // напрямую, а не через network.proxy. Явный --proxy задаёт прокси.
     let proxy = proxy.unwrap_or("").trim();
     let web =
-        petrovich_tools::Web::with_fetch_proxy(t.web_timeout_ms, t.web_max_bytes, false, proxy)?;
+        petrovich_tools::Web::with_fetch_proxy(t.web.timeout_ms, t.web.max_bytes, false, proxy)?;
     let rt = tokio::runtime::Runtime::new()?;
     let page = rt.block_on(web.fetch(url))?;
     println!(
@@ -1371,19 +1372,19 @@ fn search_test(loaded: &petrovich_core::LoadedConfig, query: &str) -> Result<()>
     let t = &loaded.config.tools;
     let search_key = loaded
         .secrets
-        .get(&t.search_api_key_env)
+        .get(&t.web.search_api_key_env)
         .map(str::to_owned)
         .unwrap_or_default();
     if search_key.is_empty() {
         anyhow::bail!("поиск не настроен: нужен ключ Tavily в secrets.env");
     }
     let web = petrovich_tools::Web::with_search_proxy(
-        t.web_timeout_ms,
-        t.web_max_bytes,
-        t.web_allow_private,
-        loaded.config.proxy_for(&t.search_proxy),
+        t.web.timeout_ms,
+        t.web.max_bytes,
+        t.web.allow_private,
+        loaded.config.proxy_for(&t.web.search_proxy),
     )?
-    .with_fetch_client_proxy(t.web_timeout_ms, loaded.config.network.proxy.trim())?
+    .with_fetch_client_proxy(t.web.timeout_ms, loaded.config.network.proxy.trim())?
     .with_search_api(search_key);
     let rt = tokio::runtime::Runtime::new()?;
     let hits = rt.block_on(web.search(query))?;

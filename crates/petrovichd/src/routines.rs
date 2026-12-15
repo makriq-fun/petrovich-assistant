@@ -22,6 +22,18 @@ enum Step {
     Power(String, bool),
     Pause,
     Shutdown,
+    Tool {
+        tool: String,
+        #[serde(default = "default_tool_args")]
+        args: serde_json::Value,
+    },
+    Wait {
+        seconds: f64,
+    },
+}
+
+fn default_tool_args() -> serde_json::Value {
+    json!({})
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Rule {
@@ -171,17 +183,23 @@ impl Rule {
                     out.push(s.clone());
                     continue;
                 }
+                Step::Wait { seconds } => {
+                    let s = seconds.clamp(0.1, 300.0);
+                    tokio::time::sleep(Duration::from_secs_f64(s)).await;
+                    continue;
+                }
                 Step::Weather => ("weather", json!({})),
                 Step::Power(t, p) => ("smart_home", json!({"action":"set","target":t,"power":p})),
                 Step::Pause => ("music", json!({"action":"pause"})),
                 Step::Shutdown => ("computer", json!({"action":"power_off"})),
+                Step::Tool { tool, args } => (tool.as_str(), args.clone()),
             };
             match tools.execute(name, &args.to_string()).await {
                 Ok(r)
                     if name == "weather"
-                        || name == "smart_home"
+                        || (name == "smart_home"
                             && (!r.content.starts_with("Готово.")
-                                || r.content.contains("Не удалось")) =>
+                                || r.content.contains("Не удалось"))) =>
                 {
                     out.push(r.content)
                 }
@@ -272,11 +290,18 @@ impl Routines {
         .iter()
         .any(|p| n.starts_with(p))
         {
-            return Some(
-                self.edit(None, Some(text))
-                    .await
-                    .unwrap_or_else(|e| format!("Не сохранил. {e}.")),
-            );
+            // Простой быстрый разбор работает для базовых команд; сложные
+            // сценарии (плагины, цвета, паузы, несколько устройств) отдаём в LLM.
+            if tools.has_plugins() {
+                let rule = parse(text, Local::now().timestamp()).ok()?;
+                if rule.steps.iter().any(|step| matches!(step, Step::Power(target, _) if !tools.smart_home().is_some_and(|home| home.can_resolve_single(target)))) {
+                    return None;
+                }
+            }
+            if let Ok(msg) = self.edit(None, Some(text)).await {
+                return Some(msg);
+            }
+            return None;
         }
         if let Some(id) = n.strip_prefix("удали сценарий ").and_then(parse_ru_number) {
             return Some(
@@ -290,9 +315,183 @@ impl Routines {
             .lock()
             .await
             .iter()
-            .find(|r| matches!(&r.trigger,Trigger::Phrase(s) if *s==n))
+            .find(|r| matches!(&r.trigger, Trigger::Phrase(s) if *s == n))
             .cloned()?;
         Some(rule.run(tools).await)
+    }
+
+    pub async fn add_structured(
+        &self,
+        spec: serde_json::Value,
+        tools: &ToolContext,
+    ) -> Result<String> {
+        let trigger_obj = spec
+            .get("trigger")
+            .and_then(|v| v.as_object())
+            .context("routine: нужен trigger")?;
+        let ttype = trigger_obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .context("routine: нужен trigger.type")?;
+        let (trigger, default_label) = match ttype {
+            "phrase" => {
+                let raw = trigger_obj
+                    .get("phrase")
+                    .and_then(|v| v.as_str())
+                    .context("routine: для trigger=phrase нужна phrase")?;
+                let key = normalize_phrase(raw);
+                ensure!(
+                    !key.is_empty()
+                        && !["стоп", "отмена", "пауза", "повтори"].contains(&key.as_str()),
+                    "routine: недопустимая фраза активации"
+                );
+                (Trigger::Phrase(key.clone()), format!("Фраза «{key}»"))
+            }
+            "daily" => {
+                let raw = trigger_obj
+                    .get("time")
+                    .and_then(|v| v.as_str())
+                    .context("routine: для trigger=daily нужно time (HH:MM)")?;
+                let t = chrono::NaiveTime::parse_from_str(raw.trim(), "%H:%M")
+                    .map_err(|_| anyhow::anyhow!("routine: time должен быть HH:MM"))?;
+                let minutes = t.hour() * 60 + t.minute();
+                (
+                    Trigger::Daily(minutes),
+                    format!("Каждый день в {:02}:{:02}", t.hour(), t.minute()),
+                )
+            }
+            "once" => {
+                let delay_s = trigger_obj
+                    .get("delay_s")
+                    .and_then(|v| v.as_u64())
+                    .context("routine: для trigger=once нужен delay_s")?;
+                ensure!(
+                    (1..=365 * 86_400).contains(&delay_s),
+                    "routine: delay_s вне 1..31536000"
+                );
+                (
+                    Trigger::Once(Local::now().timestamp() + delay_s as i64),
+                    format!("Через {delay_s} с"),
+                )
+            }
+            "computer" => (Trigger::Computer, "При включении ПК".to_owned()),
+            other => bail!("routine: неизвестный trigger.type {other}"),
+        };
+
+        let raw_steps = spec
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .context("routine: нужен непустой массив steps")?;
+        ensure!(
+            !raw_steps.is_empty() && raw_steps.len() <= 20,
+            "routine: укажите от 1 до 20 шагов"
+        );
+        let mut steps = Vec::with_capacity(raw_steps.len());
+        for (i, item) in raw_steps.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .with_context(|| format!("routine: шаг {} должен быть объектом", i + 1))?;
+            ensure!(
+                ["tool", "say", "wait_s"]
+                    .iter()
+                    .filter(|key| obj.contains_key(**key))
+                    .count()
+                    == 1,
+                "routine: шаг {} должен содержать одно действие",
+                i + 1
+            );
+            if let Some(wait_s) = obj.get("wait_s").and_then(|v| v.as_f64()) {
+                ensure!(
+                    wait_s.is_finite() && (0.1..=300.0).contains(&wait_s),
+                    "routine: шаг {}: wait_s вне 0.1..300",
+                    i + 1
+                );
+                steps.push(Step::Wait { seconds: wait_s });
+                continue;
+            }
+            if let Some(say) = obj
+                .get("say")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                steps.push(Step::Say(say.chars().take(400).collect()));
+                continue;
+            }
+            let tool = obj
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .with_context(|| {
+                    format!(
+                        "routine: шаг {} должен содержать tool, wait_s или say",
+                        i + 1
+                    )
+                })?;
+            ensure!(
+                !matches!(tool, "routine" | "reset_dialog" | "stop" | "not_for_me"),
+                "routine: инструмент {tool} нельзя вызывать из сценария"
+            );
+            ensure!(
+                tools.is_tool_enabled(tool),
+                "routine: инструмент {tool} недоступен или отключён"
+            );
+            let args = obj.get("args").cloned().unwrap_or_else(|| json!({}));
+            ensure!(
+                args.is_object(),
+                "routine: шаг {}: args должен быть JSON-объектом",
+                i + 1
+            );
+            steps.push(Step::Tool {
+                tool: tool.to_owned(),
+                args,
+            });
+        }
+
+        let name = spec
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect::<String>())
+            .unwrap_or(default_label);
+
+        let mut rules = self.rules.lock().await;
+        let mut next = rules.clone();
+        ensure!(next.len() < 64, "лимит 64 сценария");
+        if matches!(trigger, Trigger::Phrase(_)) {
+            next.retain(|r| r.trigger != trigger);
+        }
+        let id = rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        next.push(Rule {
+            id,
+            text: name.clone(),
+            trigger,
+            steps,
+            last_day: None,
+        });
+        self.commit(&mut rules, next)?;
+        Ok(format!("Сохранил сценарий «{name}» (id {id})."))
+    }
+
+    pub async fn run_by_id(&self, id: u64, tools: &ToolContext) -> Result<String> {
+        let rule = self
+            .rules
+            .lock()
+            .await
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
+            .with_context(|| format!("сценарий {id} не найден"))?;
+        Ok(rule.run(tools).await)
+    }
+
+    pub fn into_tool(self, tools: ToolContext) -> Arc<dyn petrovich_core::ports::RoutineControl> {
+        Arc::new(RoutineToolAdapter {
+            routines: self,
+            tools,
+        })
     }
     async fn due(&self, now: chrono::DateTime<Local>, online: bool) -> Result<Vec<Rule>> {
         let mut rules = self.rules.lock().await;
@@ -405,9 +604,96 @@ impl Routines {
     }
 }
 
+struct RoutineToolAdapter {
+    routines: Routines,
+    tools: ToolContext,
+}
+
+#[async_trait::async_trait]
+impl petrovich_core::ports::RoutineControl for RoutineToolAdapter {
+    async fn list(&self) -> petrovich_core::Result<String> {
+        let all = self.routines.list().await;
+        if all.is_empty() {
+            return Ok("Сценариев нет.".into());
+        }
+        let mut out = String::new();
+        for r in all {
+            out.push_str(&format!(
+                "id {}: {} (шагов: {})\n",
+                r.id,
+                r.text,
+                r.steps.len()
+            ));
+        }
+        Ok(out.trim_end().to_owned())
+    }
+
+    async fn add(&self, spec: serde_json::Value) -> petrovich_core::Result<String> {
+        self.routines
+            .add_structured(spec, &self.tools)
+            .await
+            .map_err(|e| petrovich_core::Error::External(format!("{e:#}")))
+    }
+
+    async fn delete(&self, id: u64) -> petrovich_core::Result<String> {
+        self.routines
+            .edit(Some(id), None)
+            .await
+            .map_err(|e| petrovich_core::Error::External(format!("{e:#}")))
+    }
+
+    async fn run(&self, id: u64) -> petrovich_core::Result<String> {
+        self.routines
+            .run_by_id(id, &self.tools)
+            .await
+            .map_err(|e| petrovich_core::Error::External(format!("{e:#}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn structured_rule_persists_and_checks_plugin_availability() {
+        let mut tools = crate::turn::integration_tests::ctx("http://localhost".into()).tools;
+        let mut cfg = petrovich_core::config::PluginsConfig {
+            dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/examples/plugins"),
+            enabled: vec!["hello".into()],
+            config: Default::default(),
+        };
+        tools.reload_plugins(&cfg).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "structured-{}-{}.json",
+            std::process::id(),
+            Local::now().timestamp_micros()
+        ));
+        let rules = Routines::open(path.clone()).unwrap();
+        let spec = json!({"trigger":{"type":"phrase","phrase":"проверка"},"steps":[
+            {"tool":"hello","args":{"language":"ru"}},{"wait_s":0.1},{"say":"Конец"}
+        ]});
+        assert!(rules
+            .voice("Когда скажу вечер, включи ленту", &tools)
+            .await
+            .is_none());
+        assert!(rules.list().await.is_empty());
+        rules.add_structured(spec.clone(), &tools).await.unwrap();
+        let restored = Routines::open(path.clone()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            restored.voice("Проверка", &tools).await.as_deref(),
+            Some("Конец")
+        );
+        cfg.enabled.clear();
+        tools.reload_plugins(&cfg).unwrap();
+        assert!(restored.add_structured(spec, &tools).await.is_err());
+        assert!(restored
+            .run_by_id(1, &tools)
+            .await
+            .unwrap()
+            .contains("Не удалось"));
+    }
+
     #[test]
     fn supported_phrases_and_restrictions() {
         let r = parse("Когда скажу «я спать», выключи свет, музыку и компьютер", 0).unwrap();
