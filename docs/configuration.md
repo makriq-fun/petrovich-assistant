@@ -70,7 +70,7 @@
 | `enabled` | `true` | локальная активация |
 | `model` | `/data/petrovich/models/petrovich.tflite` | openWakeWord-голова «Петрович» |
 | `assets` | `/data/petrovich/assets/oww.bin` | мел + эмбеддинги для openWakeWord |
-| `threshold` | `0.4` | порог срабатывания |
+| `threshold` | `0.5` | порог срабатывания |
 | `sensitivity` | `0.0` | смещение порога; отрицательное — чувствительнее |
 | `refractory_ms` | `2000` | пауза между срабатываниями |
 | `gain` | `2` | усиление PCM до детектора (0..64) |

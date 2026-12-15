@@ -705,7 +705,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     );
     let started = Instant::now();
     let detect_ctrl = DetectorControl::new(started, cfg.dialog.barge_in);
-    let settings = Settings::from_config(&cfg, wake.as_ref().map(|w| w.threshold()).unwrap_or(0.4));
+    let settings = Settings::from_config(&cfg, wake.as_ref().map(|w| w.threshold()).unwrap_or(0.5));
     let mut analyzed = detector_worker::spawn(capture, wake, commands, detect_ctrl.clone())?;
     let (ipc_tx, mut ipc_rx) = mpsc::channel::<ControlRequest>(16);
     let _ipc_guard = match ipc::start(&cfg.control_socket_path(), ipc_tx.clone()) {

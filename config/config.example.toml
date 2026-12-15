@@ -50,7 +50,7 @@ enabled = true
 model = "/data/petrovich/models/petrovich.tflite"
 assets = "/data/petrovich/assets/oww.bin"
 # 0.4 при двух подряд кадрах: тихая речь срабатывает, шум — нет.
-threshold = 0.4
+threshold = 0.5
 # Смещение к порогу модели: -0.1 делает срабатывание чаще.
 sensitivity = 0.0
 refractory_ms = 2000
