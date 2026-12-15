@@ -3,7 +3,7 @@
 //! Детектор иногда принимает за «Петрович» реплику из телевизора, чужой
 //! разговор или гул. Здесь три слоя защиты поверх порога модели.
 //!
-//! 1. **Уровень звука.** Пик за 2,5 с перед срабатыванием должен быть
+//! 1. **Уровень звука.** Уровень хотя бы 60 мс звука за 1,2 с перед срабатыванием должен быть
 //!    громче шумовой полки на `wakeword.min_snr_db`. Если слово произнесли
 //!    рядом, оно громче фона. Тихий гул и далёкий телевизор после усиления
 //!    `gain` выглядят для модели похоже, но по уровню не проходят. Порог
@@ -31,12 +31,10 @@ use serde::Serialize;
 /// проходить даже на пике надбавки.
 const THRESHOLD_CAP: f32 = 0.95;
 
-/// Окно, по которому меряется уровень перед срабатыванием. Совпадает с
-/// пре-роллом активации (`vad.activation_pre_roll_ms`, 2,5 с): по его
-/// уровню в журнале колонки откалиброван `wakeword.min_snr_db`.
-pub const LEVEL_WINDOW_MS: u64 = 2_500;
+/// Окно перед срабатыванием. Более старые звуки не подтверждают имя.
+pub const LEVEL_WINDOW_MS: u64 = 1_200;
 
-/// Пиковый уровень последних кадров перед срабатыванием.
+/// Уровни последних кадров перед срабатыванием.
 pub struct LevelWindow {
     levels: VecDeque<(f32, usize)>,
     samples: usize,
@@ -61,8 +59,13 @@ impl LevelWindow {
         if samples.is_empty() {
             return;
         }
-        self.levels
-            .push_back((petrovich_audio::vad::dbfs(samples), samples.len()));
+        // Большой блок с одним щелчком не должен считаться целиком громким.
+        let frame_samples =
+            self.capacity * petrovich_audio::vad::FRAME_MS as usize / LEVEL_WINDOW_MS as usize;
+        for frame in samples.chunks(frame_samples.max(1)) {
+            self.levels
+                .push_back((petrovich_audio::vad::dbfs(frame), frame.len()));
+        }
         self.samples += samples.len();
         while self.samples > self.capacity && self.levels.len() > 1 {
             if let Some((_, n)) = self.levels.pop_front() {
@@ -71,8 +74,21 @@ impl LevelWindow {
         }
     }
 
-    pub fn peak_db(&self) -> Option<f32> {
-        self.levels.iter().map(|(db, _)| *db).reduce(f32::max)
+    /// Уровень, который суммарно превышен хотя бы 60 мс в окне.
+    pub fn sustained_db(&self, rate: u32) -> Option<f32> {
+        if self.levels.is_empty() {
+            return None;
+        }
+        let mut frames: Vec<_> = self.levels.iter().copied().collect();
+        frames.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let mut remaining = rate as usize * 60 / 1000;
+        for (db, len) in frames {
+            if len >= remaining {
+                return Some(db);
+            }
+            remaining -= len;
+        }
+        Some(-120.0)
     }
 
     pub fn clear(&mut self) {
@@ -339,15 +355,17 @@ mod tests {
     }
 
     #[test]
-    fn level_window_keeps_recent_peak() {
-        let mut w = LevelWindow::new(1_600);
-        w.push(&vec![10_000i16; 800]);
-        let loud = w.peak_db().unwrap();
-        w.push(&vec![10i16; 800]);
-        assert!((w.peak_db().unwrap() - loud).abs() < 1e-3);
-        w.push(&vec![10i16; 800]);
-        assert!(w.peak_db().unwrap() < loud - 40.0);
+    fn level_window_ignores_clicks_and_old_sounds() {
+        let mut w = LevelWindow::for_rate(16000);
+        let mut block = vec![0; 3200];
+        block[500] = 32000;
+        w.push(&block);
+        assert!(w.sustained_db(16000).unwrap() < -90.0);
+        w.push(&[1000; 1600]);
+        assert!(w.sustained_db(16000).unwrap() > -40.0);
+        w.push(&[0; 19200]);
+        assert!(w.sustained_db(16000).unwrap() < -90.0);
         w.clear();
-        assert!(w.peak_db().is_none());
+        assert_eq!(w.sustained_db(16000), None);
     }
 }

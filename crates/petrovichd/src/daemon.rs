@@ -223,6 +223,7 @@ struct App {
     /// Звук до активации: «Петрович, какая погода?» без паузы после имени.
     pre_roll: VecDeque<Vec<i16>>,
     pre_roll_samples: usize,
+    progress_at: Option<tokio::time::Instant>,
     volume_requests: mpsc::Sender<i32>,
     music: Option<Arc<dyn MusicControl>>,
     chime: Arc<LocalChime>,
@@ -760,6 +761,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         youtube,
         alarms: app_alarms,
         pre_roll: VecDeque::new(),
+        progress_at: None,
         pre_roll_samples: (cfg.audio.sample_rate as u64 * cfg.vad.activation_pre_roll_ms / 1000)
             as usize,
         volume_requests,
@@ -814,6 +816,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
+        let progress = app.progress_at;
         let follow = async move {
             match deadline {
                 Some(d) => tokio::time::sleep_until(d).await,
@@ -835,6 +838,13 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             Some(req) = ipc_rx.recv() => {
                 app.on_control(req).await;
             }
+            _ = async move {
+                if let Some(at) = progress {
+                    tokio::time::sleep_until(at).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => app.on_progress(),
             _ = ticker.tick() => {
                 app.tick();
                 if app.ringing_alarm.as_ref().is_some_and(|alarm| !alarm.is_active()) {
@@ -949,7 +959,15 @@ fn error_reason(error: &str) -> Option<&'static str> {
     if e.contains("отмен") || e.contains("tts") || e.contains("alsa") {
         return None;
     }
-    if e.contains("tool_use_failed") || e.contains("did not match schema") {
+    let status = |code: &str| {
+        e.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part == code)
+    };
+    if status("429") || e.contains("rate limit") {
+        Some("Сервис временно ограничил запросы. Попробуй чуть позже.")
+    } else if status("413") || e.contains("context_length_exceeded") {
+        Some("Запрос слишком длинный. Попробуй спросить короче.")
+    } else if e.contains("tool_use_failed") || e.contains("did not match schema") {
         Some("Модель не смогла выполнить действие.")
     } else if e.contains("распознаван") {
         Some("Распознавание речи сейчас недоступно.")
@@ -1168,6 +1186,7 @@ impl App {
 
     fn enter_idle(&mut self) {
         self.mode = Mode::Idle;
+        self.progress_at = None;
         #[cfg(feature = "youtube")]
         if let Some(yt) = &self.youtube {
             yt.unduck();
@@ -1187,6 +1206,7 @@ impl App {
 
     fn enter_processing(&mut self) {
         self.mode = Mode::Thinking;
+        self.progress_at = None;
         self.follow_deadline = None;
         self.hard_deadline = None;
         self.pre_roll.clear();
@@ -1197,6 +1217,7 @@ impl App {
 
     fn enter_listening(&mut self, follow_up: bool, preserve_utterance: bool) {
         self.mode = Mode::Listening;
+        self.progress_at = None;
         self.follow_up = follow_up;
         if !preserve_utterance {
             self.vad.reset_utterance();
@@ -1288,34 +1309,20 @@ impl App {
             self.pre_roll.clear();
             return;
         }
-        let buffered: Vec<Vec<i16>> = self.pre_roll.drain(..).collect();
-        let pre_db = buffered
-            .iter()
-            .map(|b| petrovich_audio::vad::dbfs(b))
-            .fold(-120.0f32, f32::max);
-        tracing::info!(
-            "активация: пре-ролл {} блоков, максимум {pre_db:.1} dBFS",
-            buffered.len()
-        );
-        for samples in buffered {
-            let was_in_speech = self.vad.in_speech();
-            let utts = self.vad.push(&samples);
-            if let Some(d) = listen_deadline(
-                tokio::time::Instant::now(),
-                self.vad.in_speech(),
-                was_in_speech,
-                self.hard_deadline,
-                self.max_utterance_ms,
-                self.dialog.follow_up_ms,
-            ) {
-                self.follow_deadline = Some(d);
-            }
-            if let Some(u) = utts.into_iter().next() {
-                tracing::info!("фраза из пре-ролла: {} мс, отправляю в STT", u.speech_ms);
-                self.start_turn(u.samples);
-                return;
-            }
+        // Пре-ролл нужен STT для имени и начала слитной команды. Если
+        // пропустить его через VAD, пауза после имени завершит запись.
+        let wait = Duration::from_millis(self.dialog.listen_timeout_ms.min(4_000));
+        self.follow_deadline = Some(tokio::time::Instant::now() + wait);
+    }
+
+    fn with_activation_audio(&mut self, pcm: Vec<i16>) -> Vec<i16> {
+        if self.pre_roll.is_empty() || !self.wake_guard.is_pending() {
+            return pcm;
         }
+        let mut audio = Vec::with_capacity(self.pre_roll_samples + pcm.len());
+        audio.extend(self.pre_roll.drain(..).flatten());
+        audio.extend(pcm);
+        audio
     }
 
     fn duck_for_listening(&mut self) {
@@ -1410,6 +1417,7 @@ impl App {
                 Mode::Idle => {
                     if self.playback.is_playing() {
                         self.pre_roll.clear();
+                        self.wake_levels.clear();
                         continue;
                     }
                     // Фон обновляет шумовую полку до активации.
@@ -1419,7 +1427,7 @@ impl App {
                     self.remember_pre_roll(&frame.samples);
                     self.wake_levels.push(&frame.samples);
                     if let Some(d) = item.wake_hit {
-                        let peak = self.wake_levels.peak_db();
+                        let peak = self.wake_levels.sustained_db(self.vad.sample_rate());
                         let noise = self.vad.noise_db();
                         if !self.wake_guard.admit(peak, noise) {
                             tracing::info!(
@@ -1526,6 +1534,7 @@ impl App {
     }
 
     fn start_turn(&mut self, pcm: Vec<i16>) {
+        let pcm = self.with_activation_audio(pcm);
         self.start_request(RequestInput::Voice(pcm));
     }
     fn start_request(&mut self, input: RequestInput) {
@@ -1543,6 +1552,9 @@ impl App {
         self.enter_processing();
         if matches!(input, RequestInput::Voice(_)) {
             self.feedback(ChimeSound::Heard, UiNotice::Heard);
+            if self.dialog.state_chimes && !self.follow_up && !self.turn.night.active() {
+                self.progress_at = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+            }
         }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -1575,8 +1587,24 @@ impl App {
         }));
     }
 
+    fn on_progress(&mut self) {
+        self.progress_at = None;
+        if self.mode != Mode::Thinking
+            || !self.dialog.state_chimes
+            || self.turn.night.active()
+            || self.task.as_ref().is_none_or(|task| task.is_finished())
+        {
+            return;
+        }
+        if !self.playback.is_playing() {
+            self.play_feedback(ChimeSound::Thinking);
+        }
+        self.progress_at = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+    }
+
     fn on_speech_started(&mut self, generation: u64) {
         if self.mode == Mode::Thinking && generation == self.generation {
+            self.progress_at = None;
             let _ = self.ui.send(UiEvent::State(VoiceState::Speaking));
         }
     }
@@ -1586,6 +1614,7 @@ impl App {
             return;
         }
         self.task = None;
+        self.progress_at = None;
         let remote = self.reply.is_some();
         if let Some(reply) = self.reply.take() {
             let resp = match &ev.result {
@@ -1713,12 +1742,9 @@ impl App {
                 tracing::warn!("ход диалога: {e}");
                 self.playback.stop();
                 self.feedback(ChimeSound::Error, UiNotice::Error);
-                // Распознавание упало до того, как стало ясно, звал ли кто-то
-                // Петровича: после активации голосом хватит сигнала ошибки.
-                let unconfirmed =
-                    self.wake_guard.is_pending() && e.to_lowercase().contains("распознаван");
+                // Не будим дом и не комментируем фоновый шум в follow-up.
                 match error_reason(&e) {
-                    Some(reason) if !unconfirmed => {
+                    Some(reason) if !self.follow_up && !self.turn.night.active() => {
                         self.announce(reason, None, AfterAnnouncement::Idle);
                     }
                     _ => self.enter_idle(),
@@ -1743,6 +1769,7 @@ impl App {
     }
 
     fn abort_turn(&mut self) {
+        self.progress_at = None;
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(ControlResponse::err("запрос отменён"));
         }
@@ -1861,6 +1888,7 @@ mod deadline_tests {
             youtube: None,
             alarms,
             pre_roll: VecDeque::new(),
+            progress_at: None,
             pre_roll_samples: 0,
             volume_requests: mpsc::channel(1).0,
             music: None,
@@ -1974,6 +2002,40 @@ mod deadline_tests {
         assert_eq!(app.mode, Mode::Listening);
         assert!(app.announcement.is_none());
         assert!(app.retry_available);
+    }
+
+    #[tokio::test]
+    async fn wake_audio_is_kept_but_does_not_close_command_during_pause() {
+        for pause_ms in [0, 1800, 3200] {
+            let mut app = test_app();
+            app.dialog.wake_chime = false;
+            app.wake_guard.begin();
+            app.pre_roll.push_back(vec![2000; 16000]);
+            app.activate(true);
+            assert!(!app.vad.in_speech());
+            assert!(app.vad.push(&vec![0; pause_ms * 16]).is_empty());
+            assert!(app.vad.push(&vec![3000; 8000]).is_empty());
+            let command = app.vad.finish().unwrap();
+            assert_eq!(command.voiced_ms, 500);
+            let audio = app.with_activation_audio(command.samples);
+            assert!(audio.starts_with(&[2000; 16000]));
+            assert!(audio.ends_with(&[3000; 8000]));
+            assert!(app.pre_roll.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_stops_on_speech_or_cancellation() {
+        let mut app = test_app();
+        app.enter_processing();
+        app.progress_at = Some(tokio::time::Instant::now());
+        app.on_speech_started(app.generation.wrapping_add(1));
+        assert!(app.progress_at.is_some());
+        app.on_speech_started(app.generation);
+        assert!(app.progress_at.is_none());
+        app.progress_at = Some(tokio::time::Instant::now());
+        app.abort_turn();
+        assert!(app.progress_at.is_none());
     }
 
     fn voice_wake(app: &mut App) {
@@ -2202,6 +2264,12 @@ mod deadline_tests {
         );
         assert_eq!(
             error_reason("превышено время ответа"),
+            Some("Сервис не ответил вовремя.")
+        );
+        assert!(error_reason("HTTP 429").unwrap().contains("ограничил"));
+        assert!(error_reason("HTTP 413").unwrap().contains("длинный"));
+        assert_eq!(
+            error_reason("LLM timeout 14290 ms"),
             Some("Сервис не ответил вовремя.")
         );
         assert_eq!(error_reason("поручение отменено"), None);

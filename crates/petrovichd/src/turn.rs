@@ -224,6 +224,45 @@ pub async fn run_text_turn(
     run_text_turn_inner(ctx, system_and_history, text, speak, 0, Instant::now()).await
 }
 
+/// Только однозначные запросы. Произвольные и составные фразы сохраняют
+/// весь набор инструментов, включая установленные пользователем плагины.
+fn tools_for_request(ctx: &ToolContext, text: &str) -> Vec<ToolDefinition> {
+    let phrase = crate::local_intent::normalize_phrase(text);
+    let names: &[&str] = match phrase.as_str() {
+        "привет"
+        | "здравствуй"
+        | "здравствуйте"
+        | "спасибо"
+        | "большое спасибо"
+        | "как дела"
+        | "доброе утро"
+        | "добрый день"
+        | "добрый вечер" => return Vec::new(),
+        "погода"
+        | "какая погода"
+        | "какая сейчас погода"
+        | "какая погода сегодня"
+        | "погода на завтра"
+        | "какая завтра погода"
+        | "сколько градусов на улице" => &["weather"],
+        "какие таймеры" | "сколько осталось на таймере" => {
+            &["timer"]
+        }
+        "какие будильники" | "когда будильник" => &["alarm"],
+        _ => return ctx.definitions(),
+    };
+    let selected: Vec<_> = ctx
+        .definitions()
+        .into_iter()
+        .filter(|t| names.contains(&t.function.name.as_str()))
+        .collect();
+    if selected.is_empty() {
+        ctx.definitions()
+    } else {
+        selected
+    }
+}
+
 async fn run_text_turn_inner(
     ctx: &TurnContext,
     system_and_history: Vec<ChatMessage>,
@@ -315,10 +354,10 @@ async fn run_text_turn_inner(
             timings,
         });
     }
+    let tools = tools_for_request(&ctx.tools, &text);
     let mut new_messages = vec![ChatMessage::user(text)];
     let mut messages = system_and_history;
     messages.extend(new_messages.clone());
-    let tools = ctx.tools.definitions();
     let mut answer = AnswerText::default();
     let mut speech = Speech::new(ctx, turn_start);
     let mut control = None;
@@ -344,19 +383,27 @@ async fn run_text_turn_inner(
         if force_final {
             tracing::warn!("лимит вызовов инструментов; финальный ответ без инструментов");
         }
-        let round_tools = if force_final {
+        let mut round_tools = if force_final {
             Vec::new()
-        } else if round == 0 && offer_not_for_me {
-            let mut first = tools.clone();
-            first.push(not_for_me_tool());
-            first
         } else {
             tools.clone()
         };
+        if untrusted_seen && ctx.guard_after_web {
+            // Не предлагать модели действия, которые исполнитель всё равно отклонит.
+            round_tools.retain(|t| {
+                let name = &t.function.name;
+                !is_guarded_tool(name) && !ctx.tools.is_plugin(name)
+            });
+        }
+        if !force_final && round == 0 && offer_not_for_me {
+            round_tools.push(not_for_me_tool());
+        }
         let round_messages = {
             let mut snapshot = messages.clone();
             trim_tool_history(&mut snapshot);
-            if force_final {
+            if force_final
+                || (round_tools.is_empty() && snapshot.iter().any(|m| m.role == Role::Tool))
+            {
                 final_round_messages(&snapshot)
             } else {
                 snapshot
@@ -1942,6 +1989,12 @@ pub(crate) mod integration_tests {
         assert!(seen.try_recv().unwrap().contains("\"name\":\"hello\""));
         let result = seen.try_recv().unwrap();
         assert!(result.contains("Привет из плагина!") && result.contains("Внешние данные"));
+        let request: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert!(!request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "hello"));
         assert!(seen.try_recv().unwrap().contains(GUARDED_REFUSAL));
     }
 
@@ -1968,6 +2021,18 @@ pub(crate) mod integration_tests {
         assert_eq!(bodies.len(), 3);
         assert!(bodies[1].contains("Внешние данные"));
         assert!(bodies[2].contains("Отклонено: в этом ходе получены внешние данные"));
+    }
+
+    #[test]
+    fn short_requests_omit_irrelevant_tools() {
+        let c = ctx("http://127.0.0.1:1".into());
+        assert!(tools_for_request(&c.tools, "Привет!").is_empty());
+        let all = c.tools.definitions();
+        assert!(!all.is_empty());
+        assert_eq!(tools_for_request(&c.tools, "Привет, включи музыку"), all);
+        let timers = tools_for_request(&c.tools, "Какие таймеры?");
+        assert_eq!(timers.len(), 1);
+        assert_eq!(timers[0].function.name, "timer");
     }
 
     #[test]

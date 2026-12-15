@@ -13,6 +13,7 @@ pub const FRAME_MS: u64 = 20;
 const NOISE_WINDOW_MS: u64 = 2_000;
 /// Гистограмма уровня с шагом 1 дБ: -90..=0 dBFS.
 const NOISE_BINS: usize = 91;
+const STEADY_FRAMES: usize = (1000 / FRAME_MS) as usize;
 /// Сколько «тихих» кадров гасит один кадр выше порога. Фон в комнате
 /// мигает отдельными щелчками; если сбрасывать тишину в ноль на каждом
 /// щелчке, фраза не закрывается минутами. Ослабление оставляет длинную
@@ -42,6 +43,7 @@ pub struct Vad {
     pre_roll_len: usize,
     pending: Vec<i16>,
     noise_db: f32,
+    steady_levels: VecDeque<f32>,
     noise_counts: [u16; NOISE_BINS],
     noise_window: VecDeque<u8>,
     noise_window_frames: usize,
@@ -91,6 +93,7 @@ impl Vad {
             pre_roll_len,
             pending: Vec::new(),
             noise_db: -60.0,
+            steady_levels: VecDeque::new(),
             noise_counts: [0; NOISE_BINS],
             noise_window: VecDeque::with_capacity((NOISE_WINDOW_MS / FRAME_MS) as usize),
             noise_window_frames: (NOISE_WINDOW_MS / FRAME_MS) as usize,
@@ -218,6 +221,7 @@ impl Vad {
     /// Сбрасывает текущую фразу, сохраняя оценку шума.
     pub fn reset_utterance(&mut self) {
         self.pending.clear();
+        self.steady_levels.clear();
         self.speech.clear();
         self.pre_roll.clear();
         self.in_speech = false;
@@ -267,6 +271,27 @@ impl Vad {
         })
     }
 
+    /// Тихий ровный гул, появившийся после начала записи, может быть
+    /// громче прежнего фона. Пока его уровень стабилен, считаем его паузой.
+    fn steady_background(&mut self, db: f32) -> bool {
+        if db > -35.0 {
+            self.steady_levels.clear();
+            return false;
+        }
+        if self.steady_levels.len() == STEADY_FRAMES {
+            self.steady_levels.pop_front();
+        }
+        self.steady_levels.push_back(db);
+        if self.steady_levels.len() < STEADY_FRAMES {
+            return false;
+        }
+        let (lo, hi) = self
+            .steady_levels
+            .iter()
+            .fold((db, db), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        hi - lo < 3.0
+    }
+
     fn frame(&mut self, frame: &[i16]) -> Option<Utterance> {
         let db = dbfs(frame);
         // Первые же кадры речи должны участвовать в фразе: прогрев,
@@ -279,7 +304,21 @@ impl Vad {
                 // Даже при нейро-VAD цифровая тишина ниже -80 dBFS не считается речью.
                 neural && db > -80.0
             }
-            None => energy_loud,
+            None => {
+                let steady = if energy_loud {
+                    self.steady_background(db)
+                } else {
+                    self.steady_levels.clear();
+                    false
+                };
+                if steady && self.in_speech && self.below == 0 {
+                    // Предыдущие кадры гула тоже не были речью.
+                    let n = (STEADY_FRAMES as u64 - 1).min(self.speech_frames);
+                    self.voiced_frames = self.voiced_frames.saturating_sub(n);
+                    self.below = n as usize;
+                }
+                energy_loud && !steady
+            }
         };
         self.voiced = false;
 
@@ -682,6 +721,19 @@ mod tests {
             "потеряна речь: {} мс",
             out[0].voiced_ms
         );
+    }
+
+    #[test]
+    fn steady_hum_is_not_a_command_and_does_not_mask_later_speech() {
+        let mut v = Vad::new(16_000, 300, 1000, 700, 4000, 600, 12000, 6.0, 300, -62.0);
+        let mut seed = 42;
+        let hum = noise(32_000, 0.012, &mut seed);
+        assert!(v.push(&hum).is_empty());
+        assert!(!v.in_speech());
+        assert!(v.push(&tone(9600, 440.0, 0.2)).is_empty());
+        let out = v.push(&hum);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].voiced_ms >= 600 && out[0].speech_ms < 2500);
     }
 
     #[test]
