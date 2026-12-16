@@ -9,15 +9,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, StreamExt};
 use petrovich_core::config::{TtsConfig, TtsFormat, TtsProvider};
-use petrovich_core::Secrets;
+use petrovich_core::{ApiKeys, Secrets};
 use reqwest::Response;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::http::{
-    backoff, client_with_ca_proxy, endpoint, read_limited, read_prefix, redact, retry_after,
-};
+use crate::http::{client_with_ca_proxy, endpoint, read_limited, redact, send_with_retry};
 
 pub struct AudioStream {
     pub format: TtsFormat,
@@ -127,6 +125,7 @@ pub fn from_config(cfg: &TtsConfig, secrets: &Secrets) -> Result<Box<dyn Tts>> {
         model: fb.model.clone(),
         voice: fb.voice.clone(),
         api_key_env: fb.api_key_env.clone(),
+        api_key_envs: fb.api_key_envs.clone(),
         format: fb.format,
         sample_rate: fb.sample_rate,
         timeout_ms: fb.timeout_ms,
@@ -191,7 +190,7 @@ pub struct FishTts {
     url: String,
     model: String,
     reference_id: String,
-    key: Option<String>,
+    keys: ApiKeys,
     sample_rate: u32,
     timeout: Duration,
     retries: u8,
@@ -208,10 +207,7 @@ impl FishTts {
             url: endpoint(&cfg.base_url, "/tts"),
             model: cfg.model.clone(),
             reference_id: cfg.voice.clone(),
-            key: secrets
-                .get(&cfg.api_key_env)
-                .filter(|k| !k.is_empty())
-                .map(str::to_owned),
+            keys: ApiKeys::from_secrets(secrets, &cfg.api_key_env, &cfg.api_key_envs),
             sample_rate: cfg.sample_rate,
             timeout: Duration::from_millis(cfg.timeout_ms),
             retries: cfg.retries,
@@ -227,43 +223,14 @@ impl FishTts {
             "sample_rate": self.sample_rate,
             "normalize": true,
         });
-        let mut last: Option<anyhow::Error> = None;
-        for attempt in 0..=self.retries {
-            let mut retry_hint = None;
-            let mut req = self
+        send_with_retry("Fish TTS", &self.keys, self.retries, self.timeout, || {
+            Ok(self
                 .http
                 .post(&self.url)
                 .header("model", &self.model)
-                .json(&body);
-            if let Some(key) = &self.key {
-                req = req.bearer_auth(key);
-            }
-            match tokio::time::timeout(self.timeout, req.send()).await {
-                Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
-                Ok(Ok(resp)) => {
-                    let status = resp.status();
-                    retry_hint = retry_after(&resp);
-                    let text = read_prefix(resp, 16 * 1024).await;
-                    let err = anyhow::anyhow!("Fish TTS: HTTP {status}: {text}");
-                    if !(status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || status.is_server_error())
-                        || attempt == self.retries
-                    {
-                        return Err(err);
-                    }
-                    last = Some(err);
-                }
-                Ok(Err(e)) if attempt == self.retries => return Err(e).context("Fish TTS: запрос"),
-                Ok(Err(e)) => last = Some(anyhow::Error::from(e)),
-                Err(_) if attempt == self.retries => {
-                    bail!("Fish TTS: тайм-аут {} мс", self.timeout.as_millis())
-                }
-                Err(_) => last = Some(anyhow::anyhow!("Fish TTS: тайм-аут")),
-            }
-            tracing::warn!("Fish TTS: повтор {}/{}", attempt + 1, self.retries);
-            tokio::time::sleep(retry_hint.unwrap_or_else(|| backoff(attempt))).await;
-        }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("Fish TTS: нет ответа")))
+                .json(&body))
+        })
+        .await
     }
 }
 
@@ -297,7 +264,7 @@ pub struct OpenAiTts {
     url: String,
     model: String,
     voice: String,
-    key: Option<String>,
+    keys: ApiKeys,
     format: TtsFormat,
     sample_rate: u32,
     timeout: Duration,
@@ -312,10 +279,7 @@ impl OpenAiTts {
             url: endpoint(&cfg.base_url, "/audio/speech"),
             model: cfg.model.clone(),
             voice: cfg.voice.clone(),
-            key: secrets
-                .get(&cfg.api_key_env)
-                .filter(|k| !k.is_empty())
-                .map(str::to_owned),
+            keys: ApiKeys::from_secrets(secrets, &cfg.api_key_env, &cfg.api_key_envs),
             format: cfg.format,
             sample_rate: cfg.sample_rate,
             timeout: Duration::from_millis(cfg.timeout_ms),
@@ -331,39 +295,10 @@ impl OpenAiTts {
             "input": text,
             "response_format": match self.format { TtsFormat::Pcm => "pcm", TtsFormat::Wav => "wav" },
         });
-        let mut last: Option<anyhow::Error> = None;
-        for attempt in 0..=self.retries {
-            let mut retry_hint = None;
-            let mut req = self.http.post(&self.url).json(&body);
-            if let Some(key) = &self.key {
-                req = req.bearer_auth(key);
-            }
-            match tokio::time::timeout(self.timeout, req.send()).await {
-                Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
-                Ok(Ok(resp)) => {
-                    let status = resp.status();
-                    retry_hint = retry_after(&resp);
-                    let text = read_prefix(resp, 16 * 1024).await;
-                    let err = anyhow::anyhow!("TTS: HTTP {status}: {text}");
-                    if !(status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || status.is_server_error())
-                        || attempt == self.retries
-                    {
-                        return Err(err);
-                    }
-                    last = Some(err);
-                }
-                Ok(Err(e)) if attempt == self.retries => return Err(e).context("TTS: запрос"),
-                Ok(Err(e)) => last = Some(anyhow::Error::from(e)),
-                Err(_) if attempt == self.retries => {
-                    bail!("TTS: тайм-аут {} мс", self.timeout.as_millis())
-                }
-                Err(_) => last = Some(anyhow::anyhow!("TTS: тайм-аут")),
-            }
-            tracing::warn!("TTS: повтор {}/{}", attempt + 1, self.retries);
-            tokio::time::sleep(retry_hint.unwrap_or_else(|| backoff(attempt))).await;
-        }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("TTS: нет ответа")))
+        send_with_retry("TTS", &self.keys, self.retries, self.timeout, || {
+            Ok(self.http.post(&self.url).json(&body))
+        })
+        .await
     }
 }
 
@@ -562,7 +497,7 @@ impl Tts for CommandTts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::serve_once;
+    use crate::testutil::{secrets_with, serve_once, serve_sequence_captured};
 
     async fn collect(mut s: AudioStream) -> Vec<u8> {
         let mut out = Vec::new();
@@ -663,5 +598,111 @@ mod tests {
         };
         let t = CommandTts::new(&c).unwrap();
         assert_eq!(collect(t.synthesize("привет").await.unwrap()).await, b"OK");
+    }
+
+    #[tokio::test]
+    async fn openai_tts_rotates_keys_on_rate_limit() {
+        let (url, handle) = serve_sequence_captured(vec![
+            (
+                429,
+                "application/json".into(),
+                br#"{"error":"limit"}"#.to_vec(),
+            ),
+            (200, "audio/pcm".into(), b"VOICE".to_vec()),
+        ])
+        .await;
+        let mut c = cfg(&url, TtsFormat::Pcm);
+        c.api_key_env = "TTS_1".into();
+        c.api_key_envs = vec!["TTS_2".into()];
+        let secrets = secrets_with(&[("TTS_1", "t1"), ("TTS_2", "t2")]);
+        let t = OpenAiTts::new(&c, &secrets).unwrap();
+        assert_eq!(
+            collect(t.synthesize("привет").await.unwrap()).await,
+            b"VOICE"
+        );
+        let reqs = handle.await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].auth.as_deref(), Some("Bearer t1"));
+        assert_eq!(reqs[1].auth.as_deref(), Some("Bearer t2"));
+    }
+
+    #[tokio::test]
+    async fn fish_tts_rotates_keys_on_rate_limit() {
+        let (url, handle) = serve_sequence_captured(vec![
+            (
+                429,
+                "application/json".into(),
+                br#"{"error":"limit"}"#.to_vec(),
+            ),
+            (200, "audio/pcm".into(), b"FISH2".to_vec()),
+        ])
+        .await;
+        let c = TtsConfig {
+            provider: TtsProvider::Fish,
+            base_url: url,
+            model: "s2.1-pro-free".into(),
+            voice: "ref".into(),
+            api_key_env: "FISH_1".into(),
+            api_key_envs: vec!["FISH_2".into()],
+            timeout_ms: 5000,
+            retries: 0,
+            ..TtsConfig::default()
+        };
+        let secrets = secrets_with(&[("FISH_1", "f1"), ("FISH_2", "f2")]);
+        let t = FishTts::new(&c, &secrets).unwrap();
+        assert_eq!(
+            collect(t.synthesize("привет").await.unwrap()).await,
+            b"FISH2"
+        );
+        let reqs = handle.await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].auth.as_deref(), Some("Bearer f1"));
+        assert_eq!(reqs[1].auth.as_deref(), Some("Bearer f2"));
+    }
+
+    #[tokio::test]
+    async fn tts_fallback_rotates_keys_on_rate_limit() {
+        let (primary_url, primary_handle) = serve_sequence_captured(vec![(
+            500,
+            "application/json".into(),
+            br#"{"error":"down"}"#.to_vec(),
+        )])
+        .await;
+        let (fb_url, fb_handle) = serve_sequence_captured(vec![
+            (
+                429,
+                "application/json".into(),
+                br#"{"error":"limit"}"#.to_vec(),
+            ),
+            (200, "audio/pcm".into(), b"BACKUP".to_vec()),
+        ])
+        .await;
+        let mut c = cfg(&primary_url, TtsFormat::Pcm);
+        c.fallback = Some(petrovich_core::config::TtsFallbackConfig {
+            provider: TtsProvider::Openai,
+            base_url: fb_url,
+            model: "tts-fb".into(),
+            voice: "alloy".into(),
+            api_key_env: "FB_1".into(),
+            api_key_envs: vec!["FB_2".into()],
+            format: TtsFormat::Pcm,
+            sample_rate: 24_000,
+            timeout_ms: 5000,
+            command: Vec::new(),
+            tls_ca_file: None,
+            proxy: String::new(),
+        });
+        let secrets = secrets_with(&[("FB_1", "fb1"), ("FB_2", "fb2")]);
+        let t = from_config(&c, &secrets).unwrap();
+        assert_eq!(
+            collect(t.synthesize("привет").await.unwrap()).await,
+            b"BACKUP"
+        );
+        let p_reqs = primary_handle.await.unwrap();
+        assert_eq!(p_reqs.len(), 1);
+        let fb_reqs = fb_handle.await.unwrap();
+        assert_eq!(fb_reqs.len(), 2);
+        assert_eq!(fb_reqs[0].auth.as_deref(), Some("Bearer fb1"));
+        assert_eq!(fb_reqs[1].auth.as_deref(), Some("Bearer fb2"));
     }
 }

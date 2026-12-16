@@ -122,7 +122,7 @@ struct Api {
     market: String,
     limit: usize,
     token: Mutex<Option<(String, Instant)>>,
-    tavily_key: String,
+    tavily_keys: petrovich_core::ApiKeys,
 }
 
 impl Api {
@@ -130,7 +130,7 @@ impl Api {
         session: librespot::core::Session,
         cfg: &SpotifyConfig,
         secret: String,
-        tavily_key: String,
+        tavily_keys: petrovich_core::ApiKeys,
     ) -> Result<Self> {
         Ok(Self {
             client: {
@@ -151,7 +151,7 @@ impl Api {
             market: cfg.market.clone(),
             limit: cfg.search_limit.clamp(1, 20),
             token: Mutex::new(None),
-            tavily_key,
+            tavily_keys,
         })
     }
 
@@ -209,7 +209,7 @@ impl Api {
         match self.search_api(query, want_episode).await {
             Ok(items) if !items.is_empty() => return Ok(items),
             Ok(_) => {}
-            Err(e) if self.tavily_key.is_empty() => return Err(e),
+            Err(e) if self.tavily_keys.is_empty() => return Err(e),
             Err(e) => tracing::warn!("Spotify Web API: {e:#}; ищу через Tavily"),
         }
         self.search_tavily(query).await
@@ -282,7 +282,7 @@ impl Api {
     /// Резервный поиск, если вход по старому токену не даёт Web API-токен.
     /// Tavily отдаёт ссылки open.spotify.com, из которых мы берём URI.
     async fn search_tavily(&self, query: &str) -> Result<Vec<Item>> {
-        if self.tavily_key.is_empty() {
+        if self.tavily_keys.is_empty() {
             bail!("Spotify: нет ключа Tavily для резервного поиска");
         }
         let body = serde_json::json!({
@@ -292,17 +292,32 @@ impl Api {
             "include_answer": false,
             "include_raw_content": false,
         });
-        let resp = self
-            .client
-            .post("https://api.tavily.com/search")
-            .bearer_auth(&self.tavily_key)
-            .json(&body)
-            .send()
-            .await
-            .context("Spotify: Tavily")?;
-        if !resp.status().is_success() {
-            bail!("Spotify: Tavily HTTP {}", resp.status());
-        }
+        let mut attempt_keys = self.tavily_keys.attempt_iter();
+        let resp = loop {
+            let key = attempt_keys
+                .next_key()
+                .context("Spotify: нет ключа Tavily для резервного поиска")?;
+            let resp = self
+                .client
+                .post("https://api.tavily.com/search")
+                .bearer_auth(key)
+                .json(&body)
+                .send()
+                .await
+                .context("Spotify: Tavily")?;
+            if resp.status().is_success() {
+                break resp;
+            }
+            let status = resp.status();
+            let code = status.as_u16();
+            if (petrovich_core::keys::is_key_rotation_status(code) || matches!(code, 432 | 433))
+                && attempt_keys.has_untried()
+            {
+                tracing::warn!("Spotify: Tavily HTTP {status}; пробую следующий ключ");
+                continue;
+            }
+            bail!("Spotify: Tavily HTTP {status}");
+        };
         let v: serde_json::Value = resp.json().await.context("Spotify: Tavily JSON")?;
         let mut items = Vec::new();
         if let Some(arr) = v.get("results").and_then(|x| x.as_array()) {
@@ -527,7 +542,7 @@ impl Spotify {
         secrets: &Secrets,
         playback_pcm: String,
         saved_path: Option<std::path::PathBuf>,
-        tavily_key: String,
+        tavily_keys: petrovich_core::ApiKeys,
     ) -> Result<Option<Arc<Self>>> {
         let token = secrets.get(&cfg.access_token_env).unwrap_or("");
         let password = secrets.get(&cfg.password_env).unwrap_or("");
@@ -628,7 +643,7 @@ impl Spotify {
                 .get(&cfg.client_secret_env)
                 .unwrap_or_default()
                 .to_owned(),
-            tavily_key,
+            tavily_keys,
         )?;
         let saved = saved_path
             .as_ref()
@@ -1020,7 +1035,7 @@ pub async fn start_resilient(
     secrets: Secrets,
     playback_pcm: String,
     saved_path: Option<std::path::PathBuf>,
-    tavily_key: String,
+    tavily_keys: petrovich_core::ApiKeys,
 ) -> Option<Arc<dyn MusicControl>> {
     let slot = DeferredMusic::new(
         "Spotify: подключение ещё не готово, прокси не отвечает. Повторите через полминуты.",
@@ -1030,7 +1045,7 @@ pub async fn start_resilient(
         &secrets,
         playback_pcm.clone(),
         saved_path.clone(),
-        tavily_key.clone(),
+        tavily_keys.clone(),
     )
     .await
     {
@@ -1044,7 +1059,7 @@ pub async fn start_resilient(
                 secrets,
                 playback_pcm,
                 saved_path,
-                tavily_key,
+                tavily_keys,
             );
             return Some(slot);
         }
@@ -1062,7 +1077,7 @@ pub async fn start_resilient(
                 &secrets,
                 playback_pcm.clone(),
                 saved_path.clone(),
-                tavily_key.clone(),
+                tavily_keys.clone(),
             )
             .await
             {
@@ -1076,7 +1091,7 @@ pub async fn start_resilient(
                         secrets.clone(),
                         playback_pcm.clone(),
                         saved_path.clone(),
-                        tavily_key.clone(),
+                        tavily_keys.clone(),
                     );
                     return;
                 }
@@ -1114,7 +1129,7 @@ fn spawn_supervisor(
     secrets: Secrets,
     playback_pcm: String,
     saved_path: Option<std::path::PathBuf>,
-    tavily_key: String,
+    tavily_keys: petrovich_core::ApiKeys,
 ) {
     tokio::spawn(async move {
         let mut current = first;
@@ -1131,7 +1146,7 @@ fn spawn_supervisor(
                     &secrets,
                     playback_pcm.clone(),
                     saved_path.clone(),
-                    tavily_key.clone(),
+                    tavily_keys.clone(),
                 )
                 .await
                 {

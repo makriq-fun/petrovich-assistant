@@ -156,6 +156,70 @@ pub fn retryable(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
+/// Коды ответа, при которых имеет смысл сразу попробовать следующий API-ключ.
+pub fn is_key_error(status: StatusCode) -> bool {
+    petrovich_core::keys::is_key_rotation_status(status.as_u16())
+}
+
+/// Выполняет HTTP-запрос с ротацией API-ключей при ошибках лимита/доступа
+/// (429/401/402/403) и экспоненциальными повторами при временных сбоях
+/// (5xx, сеть, тайм-аут, 429 после перебора всех ключей).
+pub async fn send_with_retry<F>(
+    what: &str,
+    keys: &petrovich_core::ApiKeys,
+    retries: u8,
+    timeout: Duration,
+    mut build_request: F,
+) -> Result<Response>
+where
+    F: FnMut() -> Result<reqwest::RequestBuilder>,
+{
+    let mut attempt_keys = keys.attempt_iter();
+    let mut transient_attempt = 0u8;
+    loop {
+        let mut req = build_request()?;
+        if let Some(key) = attempt_keys.next_key() {
+            req = req.bearer_auth(key);
+        }
+        match tokio::time::timeout(timeout, req.send()).await {
+            Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                if is_key_error(status) && attempt_keys.has_untried() {
+                    tracing::warn!("{what}: HTTP {status}; пробую следующий ключ");
+                    continue;
+                }
+                if retryable(status) && transient_attempt < retries {
+                    let wait = retry_after(&resp);
+                    transient_attempt += 1;
+                    tracing::warn!("{what}: HTTP {status}; повтор {transient_attempt}/{retries}");
+                    tokio::time::sleep(
+                        wait.unwrap_or_else(|| backoff(transient_attempt.saturating_sub(1))),
+                    )
+                    .await;
+                    continue;
+                }
+                return check_status(resp, what).await;
+            }
+            Ok(Err(e)) if transient_attempt < retries => {
+                transient_attempt += 1;
+                tracing::warn!("{what}: {e:#}; повтор {transient_attempt}/{retries}");
+                tokio::time::sleep(backoff(transient_attempt.saturating_sub(1))).await;
+            }
+            Ok(Err(e)) => return Err(e).with_context(|| format!("{what}: запрос")),
+            Err(_) if transient_attempt < retries => {
+                transient_attempt += 1;
+                tracing::warn!(
+                    "{what}: тайм-аут {} мс; повтор {transient_attempt}/{retries}",
+                    timeout.as_millis()
+                );
+                tokio::time::sleep(backoff(transient_attempt.saturating_sub(1))).await;
+            }
+            Err(_) => bail!("{what}: тайм-аут {} мс", timeout.as_millis()),
+        }
+    }
+}
+
 /// Задержка перед повтором: экспонента с потолком и разбросом, чтобы
 /// несколько колонок не били в провайдер синхронно после сбоя.
 pub fn backoff(attempt: u8) -> Duration {

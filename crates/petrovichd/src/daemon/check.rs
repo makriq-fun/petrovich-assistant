@@ -90,11 +90,30 @@ pub fn check(loaded: &LoadedConfig) -> Result<()> {
         "провайдеры: STT {:?}, LLM {}, TTS {:?}",
         cfg.stt.provider, cfg.llm.model, cfg.tts.provider
     );
-    for env in [
-        &cfg.stt.api_key_env,
-        &cfg.llm.api_key_env,
-        &cfg.tts.api_key_env,
-    ] {
+    let mut key_envs: Vec<&str> = Vec::new();
+    for env in std::iter::once(cfg.stt.api_key_env.as_str())
+        .chain(cfg.stt.api_key_envs.iter().map(String::as_str))
+        .chain(std::iter::once(cfg.llm.api_key_env.as_str()))
+        .chain(cfg.llm.api_key_envs.iter().map(String::as_str))
+        .chain(cfg.llm.fallbacks.iter().flat_map(|fb| {
+            std::iter::once(fb.api_key_env.as_str())
+                .chain(fb.api_key_envs.iter().map(String::as_str))
+        }))
+        .chain(std::iter::once(cfg.tts.api_key_env.as_str()))
+        .chain(cfg.tts.api_key_envs.iter().map(String::as_str))
+        .chain(cfg.tts.fallback.iter().flat_map(|fb| {
+            std::iter::once(fb.api_key_env.as_str())
+                .chain(fb.api_key_envs.iter().map(String::as_str))
+        }))
+        .chain(std::iter::once(cfg.tools.web.search_api_key_env.as_str()))
+        .chain(cfg.tools.web.search_api_key_envs.iter().map(String::as_str))
+    {
+        let env = env.trim();
+        if !env.is_empty() && !key_envs.contains(&env) {
+            key_envs.push(env);
+        }
+    }
+    for env in key_envs {
         if loaded.secrets.get(env).is_none() {
             println!("секрет {env}: не задан (может быть не нужен локальному сервису)");
         } else {

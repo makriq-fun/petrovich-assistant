@@ -334,15 +334,15 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     timers.restore().await;
     alarms.restore().await;
     let chime = Arc::new(LocalChime::new(playback.clone(), volume.clone()));
-    let search_key = if cfg.tools.web.enabled && !cfg.tools.is_disabled("web_search") {
-        loaded
-            .secrets
-            .get(&cfg.tools.web.search_api_key_env)
-            .map(str::to_owned)
-            .unwrap_or_default()
+    let search_keys = if cfg.tools.web.enabled && !cfg.tools.is_disabled("web_search") {
+        petrovich_core::ApiKeys::from_secrets(
+            &loaded.secrets,
+            &cfg.tools.web.search_api_key_env,
+            &cfg.tools.web.search_api_key_envs,
+        )
     } else {
         tracing::info!("веб-поиск выключен в конфигурации");
-        String::new()
+        petrovich_core::ApiKeys::default()
     };
     let search_proxy = cfg.proxy_for(&cfg.tools.web.search_proxy);
     let web = Web::with_search_proxy(
@@ -352,7 +352,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         search_proxy,
     )?
     .with_fetch_client_proxy(cfg.tools.web.timeout_ms, cfg.network.proxy.trim())?
-    .with_search_api(search_key.clone());
+    .with_search_api_keys(search_keys.clone());
     #[cfg(feature = "spotify")]
     let mut spotify_bridge = None;
     let music: Option<Arc<dyn MusicControl>> = if cfg.tools.spotify.enabled
@@ -387,7 +387,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                 loaded.secrets.clone(),
                 cfg.audio.playback_pcm.clone(),
                 Some(cfg.daemon.state_dir.join("spotify.json")),
-                search_key.clone(),
+                search_keys.clone(),
             )
             .await
             {

@@ -6,15 +6,20 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use petrovich_core::keys::is_key_rotation_status;
+use petrovich_core::ApiKeys;
 use url::Url;
 
 use crate::html;
+
+const DEFAULT_TAVILY_URL: &str = "https://api.tavily.com/search";
 
 #[derive(Clone)]
 pub struct Web {
     client: reqwest::Client,
     search_client: reqwest::Client,
-    search_api_key: String,
+    search_api_keys: ApiKeys,
+    search_url: String,
     allow_private: bool,
     /// Клиент чтения ходит через прокси (например socks5h): DNS
     /// разрешает прокси, и локальная проверка адреса невозможна.
@@ -115,7 +120,8 @@ impl Web {
         Ok(Self {
             client,
             search_client,
-            search_api_key: String::new(),
+            search_api_keys: ApiKeys::default(),
+            search_url: DEFAULT_TAVILY_URL.to_owned(),
             allow_private,
             fetch_via_proxy: false,
             max_bytes,
@@ -164,13 +170,23 @@ impl Web {
         })
     }
 
-    pub fn with_search_api(mut self, key: impl Into<String>) -> Self {
-        self.search_api_key = key.into();
+    pub fn with_search_api(self, key: impl Into<String>) -> Self {
+        self.with_search_api_keys(ApiKeys::single(key))
+    }
+
+    pub fn with_search_api_keys(mut self, keys: ApiKeys) -> Self {
+        self.search_api_keys = keys;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_search_url(mut self, url: impl Into<String>) -> Self {
+        self.search_url = url.into();
         self
     }
 
     pub fn has_search_api(&self) -> bool {
-        !self.search_api_key.is_empty()
+        !self.search_api_keys.is_empty()
     }
 
     /// Поиск через Tavily с параметрами по умолчанию.
@@ -210,19 +226,33 @@ impl Web {
             "include_answer": true,
             "include_raw_content": false,
         });
-        let resp = self
-            .search_client
-            .post("https://api.tavily.com/search")
-            .bearer_auth(&self.search_api_key)
-            .json(&body)
-            .send()
-            .await
-            .context("Tavily: запрос")?;
-        if !resp.status().is_success() {
-            bail!("Tavily: HTTP {}", resp.status());
+        let mut attempt_keys = self.search_api_keys.attempt_iter();
+        loop {
+            let key = attempt_keys
+                .next_key()
+                .context("веб-поиск не настроен: задайте Tavily API-ключ")?;
+            let resp = self
+                .search_client
+                .post(&self.search_url)
+                .bearer_auth(key)
+                .json(&body)
+                .send()
+                .await
+                .context("Tavily: запрос")?;
+            if resp.status().is_success() {
+                let bytes = crate::http_read(resp, self.max_bytes).await?;
+                return parse_tavily(&bytes, max_results);
+            }
+            let status = resp.status();
+            let code = status.as_u16();
+            if (is_key_rotation_status(code) || matches!(code, 432 | 433))
+                && attempt_keys.has_untried()
+            {
+                tracing::warn!("Tavily: HTTP {status}; пробую следующий ключ");
+                continue;
+            }
+            bail!("Tavily: HTTP {status}");
         }
-        let bytes = crate::http_read(resp, self.max_bytes).await?;
-        parse_tavily(&bytes, max_results)
     }
 
     async fn validate(&self, raw: &str) -> Result<Url> {
@@ -427,6 +457,33 @@ mod tests {
     async fn search_requires_tavily_key() {
         let w = Web::new(5000, 100_000, true).unwrap();
         assert!(w.search("погода").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn search_rotates_tavily_keys_on_rate_and_plan_limits() {
+        let ok_body = r#"{"results":[{"title":"A","url":"https://a","content":"ok"}]}"#;
+        let (url, handle) = crate::testutil::serve_sequence_auth(vec![
+            (429, "application/json", r#"{"error":"rate limit"}"#),
+            (432, "application/json", r#"{"error":"plan limit"}"#),
+            (200, "application/json", ok_body),
+        ])
+        .await;
+        let w = Web::new(5000, 100_000, true)
+            .unwrap()
+            .with_search_url(url)
+            .with_search_api_keys(ApiKeys::from_values(["t1", "t2", "t3"]));
+        let hits = w.search("погода").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "A");
+        let auths = handle.await.unwrap();
+        assert_eq!(
+            auths,
+            vec![
+                Some("Bearer t1".into()),
+                Some("Bearer t2".into()),
+                Some("Bearer t3".into()),
+            ]
+        );
     }
 
     #[test]

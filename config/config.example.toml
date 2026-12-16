@@ -23,6 +23,7 @@ provider = "openai"
 base_url = "https://api.openai.com/v1"
 model = "whisper-1"
 api_key_env = "PETROVICH_STT_API_KEY"
+# api_key_envs = []
 language = "ru"
 prompt = "Петрович, включи музыку, поставь таймер, будильник, какая погода, громкость, следующий трек, пауза, стоп, Spotify, YouTube."
 format = "wav"
@@ -50,6 +51,7 @@ stream = true
 # base_url = "https://openrouter.ai/api/v1"
 # model = "openai/gpt-4o-mini"
 # api_key_env = "OPENROUTER_API_KEY"
+# api_key_envs = []
 
 [tts]
 # openai, fish или command
@@ -58,6 +60,7 @@ base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini-tts"
 voice = "alloy"
 api_key_env = "PETROVICH_TTS_API_KEY"
+# api_key_envs = []
 format = "pcm"
 sample_rate = 24000
 timeout_ms = 30000
@@ -132,6 +135,7 @@ max_bytes = 1048576
 allow_private = false
 # Ключ Tavily в secrets.env; пусто — web_search выключен.
 search_api_key_env = "TAVILY_API_KEY"
+# search_api_key_envs = []
 search_proxy = ""
 
 [tools.weather]

@@ -1,7 +1,38 @@
 //! Мини-сервер для интеграционных тестов провайдеров.
 
+use petrovich_core::Secrets;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+/// Заголовок Authorization и тело JSON, принятые тестовым сервером.
+pub struct CapturedRequest {
+    pub auth: Option<String>,
+    pub json: Option<serde_json::Value>,
+}
+
+/// Создаёт `Secrets` из пар `(KEY, VALUE)` во временном файле с правами 0600.
+pub fn secrets_with(pairs: &[(&str, &str)]) -> Secrets {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "petrovich-secrets-{}-{}-{seq}.env",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let text: String = pairs.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let secrets = Secrets::load(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    secrets
+}
 
 /// Отвечает один раз; возвращает базовый URL и задачу сервера.
 pub async fn serve_once(
@@ -31,6 +62,25 @@ pub async fn serve_once_bytes(
 pub async fn serve_sequence(
     responses: Vec<(u16, String, Vec<u8>)>,
 ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+    let (url, handle) = serve_sequence_captured(responses).await;
+    (
+        url,
+        tokio::spawn(async move {
+            handle
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.json)
+                .collect()
+        }),
+    )
+}
+
+/// Отвечает по очереди на несколько запросов, возвращая для каждого заголовок
+/// `Authorization` и разобранное тело JSON (если запрос JSON).
+pub async fn serve_sequence_captured(
+    responses: Vec<(u16, String, Vec<u8>)>,
+) -> (String, tokio::task::JoinHandle<Vec<CapturedRequest>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -40,15 +90,28 @@ pub async fn serve_sequence(
                 break;
             };
             let buf = read_request(&mut sock).await;
-            if let Some(pos) = find_headers_end(&buf) {
-                if let Ok(v) = serde_json::from_slice(&buf[pos..]) {
-                    requests.push(v);
-                }
-            }
+            let (auth, json) = if let Some(pos) = find_headers_end(&buf) {
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                let auth = headers.lines().find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("authorization") {
+                        Some(val.trim().to_owned())
+                    } else {
+                        None
+                    }
+                });
+                let json = serde_json::from_slice(&buf[pos..]).ok();
+                (auth, json)
+            } else {
+                (None, None)
+            };
+            requests.push(CapturedRequest { auth, json });
             let reason = match status {
                 200 => "OK",
                 400 => "Bad Request",
                 401 => "Unauthorized",
+                402 => "Payment Required",
+                403 => "Forbidden",
                 404 => "Not Found",
                 429 => "Too Many Requests",
                 500 => "Internal Server Error",

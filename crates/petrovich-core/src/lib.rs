@@ -10,6 +10,7 @@ pub mod events;
 pub mod flac;
 pub mod history;
 pub mod jsonfile;
+pub mod keys;
 pub mod memory;
 pub mod ports;
 pub mod profile;
@@ -19,6 +20,7 @@ pub mod wav;
 pub use config::{Config, LoadedConfig, Secrets};
 pub use errors::{ConfigError, Error, Result};
 pub use events::{TimerEvent, UiEvent, VoiceState};
+pub use keys::{ApiKeys, KeyAttempt};
 
 /// Версия демона и протокола конфигурации.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

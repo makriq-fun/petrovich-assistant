@@ -1045,6 +1045,9 @@ pub struct SttConfig {
     pub model: String,
     #[serde(default = "default_stt_key_env")]
     pub api_key_env: String,
+    /// Дополнительные переменные с ключами того же провайдера.
+    #[serde(default)]
+    pub api_key_envs: Vec<String>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_stt_prompt")]
@@ -1071,6 +1074,7 @@ impl Default for SttConfig {
             base_url: default_stt_url(),
             model: default_stt_model(),
             api_key_env: default_stt_key_env(),
+            api_key_envs: Vec::new(),
             language: default_language(),
             prompt: default_stt_prompt(),
             timeout_ms: default_http_timeout_ms(),
@@ -1118,6 +1122,9 @@ pub struct LlmFallbackConfig {
     pub model: String,
     #[serde(default)]
     pub api_key_env: String,
+    /// Дополнительные переменные с ключами того же провайдера.
+    #[serde(default)]
+    pub api_key_envs: Vec<String>,
     #[serde(default)]
     pub tls_ca_file: Option<PathBuf>,
     #[serde(default)]
@@ -1264,6 +1271,9 @@ pub struct TtsFallbackConfig {
     pub voice: String,
     #[serde(default)]
     pub api_key_env: String,
+    /// Дополнительные переменные с ключами того же провайдера.
+    #[serde(default)]
+    pub api_key_envs: Vec<String>,
     #[serde(default = "default_tts_format")]
     pub format: TtsFormat,
     #[serde(default = "default_tts_rate")]
@@ -1291,6 +1301,9 @@ pub struct TtsConfig {
     pub voice: String,
     #[serde(default = "default_tts_key_env")]
     pub api_key_env: String,
+    /// Дополнительные переменные с ключами того же провайдера.
+    #[serde(default)]
+    pub api_key_envs: Vec<String>,
     #[serde(default = "default_tts_format")]
     pub format: TtsFormat,
     #[serde(default = "default_tts_rate")]
@@ -1325,6 +1338,7 @@ impl Default for TtsConfig {
             model: default_tts_model(),
             voice: default_tts_voice(),
             api_key_env: default_tts_key_env(),
+            api_key_envs: Vec::new(),
             format: TtsFormat::Pcm,
             sample_rate: default_tts_rate(),
             timeout_ms: default_http_timeout_ms(),
@@ -1388,6 +1402,9 @@ pub struct WebConfig {
     /// Переменная secrets.env с ключом Tavily; пусто — `web_search` выключен.
     #[serde(default)]
     pub search_api_key_env: String,
+    /// Дополнительные переменные secrets.env с ключами Tavily.
+    #[serde(default)]
+    pub search_api_key_envs: Vec<String>,
     /// Прокси только для Tavily; пусто — общий `[network] proxy`, `"direct"` — напрямую.
     #[serde(default)]
     pub search_proxy: String,
@@ -1401,6 +1418,7 @@ impl Default for WebConfig {
             max_bytes: default_web_max_bytes(),
             allow_private: false,
             search_api_key_env: String::new(),
+            search_api_key_envs: Vec::new(),
             search_proxy: String::new(),
         }
     }
@@ -2218,6 +2236,7 @@ impl Config {
                 }
             }
         }
+        validate_key_envs("stt.api_key_envs", &self.stt.api_key_envs)?;
         for (name, proxy) in [
             ("network.proxy", &self.network.proxy),
             ("tools.spotify.proxy", &self.tools.spotify.proxy),
@@ -2253,19 +2272,16 @@ impl Config {
         if self.llm.max_tokens == 0 || self.llm.max_tokens > 32_768 {
             return invalid("llm.max_tokens должен быть 1..32768".into());
         }
-        if self
-            .llm
-            .api_key_envs
-            .iter()
-            .any(|env| env.trim().is_empty())
-        {
-            return invalid("llm.api_key_envs содержит пустое имя".into());
-        }
+        validate_key_envs("llm.api_key_envs", &self.llm.api_key_envs)?;
         for (i, fb) in self.llm.fallbacks.iter().enumerate() {
             validate_http_url(&format!("llm.fallbacks[{i}].base_url"), &fb.base_url)?;
             if fb.model.trim().is_empty() {
                 return invalid(format!("llm.fallbacks[{i}].model пуст"));
             }
+            validate_key_envs(
+                &format!("llm.fallbacks[{i}].api_key_envs"),
+                &fb.api_key_envs,
+            )?;
             if let Some(ca) = &fb.tls_ca_file {
                 if !ca.is_file() {
                     return invalid(format!(
@@ -2305,6 +2321,7 @@ impl Config {
                     }
                 }
             }
+            validate_key_envs("tts.fallback.api_key_envs", &fb.api_key_envs)?;
             if !(8_000..=48_000).contains(&fb.sample_rate) {
                 return invalid("tts.fallback.sample_rate должен быть 8000..48000".into());
             }
@@ -2330,9 +2347,14 @@ impl Config {
                 }
             }
         }
+        validate_key_envs("tts.api_key_envs", &self.tts.api_key_envs)?;
         if !(8_000..=48_000).contains(&self.tts.sample_rate) {
             return invalid("tts.sample_rate должен быть 8000..48000".into());
         }
+        validate_key_envs(
+            "tools.web.search_api_key_envs",
+            &self.tools.web.search_api_key_envs,
+        )?;
         if !self.tools.web.search_proxy.trim().is_empty() {
             let p = self.tools.web.search_proxy.trim();
             if !proxy_url_ok(p) {
@@ -2384,6 +2406,13 @@ pub fn parse_ipv4_subnet(value: &str) -> Option<(std::net::Ipv4Addr, u8)> {
         u32::MAX << (32 - prefix)
     };
     Some((std::net::Ipv4Addr::from(u32::from(addr) & mask), prefix))
+}
+
+fn validate_key_envs(field: &str, envs: &[String]) -> std::result::Result<(), ConfigError> {
+    if envs.iter().any(|env| env.trim().is_empty()) {
+        return Err(ConfigError::Invalid(format!("{field} содержит пустое имя")));
+    }
+    Ok(())
 }
 
 fn validate_http_url(field: &str, value: &str) -> std::result::Result<(), ConfigError> {
@@ -2679,5 +2708,90 @@ mod tests {
         let s = Secrets::load(&path).unwrap();
         assert_eq!(s.get("PETROVICH_LLM_API_KEY"), Some("test"));
         assert!(!format!("{s:?}").contains("test"));
+    }
+
+    #[test]
+    fn api_key_envs_parse_and_validate_across_all_sections() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [stt]
+            api_key_env = "GROQ_API_KEY"
+            api_key_envs = ["GROQ_API_KEY_2", "GROQ_API_KEY_3"]
+
+            [llm]
+            api_key_env = "GROQ_API_KEY"
+            api_key_envs = ["GROQ_API_KEY_2"]
+
+            [[llm.fallbacks]]
+            base_url = "https://openrouter.ai/api/v1"
+            model = "openai/gpt-4o-mini"
+            api_key_env = "OPENROUTER_KEY_1"
+            api_key_envs = ["OPENROUTER_KEY_2"]
+
+            [tts]
+            api_key_env = "TTS_KEY_1"
+            api_key_envs = ["TTS_KEY_2"]
+
+            [tts.fallback]
+            provider = "openai"
+            base_url = "https://api.openai.com/v1"
+            model = "gpt-4o-mini-tts"
+            voice = "alloy"
+            api_key_env = "TTS_FB_1"
+            api_key_envs = ["TTS_FB_2"]
+
+            [tools.web]
+            search_api_key_env = "TAVILY_KEY_1"
+            search_api_key_envs = ["TAVILY_KEY_2"]
+            "#,
+        )
+        .expect("parse");
+        cfg.validate().expect("valid");
+        assert_eq!(
+            cfg.stt.api_key_envs,
+            vec!["GROQ_API_KEY_2", "GROQ_API_KEY_3"]
+        );
+        assert_eq!(cfg.llm.fallbacks[0].api_key_envs, vec!["OPENROUTER_KEY_2"]);
+        assert_eq!(cfg.tts.api_key_envs, vec!["TTS_KEY_2"]);
+        assert_eq!(
+            cfg.tts.fallback.as_ref().unwrap().api_key_envs,
+            vec!["TTS_FB_2"]
+        );
+        assert_eq!(cfg.tools.web.search_api_key_envs, vec!["TAVILY_KEY_2"]);
+
+        for (label, mutate) in [
+            (
+                "stt.api_key_envs",
+                Box::new(|c: &mut Config| c.stt.api_key_envs = vec![" ".into()])
+                    as Box<dyn Fn(&mut Config)>,
+            ),
+            (
+                "llm.api_key_envs",
+                Box::new(|c: &mut Config| c.llm.api_key_envs = vec!["".into()]),
+            ),
+            (
+                "llm.fallbacks[0].api_key_envs",
+                Box::new(|c: &mut Config| c.llm.fallbacks[0].api_key_envs = vec!["  ".into()]),
+            ),
+            (
+                "tts.api_key_envs",
+                Box::new(|c: &mut Config| c.tts.api_key_envs = vec!["".into()]),
+            ),
+            (
+                "tts.fallback.api_key_envs",
+                Box::new(|c: &mut Config| {
+                    c.tts.fallback.as_mut().unwrap().api_key_envs = vec!["\t".into()]
+                }),
+            ),
+            (
+                "tools.web.search_api_key_envs",
+                Box::new(|c: &mut Config| c.tools.web.search_api_key_envs = vec!["".into()]),
+            ),
+        ] {
+            let mut bad = cfg.clone();
+            mutate(&mut bad);
+            let err = bad.validate().unwrap_err().to_string();
+            assert!(err.contains(label), "{label}: {err}");
+        }
     }
 }

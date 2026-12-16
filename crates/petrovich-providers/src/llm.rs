@@ -2,8 +2,6 @@
 //! разбором SSE и вызовом инструментов.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -11,20 +9,21 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use petrovich_core::chat::{ChatMessage, FunctionCall, LlmEvent, ToolCall, ToolDefinition};
 use petrovich_core::config::LlmConfig;
-use petrovich_core::Secrets;
+use petrovich_core::{ApiKeys, Secrets};
 use reqwest::Response;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::http::{backoff, endpoint, read_limited, read_prefix, redact, retry_after, SseDecoder};
+use crate::http::{
+    backoff, endpoint, is_key_error, read_limited, read_prefix, redact, retry_after, SseDecoder,
+};
 
 #[derive(Clone)]
 struct LlmEndpoint {
     http: reqwest::Client,
     url: String,
     models: Vec<String>,
-    keys: Vec<String>,
-    next_key: Arc<AtomicUsize>,
+    keys: ApiKeys,
 }
 
 #[derive(Clone)]
@@ -49,27 +48,13 @@ impl OpenAiLlm {
         if models.is_empty() {
             bail!("LLM: не задана модель");
         }
-        let mut keys: Vec<String> = Vec::new();
-        for env in std::iter::once(cfg.api_key_env.as_str())
-            .chain(cfg.api_key_envs.iter().map(String::as_str))
-        {
-            let env = env.trim();
-            if env.is_empty() {
-                continue;
-            }
-            if let Some(key) = secrets.get(env).filter(|k| !k.is_empty()) {
-                if !keys.iter().any(|k| k == key) {
-                    keys.push(key.to_owned());
-                }
-            }
-        }
+        let keys = ApiKeys::from_secrets(secrets, &cfg.api_key_env, &cfg.api_key_envs);
         let mut endpoints = Vec::with_capacity(1 + cfg.fallbacks.len());
         endpoints.push(LlmEndpoint {
             http: crate::http::client_with_ca_proxy(cfg.tls_ca_file.as_deref(), &cfg.proxy)?,
             url: endpoint(&cfg.base_url, "/chat/completions"),
             models,
             keys,
-            next_key: Arc::new(AtomicUsize::new(0)),
         });
         for fb in &cfg.fallbacks {
             let model = fb.model.trim();
@@ -81,21 +66,12 @@ impl OpenAiLlm {
             } else {
                 fb.proxy.as_str()
             };
-            let fb_keys = if fb.api_key_env.trim().is_empty() {
-                Vec::new()
-            } else {
-                secrets
-                    .get(fb.api_key_env.trim())
-                    .filter(|k| !k.is_empty())
-                    .map(|k| vec![k.to_owned()])
-                    .unwrap_or_default()
-            };
+            let fb_keys = ApiKeys::from_secrets(secrets, &fb.api_key_env, &fb.api_key_envs);
             endpoints.push(LlmEndpoint {
                 http: crate::http::client_with_ca_proxy(fb.tls_ca_file.as_deref(), proxy)?,
                 url: endpoint(&fb.base_url, "/chat/completions"),
                 models: vec![model.to_owned()],
                 keys: fb_keys,
-                next_key: Arc::new(AtomicUsize::new(0)),
             });
         }
         Ok(Self {
@@ -129,14 +105,13 @@ impl OpenAiLlm {
             let has_next_ep = ep_idx + 1 < self.endpoints.len();
             for (model_idx, model) in ep.models.iter().enumerate() {
                 let has_next_model = model_idx + 1 < ep.models.len();
-                let retries = self.retries.max(ep.keys.len().saturating_sub(1) as u8);
-                for attempt in 0..=retries {
+                let mut attempt_keys = ep.keys.attempt_iter();
+                let mut transient_attempt = 0u8;
+                loop {
                     let mut retry_hint = None;
                     let body = self.body(model, messages, tools);
                     let mut req = ep.http.post(&ep.url).json(&body);
-                    if !ep.keys.is_empty() {
-                        let key =
-                            &ep.keys[ep.next_key.fetch_add(1, Ordering::Relaxed) % ep.keys.len()];
+                    if let Some(key) = attempt_keys.next_key() {
                         req = req.bearer_auth(key);
                     }
                     let result = tokio::time::timeout(self.timeout, req.send()).await;
@@ -165,14 +140,12 @@ impl OpenAiLlm {
                             let auth_err = status == reqwest::StatusCode::UNAUTHORIZED
                                 || status == reqwest::StatusCode::FORBIDDEN;
                             let err = anyhow::anyhow!("LLM: {model}: HTTP {status}: {text}");
-                            let key_limit = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                                || status == reqwest::StatusCode::UNAUTHORIZED;
-                            if key_limit && ep.keys.len() > 1 && attempt < retries {
+                            if is_key_error(status) && attempt_keys.has_untried() {
                                 tracing::warn!(
                                     "LLM: {model}: {}; пробую следующий ключ",
                                     short_reason(status, &text)
                                 );
-                                last = Some(err);
+                                continue;
                             } else if auth_err && has_next_ep {
                                 tracing::warn!(
                                     "LLM: endpoint {}: {}; переключаюсь на резервный endpoint",
@@ -188,32 +161,34 @@ impl OpenAiLlm {
                                 );
                                 last = Some(err);
                                 break;
-                            } else if !transient || attempt == retries {
+                            } else if !transient || transient_attempt == self.retries {
                                 if transient && (has_next_model || has_next_ep) {
                                     last = Some(err);
                                     break;
                                 }
                                 return Err(err);
-                            } else {
-                                last = Some(err);
                             }
                         }
-                        Ok(Err(e)) if attempt == retries => {
+                        Ok(Err(e)) if transient_attempt == self.retries => {
                             last = Some(anyhow::Error::from(e).context("LLM: запрос"));
                             continue 'endpoints;
                         }
-                        Ok(Err(e)) => last = Some(anyhow::Error::from(e)),
-                        Err(_) if attempt == retries => {
+                        Ok(Err(_)) => {}
+                        Err(_) if transient_attempt == self.retries => {
                             last = Some(anyhow::anyhow!(
                                 "LLM: {model}: тайм-аут {} мс",
                                 self.timeout.as_millis()
                             ));
                             break;
                         }
-                        Err(_) => last = Some(anyhow::anyhow!("LLM: {model}: тайм-аут")),
+                        Err(_) => {}
                     }
-                    tracing::warn!("LLM: {model}: повтор {}/{}", attempt + 1, retries);
-                    tokio::time::sleep(retry_hint.unwrap_or_else(|| backoff(attempt))).await;
+                    transient_attempt += 1;
+                    tracing::warn!("LLM: {model}: повтор {transient_attempt}/{}", self.retries);
+                    tokio::time::sleep(
+                        retry_hint.unwrap_or_else(|| backoff(transient_attempt.saturating_sub(1))),
+                    )
+                    .await;
                 }
             }
         }
@@ -607,7 +582,7 @@ fn normalize_tool_call(raw_name: &str, raw_args: Value) -> Option<(String, Value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{serve_once, serve_sequence};
+    use crate::testutil::{secrets_with, serve_once, serve_sequence, serve_sequence_captured};
 
     fn cfg(url: &str, stream: bool) -> LlmConfig {
         LlmConfig {
@@ -657,27 +632,6 @@ mod tests {
             &tool_defs()
         )
         .is_none());
-    }
-
-    fn secrets_with(pairs: &[(&str, &str)]) -> Secrets {
-        let path = std::env::temp_dir().join(format!(
-            "petrovich-secrets-{}-{}.env",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let text: String = pairs.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-        std::fs::write(&path, text).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let secrets = Secrets::load(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        secrets
     }
 
     async fn collect(mut rx: mpsc::Receiver<LlmEvent>) -> (String, Vec<ToolCall>, Option<String>) {
@@ -812,7 +766,7 @@ mod tests {
     async fn retries_with_next_key_before_model_fallback() {
         let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"второй ключ\"}}]}\n\n\
                    data: [DONE]\n\n";
-        let (url, handle) = serve_sequence(vec![
+        let (url, handle) = serve_sequence_captured(vec![
             (
                 429,
                 "application/json".into(),
@@ -838,8 +792,56 @@ mod tests {
         assert_eq!(err, None);
         let requests = handle.await.unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["model"], "primary");
-        assert_eq!(requests[1]["model"], "primary");
+        assert_eq!(requests[0].auth.as_deref(), Some("Bearer one"));
+        assert_eq!(requests[1].auth.as_deref(), Some("Bearer two"));
+        assert_eq!(requests[0].json.as_ref().unwrap()["model"], "primary");
+        assert_eq!(requests[1].json.as_ref().unwrap()["model"], "primary");
+    }
+
+    #[tokio::test]
+    async fn fallback_endpoint_rotates_keys_on_rate_limit() {
+        let (primary_url, primary_handle) = serve_sequence_captured(vec![(
+            429,
+            "application/json".into(),
+            br#"{"error":{"message":"primary limited"}}"#.to_vec(),
+        )])
+        .await;
+        let body = r#"{"choices":[{"message":{"content":"резерв 2"},"finish_reason":"stop"}]}"#;
+        let (fb_url, fb_handle) = serve_sequence_captured(vec![
+            (
+                429,
+                "application/json".into(),
+                br#"{"error":{"message":"fb key 1 limited"}}"#.to_vec(),
+            ),
+            (200, "application/json".into(), body.as_bytes().to_vec()),
+        ])
+        .await;
+        let mut config = cfg(&primary_url, false);
+        config.model = "primary".into();
+        config.api_key_env = "P1".into();
+        config.fallbacks = vec![petrovich_core::config::LlmFallbackConfig {
+            base_url: fb_url,
+            model: "backup".into(),
+            api_key_env: "FB1".into(),
+            api_key_envs: vec!["FB2".into()],
+            tls_ca_file: None,
+            proxy: String::new(),
+        }];
+        let secrets = secrets_with(&[("P1", "p-one"), ("FB1", "fb-one"), ("FB2", "fb-two")]);
+        let llm = OpenAiLlm::new(&config, &secrets).unwrap();
+        let rx = llm
+            .chat_stream(vec![ChatMessage::user("hi")], vec![])
+            .await
+            .unwrap();
+        let (text, _, err) = collect(rx).await;
+        assert_eq!(text, "резерв 2");
+        assert_eq!(err, None);
+        let p_reqs = primary_handle.await.unwrap();
+        assert_eq!(p_reqs.len(), 1);
+        let fb_reqs = fb_handle.await.unwrap();
+        assert_eq!(fb_reqs.len(), 2);
+        assert_eq!(fb_reqs[0].auth.as_deref(), Some("Bearer fb-one"));
+        assert_eq!(fb_reqs[1].auth.as_deref(), Some("Bearer fb-two"));
     }
 
     #[tokio::test]

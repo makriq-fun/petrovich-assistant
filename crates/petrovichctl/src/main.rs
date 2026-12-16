@@ -1385,12 +1385,12 @@ fn fetch_test(loaded: &petrovich_core::LoadedConfig, url: &str, proxy: Option<&s
 
 fn search_test(loaded: &petrovich_core::LoadedConfig, query: &str) -> Result<()> {
     let t = &loaded.config.tools;
-    let search_key = loaded
-        .secrets
-        .get(&t.web.search_api_key_env)
-        .map(str::to_owned)
-        .unwrap_or_default();
-    if search_key.is_empty() {
+    let search_keys = petrovich_core::ApiKeys::from_secrets(
+        &loaded.secrets,
+        &t.web.search_api_key_env,
+        &t.web.search_api_key_envs,
+    );
+    if search_keys.is_empty() {
         anyhow::bail!("поиск не настроен: нужен ключ Tavily в secrets.env");
     }
     let web = petrovich_tools::Web::with_search_proxy(
@@ -1400,7 +1400,7 @@ fn search_test(loaded: &petrovich_core::LoadedConfig, query: &str) -> Result<()>
         loaded.config.proxy_for(&t.web.search_proxy),
     )?
     .with_fetch_client_proxy(t.web.timeout_ms, loaded.config.network.proxy.trim())?
-    .with_search_api(search_key);
+    .with_search_api_keys(search_keys);
     let rt = tokio::runtime::Runtime::new()?;
     let hits = rt.block_on(web.search(query))?;
     if hits.is_empty() {
