@@ -176,6 +176,7 @@ pub async fn run_turn(
     pcm: Vec<i16>,
 ) -> Result<TurnOutcome> {
     let turn_start = Instant::now();
+    let pcm = petrovich_audio::rnnoise::normalize_speech(&pcm);
     let audio = match ctx.stt.audio_format() {
         SttAudioFormat::Flac => flac::encode_mono(16_000, &pcm),
         SttAudioFormat::Wav => wav::encode_mono(16_000, &pcm),

@@ -46,6 +46,16 @@ enum Cmd {
         #[arg(default_value_t = 5)]
         seconds: u32,
     },
+    /// Записать аудио после штатной обработки (VQE/DSP, 16 кГц моно) в WAV
+    AudioRecord {
+        #[arg(default_value_t = 10)]
+        seconds: u32,
+        #[arg(default_value = "/tmp/petrovich-vqe.wav")]
+        out: PathBuf,
+        /// Применить штатный RNNoise-шумодав и ФВЧ 100 Гц (как в STT)
+        #[arg(long)]
+        denoise: bool,
+    },
     /// Синтезировать текст текущим TTS в файл
     TtsTest {
         text: String,
@@ -236,6 +246,11 @@ fn main() -> Result<()> {
         Cmd::WakeTest { wav } => wake_test(&loaded, &wav),
         Cmd::CommandsTest { wav } => commands_test(&loaded, &wav),
         Cmd::AudioTest { seconds } => audio_test(&loaded, seconds),
+        Cmd::AudioRecord {
+            seconds,
+            out,
+            denoise,
+        } => audio_record(&loaded, seconds, &out, denoise),
         Cmd::TtsTest { text, out } => tts_test(&loaded, &text, &out),
         Cmd::SttTest { wav } => stt_test(&loaded, &wav),
         Cmd::LlmTest { text } => llm_test(&loaded, &text),
@@ -1502,6 +1517,99 @@ fn audio_test(loaded: &petrovich_core::LoadedConfig, seconds: u32) -> Result<()>
     // включая ошибку разбора WAV.
     let _ = std::fs::remove_file(&path);
     result
+}
+
+fn audio_record(
+    loaded: &petrovich_core::LoadedConfig,
+    seconds: u32,
+    out: &Path,
+    denoise: bool,
+) -> Result<()> {
+    let cfg = &loaded.config.audio;
+    anyhow::ensure!(seconds > 0, "seconds должно быть > 0");
+    if cfg.mic_gain > 0 {
+        if let Err(e) = petrovich_audio::volume::set_mic_gain(0, cfg.mic_gain) {
+            eprintln!("микрофон: не удалось выставить PDM Gain {}%: {e:#}", cfg.mic_gain);
+        }
+    }
+    let mut capture = petrovich_audio::alsa::Pcm::open(
+        Some(&cfg.alsa_lib),
+        &cfg.capture_pcm,
+        cfg.capture_rate,
+        cfg.capture_channels,
+        cfg.period_ms,
+        true,
+    )
+    .with_context(|| format!("захват {} @ {} Гц", cfg.capture_pcm, cfg.capture_rate))?;
+    let mut frontend = petrovich_audio::AudioFrontend::new(cfg)?;
+    let mut enhancer = denoise.then(|| petrovich_audio::rnnoise::SpeechEnhancer::new(cfg.speech_denoise_mix));
+    println!(
+        "тракт: {} Гц моно, VQE={}, шумодав={}",
+        cfg.sample_rate,
+        if frontend.uses_vqe() {
+            "прошивка"
+        } else {
+            "собственный DSP"
+        },
+        if denoise { "rnnoise" } else { "выкл" }
+    );
+    println!("RECORDING_STARTED ({seconds} с)");
+    let _ = std::io::stdout().flush();
+
+    let target_samples = seconds as usize * cfg.sample_rate as usize;
+    let capture_channels = cfg.capture_channels as usize;
+    let capacity = capture.frames_per_period() * capture_channels;
+    let mut block = petrovich_audio::CaptureBlock {
+        samples: vec![0i16; capacity],
+        frames: 0,
+        channels: capture_channels,
+        rate: cfg.capture_rate,
+    };
+    let mut recorded: Vec<i16> = Vec::with_capacity(target_samples + cfg.sample_rate as usize);
+    while recorded.len() < target_samples {
+        block.samples.resize(capacity, 0);
+        match capture.read(&mut block.samples) {
+            Ok(0) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(n) => {
+                block.frames = n;
+                block.samples.truncate(n * capture_channels);
+                for frame in frontend.push(&block) {
+                    let src = frame.speech_samples();
+                    if let Some(enh) = enhancer.as_mut() {
+                        let (clean, _) = enh.process(src);
+                        recorded.extend_from_slice(&clean);
+                    } else {
+                        recorded.extend_from_slice(src);
+                    }
+                }
+            }
+            Err(e) => bail!("захват ALSA: {e:#}"),
+        }
+    }
+    recorded.truncate(target_samples);
+
+    let wav = petrovich_core::wav::encode_mono(cfg.sample_rate, &recorded);
+    std::fs::write(out, &wav).with_context(|| format!("запись {}", out.display()))?;
+
+    let rms_db = petrovich_audio::vad::dbfs(&recorded);
+    let peak = recorded
+        .iter()
+        .map(|s| s.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    let peak_db = if peak == 0 {
+        -120.0
+    } else {
+        20.0 * (f64::from(peak) / 32768.0).log10()
+    };
+    let clips = recorded.iter().filter(|s| s.unsigned_abs() >= 32700).count();
+    println!(
+        "сохранено: {} ({} байт, {} с) — RMS {rms_db:.1} dBFS, пик {peak_db:.1} dBFS (abs {peak}), клипов {clips}",
+        out.display(),
+        wav.len(),
+        seconds
+    );
+    Ok(())
 }
 
 fn pids(name: &str) -> Vec<u32> {

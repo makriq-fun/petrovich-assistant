@@ -17,7 +17,8 @@ use crate::aec::{DelayLine, Nlms};
 use crate::alsa::Pcm;
 use crate::denoise::NoiseGate;
 use crate::resample::{Decimator, LinearResampler};
-use crate::vqe::{Vqe, VQE_OMNI};
+use crate::rnnoise::soft_limit;
+use crate::vqe::{Vqe, VQE_OMNI, VQE_OMNI_WITH_GAIN};
 
 pub struct CaptureBlock {
     pub samples: Vec<i16>,
@@ -27,9 +28,26 @@ pub struct CaptureBlock {
 }
 
 pub struct PcmFrame {
+    /// Базовый канал распознавания (VQE `omni` или fallback DSP) — для
+    /// детектора слова активации и быстрых команд.
     pub samples: Vec<i16>,
+    /// Усиленный канал для VAD и STT (VQE `omni_with_gain`, ×50 на Mini 2).
+    /// Пустой, если отдельный усиленный канал недоступен — тогда используется `samples`.
+    pub speech: Vec<i16>,
     /// Аппаратный референс на той же частоте (для диагностики/AEC).
     pub reference: Vec<i16>,
+}
+
+impl PcmFrame {
+    /// Возвращает аудиопоток для VAD и STT: усиленный `speech`, если доступен,
+    /// иначе базовый `samples`.
+    pub fn speech_samples(&self) -> &[i16] {
+        if self.speech.is_empty() {
+            &self.samples
+        } else {
+            &self.speech
+        }
+    }
 }
 
 enum PlaybackMsg {
@@ -571,8 +589,16 @@ impl AudioFrontend {
                 .iter()
                 .map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16)
                 .collect();
+            let speech: Vec<i16> = match vqe.output(VQE_OMNI_WITH_GAIN) {
+                Ok(v) if v.len() == omni.len() => v
+                    .iter()
+                    .map(|&x| (soft_limit(x) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+                    .collect(),
+                _ => Vec::new(),
+            };
             out.push(PcmFrame {
                 samples,
+                speech,
                 reference: Vec::new(),
             });
         }
@@ -626,7 +652,11 @@ impl AudioFrontend {
             Some(g) => g.process(&samples),
             None => samples,
         };
-        vec![PcmFrame { samples, reference }]
+        vec![PcmFrame {
+            samples,
+            speech: Vec::new(),
+            reference,
+        }]
     }
 }
 

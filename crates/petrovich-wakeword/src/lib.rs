@@ -91,7 +91,6 @@ impl WakeWord {
             Backend::OpenWakeWord(d) => d.set_threshold(value),
             Backend::Micro(m) => m.set_threshold(value),
         }
-        self.reset();
     }
     pub fn threshold(&self) -> f32 {
         match &self.backend {

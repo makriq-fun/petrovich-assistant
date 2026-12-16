@@ -607,6 +607,13 @@ pub struct AudioConfig {
     /// Усиление PDM-микрофона карты 0 в процентах; 0 — не менять.
     #[serde(default)]
     pub mic_gain: u8,
+    /// Нейросетевое шумоподавление RNNoise и срез гула (<100 Гц) перед VAD/STT.
+    #[serde(default = "default_true")]
+    pub speech_denoise: bool,
+    /// Доля очищенного RNNoise-сигнала (0.0..=1.0). 0.85 убирает гул ПК,
+    /// сохраняя тихие согласные речи из дальнего угла комнаты.
+    #[serde(default = "default_speech_denoise_mix")]
+    pub speech_denoise_mix: f32,
 }
 
 impl Default for AudioConfig {
@@ -629,8 +636,14 @@ impl Default for AudioConfig {
             aec: true,
             denoise: true,
             mic_gain: 0,
+            speech_denoise: true,
+            speech_denoise_mix: default_speech_denoise_mix(),
         }
     }
+}
+
+fn default_speech_denoise_mix() -> f32 {
+    0.85
 }
 
 fn default_pcm() -> String {
@@ -768,6 +781,8 @@ fn default_command_model() -> PathBuf {
 #[serde(rename_all = "lowercase")]
 pub enum VadMode {
     #[default]
+    #[serde(alias = "neural")]
+    Rnnoise,
     Energy,
     Tflite,
 }
@@ -777,6 +792,8 @@ pub enum VadMode {
 pub struct VadConfig {
     #[serde(default)]
     pub mode: VadMode,
+    #[serde(default = "default_vad_rnnoise_threshold")]
+    pub rnnoise_threshold: f32,
     #[serde(default)]
     pub tflite_model: Option<PathBuf>,
     #[serde(default = "default_vad_tflite_threshold")]
@@ -812,7 +829,8 @@ pub struct VadConfig {
 impl Default for VadConfig {
     fn default() -> Self {
         Self {
-            mode: VadMode::Energy,
+            mode: VadMode::Rnnoise,
+            rnnoise_threshold: default_vad_rnnoise_threshold(),
             tflite_model: None,
             tflite_threshold: default_vad_tflite_threshold(),
             min_speech_ms: default_min_speech_ms(),
@@ -832,6 +850,9 @@ impl Default for VadConfig {
     }
 }
 
+fn default_vad_rnnoise_threshold() -> f32 {
+    0.50
+}
 fn default_vad_tflite_threshold() -> f32 {
     0.5
 }
@@ -854,7 +875,7 @@ fn default_resume_pause_ms() -> u64 {
     900
 }
 fn default_activation_pre_roll_ms() -> u64 {
-    2_500
+    400
 }
 fn default_max_utterance_ms() -> u64 {
     12_000

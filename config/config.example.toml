@@ -228,6 +228,8 @@ aec = true
 denoise = true
 mic_gain = 0
 aec_delay_ms = 0
+speech_denoise = true
+speech_denoise_mix = 0.85
 
 [wakeword]
 enabled = true
@@ -247,14 +249,15 @@ enabled = true
 model = "/system/vendor/quasar/spotter_models/command"
 
 [vad]
-mode = "energy"
+mode = "rnnoise"
+rnnoise_threshold = 0.5
 tflite_threshold = 0.5
 min_speech_ms = 300
 silence_ms = 1000
 short_silence_ms = 700
 short_utterance_ms = 4000
 resume_pause_ms = 900
-activation_pre_roll_ms = 2500
+activation_pre_roll_ms = 400
 max_utterance_ms = 12000
 energy_margin_db = 6.0
 pre_roll_ms = 300

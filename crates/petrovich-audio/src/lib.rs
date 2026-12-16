@@ -6,6 +6,7 @@ pub mod chime;
 pub mod denoise;
 pub mod frontend;
 pub mod resample;
+pub mod rnnoise;
 pub mod spotter;
 pub mod tflite_vad;
 pub mod vad;

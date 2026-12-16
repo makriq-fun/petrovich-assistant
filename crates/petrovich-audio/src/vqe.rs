@@ -16,8 +16,10 @@ pub(crate) const EVIL: &str = "/system/vendor/quasar/libs/libyandex_evil.so";
 pub(crate) const TFLITE: &str = "/system/vendor/quasar/libs/libtflite.so";
 pub(crate) const ICONV: &str = "/system/vendor/quasar/libs/libiconv.so";
 
-/// Выход VQE «omni» — основной канал распознавания.
+/// Выход VQE «omni» — базовый канал (для активации и быстрых команд).
 pub const VQE_OMNI: i32 = 6;
+/// Выход VQE «omni with gain» — усиленный канал распознавания речи (×50 на Mini 2).
+pub const VQE_OMNI_WITH_GAIN: i32 = 9;
 
 type P = *mut c_void;
 type CfgCreate = unsafe extern "C" fn(*const c_char, *mut P) -> P;
@@ -203,10 +205,15 @@ impl Vqe {
 
     /// Выход канала `ty` последнего чанка; пусто, если пресет его не даёт.
     pub fn output(&self, ty: i32) -> Result<&[f32]> {
+        self.output_ch(ty, 0)
+    }
+
+    /// Выход канала `(ty, idx)` последнего чанка.
+    pub fn output_ch(&self, ty: i32, idx: usize) -> Result<&[f32]> {
         let mut data: *const f32 = ptr::null();
         let mut len = 0usize;
         // SAFETY: экземпляр валиден, out-указатели на локальные переменные.
-        let err = unsafe { (self.lib.output)(self.vqe, ty, 0, &mut data, &mut len) };
+        let err = unsafe { (self.lib.output)(self.vqe, ty, idx, &mut data, &mut len) };
         Self::check(self.lib, err, "GetOutputChannelData")?;
         if data.is_null() || len == 0 {
             return Ok(&[]);

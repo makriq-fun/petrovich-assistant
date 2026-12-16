@@ -222,6 +222,11 @@ struct App {
     /// Звук до активации: «Петрович, какая погода?» без паузы после имени.
     pre_roll: VecDeque<Vec<i16>>,
     pre_roll_samples: usize,
+    vad_pre_roll_samples: usize,
+    listening_samples_before_speech: usize,
+    /// Потоковый RNNoise-шумодав + нейросетевой VAD (работает только в Listening).
+    enhancer: Option<petrovich_audio::rnnoise::SpeechEnhancer>,
+    use_rnnoise_vad: bool,
     progress_at: Option<tokio::time::Instant>,
     volume_requests: mpsc::Sender<i32>,
     music: Option<Arc<dyn MusicControl>>,
@@ -655,6 +660,10 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         cfg.vad.absolute_db,
     );
     vad.set_activation_boost(cfg.vad.activation_boost_db, cfg.vad.activation_boost_ms);
+    vad.set_neural_threshold(cfg.vad.rnnoise_threshold);
+    let enhancer = (cfg.audio.speech_denoise || cfg.vad.mode == VadMode::Rnnoise)
+        .then(|| petrovich_audio::rnnoise::SpeechEnhancer::new(cfg.audio.speech_denoise_mix));
+    let use_rnnoise_vad = cfg.vad.mode == VadMode::Rnnoise && enhancer.is_some();
     if cfg.vad.mode == VadMode::Tflite {
         if let Some(model_path) = &cfg.vad.tflite_model {
             match petrovich_audio::tflite_vad::TfliteVad::load(model_path, cfg.vad.tflite_threshold)
@@ -676,13 +685,20 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         }
     }
     tracing::info!(
-        "VAD: стартовый порог {:.1} dBFS, шумовая полка {:.1} dBFS, режим={}",
+        "VAD: стартовый порог {:.1} dBFS, шумовая полка {:.1} dBFS, режим={}, шумодав={}",
         vad.threshold_db(),
         vad.noise_db(),
-        if vad.uses_tflite() {
+        if use_rnnoise_vad {
+            "rnnoise"
+        } else if vad.uses_tflite() {
             "tflite"
         } else {
             "energy"
+        },
+        if enhancer.is_some() {
+            format!("rnnoise({:.0}%)", cfg.audio.speech_denoise_mix * 100.0)
+        } else {
+            "выкл".into()
         }
     );
     let history = ConversationHistory::new(
@@ -752,6 +768,10 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         progress_at: None,
         pre_roll_samples: (cfg.audio.sample_rate as u64 * cfg.vad.activation_pre_roll_ms / 1000)
             as usize,
+        vad_pre_roll_samples: (cfg.audio.sample_rate as u64 * cfg.vad.pre_roll_ms / 1000) as usize,
+        listening_samples_before_speech: 0,
+        enhancer,
+        use_rnnoise_vad,
         volume_requests,
         music: app_music,
         chime,
@@ -1075,7 +1095,15 @@ impl App {
         self.dialog = cfg.dialog.clone();
         self.vad_follow_up_bonus_db = cfg.vad.follow_up_margin_bonus_db;
         self.max_utterance_ms = cfg.vad.max_utterance_ms.max(1_000);
+        self.pre_roll_samples =
+            (cfg.audio.sample_rate as u64 * cfg.vad.activation_pre_roll_ms / 1000) as usize;
+        self.vad_pre_roll_samples =
+            (cfg.audio.sample_rate as u64 * cfg.vad.pre_roll_ms / 1000) as usize;
         self.volume_step = cfg.hardware.volume_step;
+        self.vad.set_neural_threshold(cfg.vad.rnnoise_threshold);
+        self.enhancer = (cfg.audio.speech_denoise || cfg.vad.mode == VadMode::Rnnoise)
+            .then(|| petrovich_audio::rnnoise::SpeechEnhancer::new(cfg.audio.speech_denoise_mix));
+        self.use_rnnoise_vad = cfg.vad.mode == VadMode::Rnnoise && self.enhancer.is_some();
         self.vad.update_params(
             cfg.vad.min_speech_ms,
             cfg.vad.silence_ms,
@@ -1223,8 +1251,12 @@ impl App {
         self.mode = Mode::Listening;
         self.progress_at = None;
         self.follow_up = follow_up;
+        self.listening_samples_before_speech = 0;
         if !preserve_utterance {
             self.vad.reset_utterance();
+            if let Some(enh) = self.enhancer.as_mut() {
+                enh.reset();
+            }
         }
         // После явной активации снижаем порог, чтобы не приходилось кричать.
         // В пассивном follow-up, наоборот, НЕ снижаем порог и даём запас
@@ -1313,19 +1345,48 @@ impl App {
             self.pre_roll.clear();
             return;
         }
-        // Пре-ролл нужен STT для имени и начала слитной команды. Если
-        // пропустить его через VAD, пауза после имени завершит запись.
+        // Прогреваем RNNoise на коротком хвосте до активации, чтобы шумодав
+        // сразу знал профиль фонового гула комнаты до первого слога команды.
+        if let Some(enh) = self.enhancer.as_mut() {
+            let raw: Vec<i16> = self.pre_roll.drain(..).flatten().collect();
+            if !raw.is_empty() {
+                let (clean, _) = enh.process(&raw);
+                if !clean.is_empty() {
+                    self.pre_roll.push_back(clean);
+                }
+            }
+        }
+        // Пре-ролл нужен STT только для слитной команды без паузы после имени.
         let wait = Duration::from_millis(self.dialog.listen_timeout_ms.min(4_000));
         self.follow_deadline = Some(tokio::time::Instant::now() + wait);
     }
 
     fn with_activation_audio(&mut self, pcm: Vec<i16>) -> Vec<i16> {
         if self.pre_roll.is_empty() || !self.wake_guard.is_pending() {
+            self.pre_roll.clear();
             return pcm;
         }
-        let mut audio = Vec::with_capacity(self.pre_roll_samples + pcm.len());
-        audio.extend(self.pre_roll.drain(..).flatten());
-        audio.extend(pcm);
+        // Если после слова активации была пауза длиннее буфера VAD (`pre_roll_ms`),
+        // сам VAD уже захватил всё начало команды — старый шум до активации не нужен.
+        if self.listening_samples_before_speech > self.vad_pre_roll_samples {
+            self.pre_roll.clear();
+            return pcm;
+        }
+        let mut pre: Vec<i16> = self.pre_roll.drain(..).flatten().collect();
+        let keep = self.pre_roll_samples.min(pre.len());
+        if pre.len() > keep {
+            pre.drain(..pre.len() - keep);
+        }
+        let fade = 80usize.min(pre.len()).min(pcm.len());
+        let mut audio = Vec::with_capacity(pre.len() + pcm.len());
+        audio.extend_from_slice(&pre[..pre.len() - fade]);
+        for i in 0..fade {
+            let t = (i + 1) as f32 / (fade + 1) as f32;
+            let a = f32::from(pre[pre.len() - fade + i]);
+            let b = f32::from(pcm[i]);
+            audio.push((a * (1.0 - t) + b * t).round() as i16);
+        }
+        audio.extend_from_slice(&pcm[fade..]);
         audio
     }
 
@@ -1428,7 +1489,7 @@ impl App {
                     if !media_playing {
                         self.vad.observe_background(&frame.samples);
                     }
-                    self.remember_pre_roll(&frame.samples);
+                    self.remember_pre_roll(frame.speech_samples());
                     self.wake_levels.push(&frame.samples);
                     if let Some(d) = item.wake_hit {
                         let peak = self.wake_levels.sustained_db(self.vad.sample_rate());
@@ -1459,10 +1520,25 @@ impl App {
                     if self.playback.is_playing() && !self.echo_cancelled {
                         continue;
                     }
-                    let level_db = petrovich_audio::vad::dbfs(&frame.samples);
-                    let level = ((level_db - self.vad.threshold_db()) / 6.0)
-                        .ceil()
-                        .clamp(0.0, 4.0) as u8;
+                    let speech_in = frame.speech_samples();
+                    let (speech_buf, neural_prob) = match self.enhancer.as_mut() {
+                        Some(enh) => {
+                            let (clean, prob) = enh.process(speech_in);
+                            (clean, self.use_rnnoise_vad.then_some(prob))
+                        }
+                        None => (speech_in.to_vec(), None),
+                    };
+                    if speech_buf.is_empty() {
+                        continue;
+                    }
+                    let level = if let Some(p) = neural_prob {
+                        (p * 4.0).ceil().clamp(0.0, 4.0) as u8
+                    } else {
+                        let level_db = petrovich_audio::vad::dbfs(&speech_buf);
+                        ((level_db - self.vad.threshold_db()) / 6.0)
+                            .ceil()
+                            .clamp(0.0, 4.0) as u8
+                    };
                     let _ = self.ui.send(UiEvent::InputLevel(level));
                     if self.follow_up && item.wake_hit.is_some() {
                         tracing::info!("слово активации в follow-up: продлеваю окно");
@@ -1479,7 +1555,12 @@ impl App {
                         self.vad.arm_activation_boost();
                     }
                     let was_in_speech = self.vad.in_speech();
-                    let utts = self.vad.push(&frame.samples);
+                    if !was_in_speech {
+                        self.listening_samples_before_speech = self
+                            .listening_samples_before_speech
+                            .saturating_add(speech_buf.len());
+                    }
+                    let utts = self.vad.push_with_prob(&speech_buf, neural_prob);
                     if let Some(d) = listen_deadline(
                         tokio::time::Instant::now(),
                         self.vad.in_speech(),
@@ -1894,7 +1975,11 @@ mod deadline_tests {
             alarms,
             pre_roll: VecDeque::new(),
             progress_at: None,
-            pre_roll_samples: 0,
+            pre_roll_samples: 6_400,
+            vad_pre_roll_samples: 3_200,
+            listening_samples_before_speech: 0,
+            enhancer: None,
+            use_rnnoise_vad: false,
             volume_requests: mpsc::channel(1).0,
             music: None,
             chime,
@@ -2010,21 +2095,37 @@ mod deadline_tests {
     }
 
     #[tokio::test]
-    async fn wake_audio_is_kept_but_does_not_close_command_during_pause() {
-        for pause_ms in [0, 1800, 3200] {
+    async fn wake_audio_is_kept_only_for_continuous_command_and_dropped_after_pause() {
+        // Слитная команда (без паузы после имени): короткий пре-ролл сохраняется.
+        {
             let mut app = test_app();
             app.dialog.wake_chime = false;
             app.wake_guard.begin();
-            app.pre_roll.push_back(vec![2000; 16000]);
+            app.pre_roll.push_back(vec![2000; 6_400]);
             app.activate(true);
             assert!(!app.vad.in_speech());
-            assert!(app.vad.push(&vec![0; pause_ms * 16]).is_empty());
-            assert!(app.vad.push(&vec![3000; 8000]).is_empty());
+            assert!(app.vad.push(&vec![3000; 8_000]).is_empty());
             let command = app.vad.finish().unwrap();
             assert_eq!(command.voiced_ms, 500);
             let audio = app.with_activation_audio(command.samples);
-            assert!(audio.starts_with(&[2000; 16000]));
-            assert!(audio.ends_with(&[3000; 8000]));
+            assert!(audio.starts_with(&[2000; 1_000]));
+            assert!(audio.ends_with(&[3000; 1_000]));
+            assert!(app.pre_roll.is_empty());
+        }
+        // Пауза после имени > буфера VAD: старый шум до активации отбрасывается.
+        for pause_ms in [500, 1800, 3200] {
+            let mut app = test_app();
+            app.dialog.wake_chime = false;
+            app.wake_guard.begin();
+            app.pre_roll.push_back(vec![2000; 6_400]);
+            app.activate(true);
+            app.listening_samples_before_speech = pause_ms * 16;
+            assert!(app.vad.push(&vec![0; pause_ms * 16]).is_empty());
+            assert!(app.vad.push(&vec![3000; 8_000]).is_empty());
+            let command = app.vad.finish().unwrap();
+            let orig_len = command.samples.len();
+            let audio = app.with_activation_audio(command.samples);
+            assert_eq!(audio.len(), orig_len, "пауза {pause_ms} мс: пре-ролл должен отбрасываться");
             assert!(app.pre_roll.is_empty());
         }
     }

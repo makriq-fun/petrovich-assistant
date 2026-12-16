@@ -98,11 +98,16 @@ pub struct TfliteVad {
     api: TfliteApi,
     model: *mut TfModel,
     interp: *mut TfInterpreter,
-    chunk_samples: usize,
+    audio_in: c_int,
+    prob_out: c_int,
+    state_in: Option<c_int>,
+    state_out: Option<c_int>,
+    step_samples: usize,
+    context_samples: usize,
+    context: Vec<f32>,
     threshold: f32,
     buf: Vec<f32>,
     state: Vec<u8>,
-    has_state: bool,
     last_prob: f32,
 }
 
@@ -159,35 +164,77 @@ impl TfliteVad {
                 (api.model_delete)(model);
                 bail!("модель VAD должна иметь хотя бы 1 вход и 1 выход");
             }
-            let in0 = (api.input)(interp, 0);
-            let in0_bytes = (api.tensor_bytes)(in0);
-            if in0_bytes == 0 || in0_bytes % 4 != 0 {
-                (api.interp_delete)(interp);
-                (api.model_delete)(model);
-                bail!("неожиданный размер входного тензора VAD: {in0_bytes} байт");
-            }
-            let chunk_samples = in0_bytes / 4;
-            let mut has_state = false;
-            let mut state = Vec::new();
-            if in_count >= 2 && out_count >= 2 {
-                let st_in = (api.input)(interp, 1);
-                let st_out = (api.output)(interp, 1);
-                let st_in_bytes = (api.tensor_bytes)(st_in);
-                let st_out_bytes = (api.tensor_bytes)(st_out);
-                if st_in_bytes > 0 && st_in_bytes == st_out_bytes {
-                    has_state = true;
-                    state = vec![0u8; st_in_bytes];
+
+            // Находим тензор вероятности (самый маленький выход, обычно 4 байта)
+            // и пару вход/выход скрытого состояния с одинаковым размером > 4 байт.
+            let mut prob_out: c_int = 0;
+            let mut prob_bytes = usize::MAX;
+            for o in 0..out_count {
+                let b = (api.tensor_bytes)((api.output)(interp, o));
+                if b >= 4 && b < prob_bytes {
+                    prob_bytes = b;
+                    prob_out = o;
                 }
             }
+            let mut state_in: Option<c_int> = None;
+            let mut state_out: Option<c_int> = None;
+            let mut state = Vec::new();
+            'find_state: for i in 0..in_count {
+                let ib = (api.tensor_bytes)((api.input)(interp, i));
+                if ib <= 4 {
+                    continue;
+                }
+                for o in 0..out_count {
+                    if o == prob_out && out_count > 1 {
+                        continue;
+                    }
+                    let ob = (api.tensor_bytes)((api.output)(interp, o));
+                    if ib == ob {
+                        state_in = Some(i);
+                        state_out = Some(o);
+                        state = vec![0u8; ib];
+                        break 'find_state;
+                    }
+                }
+            }
+            let mut audio_in: Option<c_int> = None;
+            for i in 0..in_count {
+                if Some(i) == state_in {
+                    continue;
+                }
+                let ib = (api.tensor_bytes)((api.input)(interp, i));
+                if ib >= 64 && ib % 4 == 0 {
+                    audio_in = Some(i);
+                    break;
+                }
+            }
+            let Some(audio_in) = audio_in else {
+                (api.interp_delete)(interp);
+                (api.model_delete)(model);
+                bail!("в модели VAD не найден входной аудио-тензор");
+            };
+            let in_bytes = (api.tensor_bytes)((api.input)(interp, audio_in));
+            let chunk_samples = in_bytes / 4;
+            // Silero VAD v5 (16 кГц): вход 576 = 64 сэмпла левого контекста + 512 нового чанка.
+            let (context_samples, step_samples) = if chunk_samples == 576 {
+                (64, 512)
+            } else {
+                (0, chunk_samples)
+            };
             Ok(Self {
                 api,
                 model,
                 interp,
-                chunk_samples,
+                audio_in,
+                prob_out,
+                state_in,
+                state_out,
+                step_samples,
+                context_samples,
+                context: vec![0.0f32; context_samples],
                 threshold: threshold.clamp(0.05, 0.95),
-                buf: Vec::with_capacity(chunk_samples * 2),
+                buf: Vec::with_capacity(step_samples * 2),
                 state,
-                has_state,
                 last_prob: 0.0,
             })
         }
@@ -195,6 +242,7 @@ impl TfliteVad {
 
     pub fn reset(&mut self) {
         self.buf.clear();
+        self.context.fill(0.0);
         self.state.fill(0);
         self.last_prob = 0.0;
     }
@@ -211,9 +259,19 @@ impl TfliteVad {
     pub fn is_speech(&mut self, samples: &[i16]) -> bool {
         self.buf
             .extend(samples.iter().map(|&s| f32::from(s) / 32768.0));
-        while self.buf.len() >= self.chunk_samples {
-            let chunk: Vec<f32> = self.buf.drain(..self.chunk_samples).collect();
-            if let Some(p) = self.eval_chunk(&chunk) {
+        while self.buf.len() >= self.step_samples {
+            let chunk: Vec<f32> = self.buf.drain(..self.step_samples).collect();
+            let prob = if self.context_samples > 0 {
+                let mut frame = Vec::with_capacity(self.context_samples + self.step_samples);
+                frame.extend_from_slice(&self.context);
+                frame.extend_from_slice(&chunk);
+                let tail = self.step_samples - self.context_samples;
+                self.context.copy_from_slice(&chunk[tail..]);
+                self.eval_chunk(&frame)
+            } else {
+                self.eval_chunk(&chunk)
+            };
+            if let Some(p) = prob {
                 self.last_prob = p;
             }
         }
@@ -223,18 +281,18 @@ impl TfliteVad {
     fn eval_chunk(&mut self, chunk: &[f32]) -> Option<f32> {
         // SAFETY: размеры буферов сверены с tensor_bytes при загрузке.
         unsafe {
-            let in0 = (self.api.input)(self.interp, 0);
+            let in0 = (self.api.input)(self.interp, self.audio_in);
             if (self.api.copy_in)(in0, chunk.as_ptr().cast(), std::mem::size_of_val(chunk)) != 0 {
                 return None;
             }
-            if self.has_state {
-                let st_in = (self.api.input)(self.interp, 1);
+            if let Some(si) = self.state_in {
+                let st_in = (self.api.input)(self.interp, si);
                 let _ = (self.api.copy_in)(st_in, self.state.as_ptr().cast(), self.state.len());
             }
             if (self.api.invoke)(self.interp) != 0 {
                 return None;
             }
-            let out0 = (self.api.output)(self.interp, 0);
+            let out0 = (self.api.output)(self.interp, self.prob_out);
             let out_bytes = (self.api.tensor_bytes)(out0);
             let mut prob = 0.0f32;
             if out_bytes >= 4 {
@@ -243,8 +301,8 @@ impl TfliteVad {
                     prob = raw.iter().copied().fold(0.0f32, f32::max);
                 }
             }
-            if self.has_state {
-                let st_out = (self.api.output)(self.interp, 1);
+            if let Some(so) = self.state_out {
+                let st_out = (self.api.output)(self.interp, so);
                 let _ =
                     (self.api.copy_out)(st_out, self.state.as_mut_ptr().cast(), self.state.len());
             }

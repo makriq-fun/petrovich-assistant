@@ -53,6 +53,7 @@ pub struct Vad {
     boost_frames: u32,
     follow_up_bonus_db: f32,
     tflite: Option<TfliteVad>,
+    neural_threshold: f32,
     above: usize,
     below: usize,
     in_speech: bool,
@@ -103,6 +104,7 @@ impl Vad {
             boost_frames: 0,
             follow_up_bonus_db: 0.0,
             tflite: None,
+            neural_threshold: 0.50,
             above: 0,
             below: 0,
             in_speech: false,
@@ -153,6 +155,10 @@ impl Vad {
 
     pub fn uses_tflite(&self) -> bool {
         self.tflite.is_some()
+    }
+
+    pub fn set_neural_threshold(&mut self, threshold: f32) {
+        self.neural_threshold = threshold.clamp(0.05, 0.95);
     }
 
     /// Дополнительный запас порога (дБ) для пассивного окна follow-up:
@@ -245,11 +251,17 @@ impl Vad {
     }
 
     pub fn push(&mut self, samples: &[i16]) -> Vec<Utterance> {
+        self.push_with_prob(samples, None)
+    }
+
+    /// Подаёт 16 кГц PCM16 вместе с опциональной вероятностью речи (`0.0..=1.0`)
+    /// от внешнего нейросетевого детектора (например, RNNoise).
+    pub fn push_with_prob(&mut self, samples: &[i16], neural_prob: Option<f32>) -> Vec<Utterance> {
         self.pending.extend_from_slice(samples);
         let mut out = Vec::new();
         while self.pending.len() >= self.frame_samples {
             let frame: Vec<i16> = self.pending.drain(..self.frame_samples).collect();
-            if let Some(u) = self.frame(&frame) {
+            if let Some(u) = self.frame(&frame, neural_prob) {
                 out.push(u);
             }
         }
@@ -292,33 +304,43 @@ impl Vad {
         hi - lo < 3.0
     }
 
-    fn frame(&mut self, frame: &[i16]) -> Option<Utterance> {
+    fn frame(&mut self, frame: &[i16], neural_prob: Option<f32>) -> Option<Utterance> {
         let db = dbfs(frame);
         // Первые же кадры речи должны участвовать в фразе: прогрев,
         // съедавший 300 мс, обрезал короткие команды и начала фраз.
         let onset = self.threshold_db();
         let energy_loud = db > onset;
-        let onset_loud = match self.tflite.as_mut() {
-            Some(tf) => {
-                let neural = tf.is_speech(frame);
-                // Даже при нейро-VAD цифровая тишина ниже -80 dBFS не считается речью.
-                neural && db > -80.0
-            }
-            None => {
-                let steady = if energy_loud {
-                    self.steady_background(db)
+        let onset_loud = match neural_prob {
+            Some(p) => {
+                let thr = if self.follow_up_bonus_db > 0.0 {
+                    (self.neural_threshold + 0.12).min(0.85)
                 } else {
-                    self.steady_levels.clear();
-                    false
+                    self.neural_threshold
                 };
-                if steady && self.in_speech && self.below == 0 {
-                    // Предыдущие кадры гула тоже не были речью.
-                    let n = (STEADY_FRAMES as u64 - 1).min(self.speech_frames);
-                    self.voiced_frames = self.voiced_frames.saturating_sub(n);
-                    self.below = n as usize;
-                }
-                energy_loud && !steady
+                p >= thr && db > -72.0
             }
+            None => match self.tflite.as_mut() {
+                Some(tf) => {
+                    let neural = tf.is_speech(frame);
+                    // Даже при нейро-VAD цифровая тишина ниже -80 dBFS не считается речью.
+                    neural && db > -80.0
+                }
+                None => {
+                    let steady = if energy_loud {
+                        self.steady_background(db)
+                    } else {
+                        self.steady_levels.clear();
+                        false
+                    };
+                    if steady && self.in_speech && self.below == 0 {
+                        // Предыдущие кадры гула тоже не были речью.
+                        let n = (STEADY_FRAMES as u64 - 1).min(self.speech_frames);
+                        self.voiced_frames = self.voiced_frames.saturating_sub(n);
+                        self.below = n as usize;
+                    }
+                    energy_loud && !steady
+                }
+            },
         };
         self.voiced = false;
 
