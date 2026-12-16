@@ -1,6 +1,5 @@
-//! Определение речи по энергии с адаптивным шумовым порогом, пре-роллом
-//! и ограничением длительности. Это не нейросетевой VAD, зато предсказуем
-//! на 32-битном ARM и не требует модели.
+//! Определение речи по энергии с адаптивным шумовым порогом и пре-роллом.
+//! Это не нейросетевой VAD, зато предсказуем на 32-битном ARM и не требует модели.
 
 use std::collections::VecDeque;
 
@@ -38,7 +37,6 @@ pub struct Vad {
     short_silence_ms: u64,
     short_utterance_ms: u64,
     resume_pause_ms: u64,
-    max_utterance_ms: u64,
     pre_roll: VecDeque<i16>,
     pre_roll_len: usize,
     pending: Vec<i16>,
@@ -72,7 +70,6 @@ impl Vad {
         short_silence_ms: u64,
         short_utterance_ms: u64,
         resume_pause_ms: u64,
-        max_utterance_ms: u64,
         margin_db: f32,
         pre_roll_ms: u64,
         absolute_db: f32,
@@ -89,7 +86,6 @@ impl Vad {
             short_silence_ms: short_silence_ms.max(FRAME_MS).min(silence_ms.max(FRAME_MS)),
             short_utterance_ms,
             resume_pause_ms: resume_pause_ms.min(silence_ms.saturating_sub(FRAME_MS)),
-            max_utterance_ms,
             pre_roll: VecDeque::with_capacity(pre_roll_len),
             pre_roll_len,
             pending: Vec::new(),
@@ -138,9 +134,9 @@ impl Vad {
     ///
     /// Послабление никогда не опускает порог ниже шумовой полки с обычным
     /// запасом `energy_margin_db`. Иначе щелчки фона проходят как речь:
-    /// начатая «фраза» не закрывается, VAD висит до `max_utterance_ms`,
-    /// а STT получает десятки секунд шума. Послабление помогает только в
-    /// тихой комнате, где порог держит абсолютный предел, а не фон.
+    /// начатая «фраза» не закрывается, а STT получает десятки секунд шума.
+    /// Послабление помогает только в тихой комнате, где порог держит
+    /// абсолютный предел, а не фон.
     pub fn threshold_db(&self) -> f32 {
         let base = (self.noise_db + self.margin_db + self.follow_up_bonus_db).max(self.absolute_db);
         let floor = self.noise_db + self.margin_db + self.follow_up_bonus_db;
@@ -176,7 +172,6 @@ impl Vad {
         short_silence_ms: u64,
         short_utterance_ms: u64,
         resume_pause_ms: u64,
-        max_utterance_ms: u64,
         margin_db: f32,
         absolute_db: f32,
         activation_boost_db: f32,
@@ -187,7 +182,6 @@ impl Vad {
         self.short_silence_ms = short_silence_ms.max(FRAME_MS).min(silence_ms.max(FRAME_MS));
         self.short_utterance_ms = short_utterance_ms;
         self.resume_pause_ms = resume_pause_ms.min(silence_ms.saturating_sub(FRAME_MS));
-        self.max_utterance_ms = max_utterance_ms;
         self.margin_db = margin_db;
         self.absolute_db = absolute_db;
         self.set_activation_boost(activation_boost_db, activation_boost_ms);
@@ -371,8 +365,8 @@ impl Vad {
         }
 
         // Фраза уже началась: тот же порог, что и для запуска. Более
-        // низкий порог удержания принимал шум за речь и держал сессию
-        // до жёсткого лимита — пользователь ждал ответ десятки секунд.
+        // низкий порог удержания принимал шум за речь и не давал
+        // фразе закрыться на паузе.
         let loud = onset_loud;
         self.voiced = loud;
         self.speech.extend_from_slice(frame);
@@ -401,11 +395,9 @@ impl Vad {
             silence_ms.max(self.resume_pause_ms + FRAME_MS)
         };
         let silence_frames = silence_ms.div_ceil(FRAME_MS);
-        let max_frames = self.max_utterance_ms.div_ceil(FRAME_MS);
         let done_silence = self.below as u64 >= silence_frames.max(1);
-        let done_max = self.speech_frames >= max_frames.max(1);
         self.tick_boost();
-        if done_silence || done_max {
+        if done_silence {
             return self.finish();
         }
         None
@@ -509,14 +501,14 @@ mod tests {
     }
 
     fn vad() -> Vad {
-        Vad::new(16_000, 200, 300, 150, 800, 300, 2_000, 9.0, 200, -18.0)
+        Vad::new(16_000, 200, 300, 150, 800, 300, 9.0, 200, -18.0)
     }
 
     /// Медленная речь с паузой 400 мс внутри предложения не должна
     /// распадаться на две фразы.
     #[test]
     fn natural_pause_keeps_sentence_together() {
-        let mut v = Vad::new(16_000, 200, 900, 450, 1_200, 400, 4_000, 9.0, 100, -18.0);
+        let mut v = Vad::new(16_000, 200, 900, 450, 1_200, 400, 9.0, 100, -18.0);
         let mut out = Vec::new();
         out.extend(v.push(&tone(4_800, 440.0, 0.3)));
         out.extend(v.push(&vec![0; 6_400])); // 400 мс
@@ -529,7 +521,7 @@ mod tests {
     /// Короткая команда не ждёт полную секунду тишины.
     #[test]
     fn short_command_finishes_fast() {
-        let mut v = Vad::new(16_000, 200, 900, 450, 1_200, 400, 4_000, 9.0, 100, -18.0);
+        let mut v = Vad::new(16_000, 200, 900, 450, 1_200, 400, 9.0, 100, -18.0);
         let mut out = Vec::new();
         out.extend(v.push(&tone(3_200, 440.0, 0.3)));
         out.extend(v.push(&vec![0; 8_000])); // 500 мс
@@ -539,9 +531,7 @@ mod tests {
     /// Новая настройка: пауза 1,2 с после короткого начала — ещё не конец.
     #[test]
     fn one_second_pause_does_not_cut_request() {
-        let mut v = Vad::new(
-            16_000, 300, 2_200, 1_400, 4_000, 1_100, 45_000, 6.0, 300, -55.0,
-        );
+        let mut v = Vad::new(16_000, 300, 2_200, 1_400, 4_000, 1_100, 6.0, 300, -55.0);
         let mut out = Vec::new();
         out.extend(v.push(&tone(12_800, 440.0, 0.3))); // 800 мс речи
         out.extend(v.push(&vec![0; 19_200])); // пауза 1,2 с
@@ -555,7 +545,7 @@ mod tests {
     /// Пауза 600 мс посреди длинной фразы не завершает её.
     #[test]
     fn long_sentence_survives_long_pause() {
-        let mut v = Vad::new(16_000, 200, 900, 450, 1_200, 400, 4_000, 9.0, 100, -18.0);
+        let mut v = Vad::new(16_000, 200, 900, 450, 1_200, 400, 9.0, 100, -18.0);
         let mut out = Vec::new();
         out.extend(v.push(&tone(32_000, 440.0, 0.3)));
         out.extend(v.push(&vec![0; 9_600])); // 600 мс
@@ -584,7 +574,7 @@ mod tests {
     /// согласный: «Треки» распознавалось как «Рэки».
     #[test]
     fn keeps_the_first_loud_frame() {
-        let mut v = Vad::new(16_000, 100, 300, 150, 800, 300, 2_000, 9.0, 200, -18.0);
+        let mut v = Vad::new(16_000, 100, 300, 150, 800, 300, 9.0, 200, -18.0);
         let mut out = Vec::new();
         out.extend(v.push(&vec![0; 3_200])); // 200 мс тишины — весь пре-ролл
         out.extend(v.push(&tone(8_000, 440.0, 0.5)));
@@ -622,16 +612,22 @@ mod tests {
         assert!(!v.in_speech());
     }
 
+    /// Длинная непрерывная речь не обрывается искусственным таймером
+    /// и завершается только после паузы тишины.
     #[test]
-    fn long_speech_is_cut_at_max() {
-        let mut v = Vad::new(16_000, 100, 300, 150, 400, 100, 500, 9.0, 0, -18.0);
+    fn long_speech_is_not_cut_before_silence() {
+        let mut v = Vad::new(16_000, 100, 300, 150, 400, 100, 9.0, 0, -18.0);
         let mut out = Vec::new();
-        for _ in 0..30 {
-            out.extend(v.push(&tone(1600, 440.0, 0.3)));
+        // 25 секунд непрерывной речи — раньше обрезалось на 12 с.
+        for _ in 0..250 {
+            out.extend(v.push(&tone(1_600, 440.0, 0.3)));
         }
-        assert!(!out.is_empty());
-        assert!(out[0].samples.len() <= 16_000 / 2 + 100);
-        assert!(out[0].speech_ms <= 500);
+        assert!(out.is_empty(), "непрерывная речь не должна обрываться");
+        assert!(v.in_speech());
+        out.extend(v.push(&vec![0; 8_000])); // 500 мс тишины
+        assert_eq!(out.len(), 1);
+        assert!(out[0].speech_ms >= 25_000);
+        assert!(out[0].voiced_ms >= 25_000);
     }
 
     #[test]
@@ -645,7 +641,7 @@ mod tests {
     }
 
     fn quiet_vad() -> Vad {
-        let mut v = Vad::new(16_000, 100, 300, 150, 800, 300, 4_000, 6.0, 0, -62.0);
+        let mut v = Vad::new(16_000, 100, 300, 150, 800, 300, 6.0, 0, -62.0);
         let mut seed = 11;
         v.observe_background(&noise(32_000, 0.0003, &mut seed));
         v
@@ -700,7 +696,7 @@ mod tests {
     }
 
     /// Фон после короткой речи не должен удерживать сессию: иначе VAD
-    /// висит до max_utterance, и ассистент молчит десятки секунд.
+    /// не закрывает фразу на паузе и ассистент молчит.
     #[test]
     fn background_after_short_speech_does_not_hold_session() {
         let mut v = quiet_vad();
@@ -716,11 +712,11 @@ mod tests {
     }
 
     /// Фон с отдельными щелчками выше порога не должен удерживать фразу:
-    /// иначе после ответа ассистент слушает комнату до max_utterance и
+    /// иначе после ответа ассистент не закрывает фразу на паузе и
     /// уходит в бесконечные пустые распознавания.
     #[test]
     fn intermittent_noise_does_not_hold_the_phrase() {
-        let mut v = Vad::new(16_000, 100, 1_200, 800, 800, 600, 12_000, 6.0, 0, -62.0);
+        let mut v = Vad::new(16_000, 100, 1_200, 800, 800, 600, 6.0, 0, -62.0);
         let mut seed = 19;
         v.observe_background(&noise(32_000, 0.0025, &mut seed));
         v.arm_activation_boost();
@@ -747,7 +743,7 @@ mod tests {
 
     #[test]
     fn steady_hum_is_not_a_command_and_does_not_mask_later_speech() {
-        let mut v = Vad::new(16_000, 300, 1000, 700, 4000, 600, 12000, 6.0, 300, -62.0);
+        let mut v = Vad::new(16_000, 300, 1000, 700, 4000, 600, 6.0, 300, -62.0);
         let mut seed = 42;
         let hum = noise(32_000, 0.012, &mut seed);
         assert!(v.push(&hum).is_empty());
@@ -760,7 +756,7 @@ mod tests {
 
     #[test]
     fn short_loud_frames_do_not_raise_noise_floor() {
-        let mut v = Vad::new(16_000, 100, 300, 150, 800, 300, 4_000, 6.0, 0, -62.0);
+        let mut v = Vad::new(16_000, 100, 300, 150, 800, 300, 6.0, 0, -62.0);
         let mut seed = 5;
         v.observe_background(&noise(16_000, 0.01, &mut seed));
         let floor = v.noise_db();

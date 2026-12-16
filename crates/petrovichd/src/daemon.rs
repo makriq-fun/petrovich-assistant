@@ -201,9 +201,6 @@ struct App {
     mode: Mode,
     muted: bool,
     follow_deadline: Option<tokio::time::Instant>,
-    /// Жёсткий предел текущего прослушивания: не даёт VAD и шуму
-    /// продлевать сессию бесконечно.
-    hard_deadline: Option<tokio::time::Instant>,
     /// Текущее прослушивание открыто как follow-up после ответа.
     follow_up: bool,
     retry_available: bool,
@@ -211,7 +208,6 @@ struct App {
     playback_displayed: bool,
     last_playback_video: bool,
     command_ignore_until: tokio::time::Instant,
-    max_utterance_ms: u64,
     generation: u64,
     task: Option<JoinHandle<()>>,
     ui: mpsc::UnboundedSender<UiEvent>,
@@ -654,7 +650,6 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         cfg.vad.short_silence_ms,
         cfg.vad.short_utterance_ms,
         cfg.vad.resume_pause_ms,
-        cfg.vad.max_utterance_ms,
         cfg.vad.energy_margin_db,
         cfg.vad.pre_roll_ms,
         cfg.vad.absolute_db,
@@ -749,14 +744,12 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
         mode: Mode::Idle,
         muted: hardware.initial_mute.unwrap_or(false),
         follow_deadline: None,
-        hard_deadline: None,
         follow_up: false,
         retry_available: false,
         music_ducked: false,
         playback_displayed: false,
         last_playback_video: false,
         command_ignore_until: tokio::time::Instant::now(),
-        max_utterance_ms: cfg.vad.max_utterance_ms.max(1_000),
         generation: 0,
         task: None,
         ui: ui_tx,
@@ -819,11 +812,7 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
     loop {
         app.start_next_alert();
         app.sync_detector_state();
-        let deadline = match (app.follow_deadline, app.hard_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let deadline = app.follow_deadline;
         let progress = app.progress_at;
         let follow = async move {
             match deadline {
@@ -1094,7 +1083,6 @@ impl App {
         self.turn.follow_up_after_command = cfg.dialog.follow_up_after_command;
         self.dialog = cfg.dialog.clone();
         self.vad_follow_up_bonus_db = cfg.vad.follow_up_margin_bonus_db;
-        self.max_utterance_ms = cfg.vad.max_utterance_ms.max(1_000);
         self.pre_roll_samples =
             (cfg.audio.sample_rate as u64 * cfg.vad.activation_pre_roll_ms / 1000) as usize;
         self.vad_pre_roll_samples =
@@ -1110,7 +1098,6 @@ impl App {
             cfg.vad.short_silence_ms,
             cfg.vad.short_utterance_ms,
             cfg.vad.resume_pause_ms,
-            cfg.vad.max_utterance_ms,
             cfg.vad.energy_margin_db,
             cfg.vad.absolute_db,
             cfg.vad.activation_boost_db,
@@ -1230,7 +1217,6 @@ impl App {
         self.wake_guard.abandon();
         self.detect_ctrl.request_wake_reset();
         self.follow_deadline = None;
-        self.hard_deadline = None;
         self.follow_up = false;
         self.vad.reset_utterance();
         let _ = self.ui.send(UiEvent::State(VoiceState::Idle));
@@ -1240,7 +1226,6 @@ impl App {
         self.mode = Mode::Thinking;
         self.progress_at = None;
         self.follow_deadline = None;
-        self.hard_deadline = None;
         self.pre_roll.clear();
         self.vad.reset_utterance();
         self.detect_ctrl.request_wake_reset();
@@ -1280,12 +1265,6 @@ impl App {
         };
         let now = tokio::time::Instant::now();
         self.follow_deadline = Some(now + Duration::from_millis(ms));
-        // Даже если VAD будет постоянно слышать «речь», сессия закончится:
-        // тайм-аут можно продлить не дольше, чем на одну максимальную фразу.
-        let cap_ms = ms
-            .saturating_add(self.max_utterance_ms)
-            .saturating_add(1_000);
-        self.hard_deadline = Some(now + Duration::from_millis(cap_ms));
         self.detect_ctrl.request_wake_reset();
         let _ = self.ui.send(UiEvent::State(VoiceState::Listening));
     }
@@ -1547,12 +1526,6 @@ impl App {
                         let now = tokio::time::Instant::now();
                         let ms = self.dialog.follow_up_ms;
                         self.follow_deadline = Some(now + Duration::from_millis(ms));
-                        self.hard_deadline = Some(
-                            now + Duration::from_millis(
-                                ms.saturating_add(self.max_utterance_ms)
-                                    .saturating_add(1_000),
-                            ),
-                        );
                         self.vad.set_follow_up_bonus(0.0);
                         self.vad.arm_activation_boost();
                     }
@@ -1567,8 +1540,7 @@ impl App {
                         tokio::time::Instant::now(),
                         self.vad.in_speech(),
                         was_in_speech,
-                        self.hard_deadline,
-                        self.max_utterance_ms,
+                        self.dialog.listen_timeout_ms,
                         self.dialog.follow_up_ms,
                     ) {
                         self.follow_deadline = Some(d);
@@ -1919,29 +1891,26 @@ fn write_pid(path: &PathBuf) -> Result<()> {
 
 /// Новый тайм-аут ожидания речи после кадра VAD.
 ///
-/// Во время речи срок продлевается на максимальную длительность фразы, но
-/// никогда не снимается полностью: короткий шум не должен оставлять режим
-/// `Listening` навсегда. `hard` — общий предел сессии.
+/// Во время речи дедлайн сдвигается вперёд на каждом новом аудиокадре:
+/// искусственного ограничения длительности запроса нет, фраза завершается
+/// только по тишине, а тайм-аут страхует от зависания потока захвата.
+/// После короткого всплеска без завершённой фразы возвращается обычное
+/// окно ожидания, чтобы режим `Listening` не зависал навсегда.
 fn listen_deadline(
     now: tokio::time::Instant,
     in_speech: bool,
     was_in_speech: bool,
-    hard: Option<tokio::time::Instant>,
-    max_utterance_ms: u64,
+    listen_timeout_ms: u64,
     follow_up_ms: u64,
 ) -> Option<tokio::time::Instant> {
     let ms = if in_speech {
-        max_utterance_ms
+        listen_timeout_ms.max(5_000)
     } else if was_in_speech {
         follow_up_ms.max(1_000)
     } else {
         return None;
     };
-    let deadline = now + Duration::from_millis(ms);
-    Some(match hard {
-        Some(cap) => deadline.min(cap),
-        None => deadline,
-    })
+    Some(now + Duration::from_millis(ms))
 }
 
 #[cfg(test)]
@@ -1972,14 +1941,12 @@ mod deadline_tests {
             mode: Mode::Idle,
             muted: false,
             follow_deadline: None,
-            hard_deadline: None,
             follow_up: false,
             retry_available: false,
             music_ducked: false,
             playback_displayed: false,
             last_playback_video: false,
             command_ignore_until: tokio::time::Instant::now(),
-            max_utterance_ms: 12_000,
             generation: 1,
             task: None,
             ui,
@@ -1998,9 +1965,7 @@ mod deadline_tests {
             music: None,
             chime,
             detect_ctrl: DetectorControl::new(started, true),
-            vad: petrovich_audio::vad::Vad::new(
-                16_000, 250, 800, 450, 1_500, 700, 12_000, 6.0, 200, -55.0,
-            ),
+            vad: petrovich_audio::vad::Vad::new(16_000, 250, 800, 450, 1_500, 700, 6.0, 200, -55.0),
             echo_cancelled: false,
             history: ConversationHistory::new("", 6, 6_000, Duration::from_secs(900)),
             memory: None,
@@ -2336,24 +2301,24 @@ mod deadline_tests {
     #[test]
     fn short_blip_rearms_follow_up_instead_of_listening_forever() {
         let now = tokio::time::Instant::now();
-        let d = listen_deadline(now, false, true, None, 12_000, 5_000)
+        let d = listen_deadline(now, false, true, 10_000, 5_000)
             .expect("после короткого шума дедлайн должен остаться");
         assert_eq!(d.duration_since(now), Duration::from_millis(5_000));
     }
 
     #[test]
-    fn speech_extension_is_clamped_to_hard_cap() {
-        let now = tokio::time::Instant::now();
-        let hard = now + Duration::from_millis(6_000);
-        let d = listen_deadline(now, true, true, Some(hard), 12_000, 5_000)
-            .expect("во время речи дедлайн должен быть");
-        assert_eq!(d, hard);
+    fn speech_keeps_extending_deadline_without_hard_cap() {
+        let start = tokio::time::Instant::now();
+        let later = start + Duration::from_secs(60);
+        let d = listen_deadline(later, true, true, 10_000, 5_000)
+            .expect("во время речи дедлайн должен сдвигаться вперёд");
+        assert_eq!(d.duration_since(later), Duration::from_millis(10_000));
     }
 
     #[test]
     fn no_speech_keeps_existing_deadline() {
         let now = tokio::time::Instant::now();
-        assert!(listen_deadline(now, false, false, None, 12_000, 5_000).is_none());
+        assert!(listen_deadline(now, false, false, 10_000, 5_000).is_none());
     }
 
     #[test]

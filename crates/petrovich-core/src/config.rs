@@ -810,8 +810,10 @@ pub struct VadConfig {
     pub resume_pause_ms: u64,
     #[serde(default = "default_activation_pre_roll_ms")]
     pub activation_pre_roll_ms: u64,
-    #[serde(default = "default_max_utterance_ms")]
-    pub max_utterance_ms: u64,
+    /// Устаревшее поле: ограничение длительности фразы убрано, ключ оставлен
+    /// только для совместимости со старыми `config.toml` и игнорируется.
+    #[serde(default, rename = "max_utterance_ms", skip_serializing)]
+    _legacy_max_utterance_ms: Option<u64>,
     #[serde(default = "default_energy_margin_db")]
     pub energy_margin_db: f32,
     #[serde(default = "default_pre_roll_ms")]
@@ -839,7 +841,7 @@ impl Default for VadConfig {
             short_utterance_ms: default_short_utterance_ms(),
             resume_pause_ms: default_resume_pause_ms(),
             activation_pre_roll_ms: default_activation_pre_roll_ms(),
-            max_utterance_ms: default_max_utterance_ms(),
+            _legacy_max_utterance_ms: None,
             energy_margin_db: default_energy_margin_db(),
             pre_roll_ms: default_pre_roll_ms(),
             absolute_db: default_absolute_db(),
@@ -876,9 +878,6 @@ fn default_resume_pause_ms() -> u64 {
 }
 fn default_activation_pre_roll_ms() -> u64 {
     400
-}
-fn default_max_utterance_ms() -> u64 {
-    12_000
 }
 fn default_energy_margin_db() -> f32 {
     6.0
@@ -2012,9 +2011,6 @@ impl Config {
         if self.vad.min_speech_ms == 0 || self.vad.silence_ms == 0 {
             return invalid("vad.min_speech_ms и vad.silence_ms должны быть > 0".into());
         }
-        if self.vad.max_utterance_ms < self.vad.min_speech_ms {
-            return invalid("vad.max_utterance_ms меньше min_speech_ms".into());
-        }
         if self.vad.short_silence_ms == 0
             || self.vad.short_silence_ms > self.vad.silence_ms
             || self.vad.short_utterance_ms == 0
@@ -2569,6 +2565,19 @@ mod tests {
     fn unknown_key_is_rejected() {
         let text = "[audio]\ncapure_pcm = \"default\"\n";
         assert!(toml::from_str::<Config>(text).is_err());
+    }
+
+    #[test]
+    fn legacy_max_utterance_ms_is_accepted_and_ignored() {
+        for value in [0u64, 100, 12_000] {
+            let text = format!("[vad]\nmax_utterance_ms = {value}\n");
+            let cfg: Config = toml::from_str(&text).expect("legacy key should parse");
+            cfg.validate().expect("legacy key should not fail validate");
+            assert!(
+                !cfg.to_toml().contains("max_utterance_ms"),
+                "устаревшее поле не должно попадать в сериализованный конфиг"
+            );
+        }
     }
 
     #[test]
