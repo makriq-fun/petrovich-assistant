@@ -141,11 +141,7 @@ pub fn normalize_speech(samples: &[i16]) -> Vec<i16> {
         return Vec::new();
     }
     let rms_db = dbfs(samples);
-    let peak = samples
-        .iter()
-        .map(|s| s.unsigned_abs())
-        .max()
-        .unwrap_or(0);
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
     // Цифровую тишину и сверхтихий шум не раздуваем.
     if rms_db < -68.0 || peak < 16 {
         return samples.to_vec();
@@ -227,7 +223,10 @@ mod tests {
             .collect();
         let norm = normalize_speech(&quiet);
         let db = dbfs(&norm);
-        assert!(db > -25.0 && db < -14.0, "ожидался ~-18..-20 dBFS, получили {db:.1}");
+        assert!(
+            db > -25.0 && db < -14.0,
+            "ожидался ~-18..-20 dBFS, получили {db:.1}"
+        );
         assert!(norm.iter().all(|s| s.unsigned_abs() < 32_000));
     }
 

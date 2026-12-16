@@ -1311,6 +1311,12 @@ impl App {
         }
     }
 
+    fn play_listening_end(&mut self) {
+        if self.dialog.state_chimes {
+            self.play_feedback(ChimeSound::ListeningEnd);
+        }
+    }
+
     fn on_listen_timeout(&mut self) {
         if self.mode != Mode::Listening {
             return;
@@ -1320,12 +1326,8 @@ impl App {
             return;
         }
         tracing::info!("ожидание речи истекло");
-        // После срабатывания на голосовую активацию никто не заговорил:
-        // скорее всего, детектор ошибся. Уходим молча, без сигнала.
-        let false_wake = self.wake_false(FalseWake::Silence);
-        if !self.follow_up && !false_wake && self.dialog.state_chimes {
-            self.play_feedback(ChimeSound::ListeningEnd);
-        }
+        let _ = self.wake_false(FalseWake::Silence);
+        self.play_listening_end();
         self.enter_idle();
     }
 
@@ -1725,19 +1727,22 @@ impl App {
                     return;
                 }
                 if outcome.no_request == Some(NoRequest::NotAddressed) {
-                    // Реплика из телевизора или чужого разговора: молча
-                    // возвращаемся в ожидание.
+                    // Реплика из телевизора или чужого разговора: уходим в
+                    // ожидание без голосового ответа.
                     self.wake_false(FalseWake::NotAddressed);
+                    if !remote {
+                        self.play_listening_end();
+                    }
                     self.enter_idle();
                     return;
                 }
                 if outcome.no_request == Some(NoRequest::Unclear) {
                     // В пассивном окне follow-up шум или тишина означают, что
-                    // человек закончил разговор: тихо выходим в Idle, а НЕ
-                    // переспрашиваем «Не расслышал» из ниоткуда. После
-                    // активации голосом неразборчивая речь — чаще всего ложное
-                    // срабатывание, и голосовой переспрос будит дом; он только
-                    // по `dialog.reprompt_unclear`. После кнопки человек точно
+                    // человек закончил разговор: уходим в Idle без голосового
+                    // переспроса «Не расслышал». После активации голосом
+                    // неразборчивая речь — чаще всего ложное срабатывание, и
+                    // голосовой переспрос будит дом; он только по
+                    // `dialog.reprompt_unclear`. После кнопки человек точно
                     // рядом, переспросить можно.
                     let false_wake = self.wake_false(FalseWake::Unclear);
                     if !self.follow_up
@@ -1750,6 +1755,9 @@ impl App {
                             AfterAnnouncement::Retry,
                         );
                     } else {
+                        if !remote {
+                            self.play_listening_end();
+                        }
                         self.enter_idle();
                     }
                     return;
@@ -1772,6 +1780,9 @@ impl App {
                     // Модель промолчала. После неподтверждённой активации
                     // голосом это не повод говорить «не получилось».
                     if self.follow_up || self.wake_guard.is_pending() {
+                        if !remote {
+                            self.play_listening_end();
+                        }
                         self.enter_idle();
                     } else {
                         self.announce(
@@ -1807,6 +1818,9 @@ impl App {
                     Some(ControlAction::EndDialog) => {
                         self.playback.stop();
                         let _ = self.ui.send(UiEvent::Notice(UiNotice::Done));
+                        if !remote {
+                            self.play_listening_end();
+                        }
                         self.enter_idle();
                     }
                     None => {
@@ -2125,7 +2139,11 @@ mod deadline_tests {
             let command = app.vad.finish().unwrap();
             let orig_len = command.samples.len();
             let audio = app.with_activation_audio(command.samples);
-            assert_eq!(audio.len(), orig_len, "пауза {pause_ms} мс: пре-ролл должен отбрасываться");
+            assert_eq!(
+                audio.len(),
+                orig_len,
+                "пауза {pause_ms} мс: пре-ролл должен отбрасываться"
+            );
             assert!(app.pre_roll.is_empty());
         }
     }
@@ -2425,5 +2443,101 @@ mod deadline_tests {
 
         app.on_button(ButtonEvent::ActionLong);
         assert_eq!(app.mode, Mode::Listening);
+    }
+
+    #[tokio::test]
+    async fn listening_end_chime_plays_on_voice_wake_and_follow_up_timeouts() {
+        // Тайм-аут после голосовой активации: сигнал есть, ложная активация учтена.
+        let mut app = test_app();
+        app.dialog.wake_chime = false;
+        app.wake_guard.begin();
+        app.activate(false);
+        let before = tokio::time::Instant::now();
+        app.command_ignore_until = before;
+        app.on_listen_timeout();
+        assert_eq!(app.mode, Mode::Idle);
+        assert_eq!(app.wake_guard.stats().false_wakes, 1);
+        assert!(
+            app.command_ignore_until > before,
+            "после голосовой активации должен звучать сигнал конца прослушивания"
+        );
+
+        // Тайм-аут окна follow-up после ответа: сигнал конца прослушивания тоже звучит.
+        let mut follow = test_app();
+        follow.enter_listening(true, false);
+        let before = tokio::time::Instant::now();
+        follow.command_ignore_until = before;
+        follow.on_listen_timeout();
+        assert_eq!(follow.mode, Mode::Idle);
+        assert!(
+            follow.command_ignore_until > before,
+            "после follow-up должен звучать сигнал конца прослушивания"
+        );
+    }
+
+    #[tokio::test]
+    async fn listening_end_chime_plays_on_quiet_deactivation_and_end_dialog() {
+        for (setup_follow_up, no_request, control) in [
+            (false, Some(NoRequest::NotAddressed), None),
+            (false, Some(NoRequest::Unclear), None),
+            (true, Some(NoRequest::Unclear), None),
+            (true, None, None),
+            (false, None, Some(ControlAction::EndDialog)),
+        ] {
+            let mut app = test_app();
+            if setup_follow_up {
+                app.follow_up = true;
+            } else if no_request.is_some() {
+                app.wake_guard.begin();
+            }
+            let before = tokio::time::Instant::now();
+            app.command_ignore_until = before;
+            app.on_turn(TurnEvent {
+                generation: app.generation,
+                result: Ok(TurnOutcome {
+                    messages: Vec::new(),
+                    spoken: String::new(),
+                    control,
+                    no_request,
+                    keep_listening: false,
+                    timings: TurnTimings::default(),
+                }),
+            });
+            assert_eq!(app.mode, Mode::Idle);
+            assert!(
+                app.command_ignore_until > before,
+                "при разактивации ({no_request:?}, {control:?}) должен звучать сигнал"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn listening_end_chime_respects_state_chimes_night_and_remote() {
+        // Отключённые state_chimes: тишина.
+        let mut silent = test_app();
+        silent.dialog.state_chimes = false;
+        silent.enter_listening(true, false);
+        let before = silent.command_ignore_until;
+        silent.on_listen_timeout();
+        assert_eq!(silent.command_ignore_until, before);
+
+        // Ночной режим: тишина.
+        let mut night = test_app();
+        night.turn.night.enabled = true;
+        night.turn.night.start_hour = 0;
+        night.turn.night.end_hour = 24;
+        night.enter_listening(true, false);
+        let before = night.command_ignore_until;
+        night.on_listen_timeout();
+        assert_eq!(night.command_ignore_until, before);
+
+        // Удалённый текстовый запрос (petrovichctl ask): без сигнала.
+        let mut remote = test_app();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        remote.reply = Some(tx);
+        let before = remote.command_ignore_until;
+        simulated_outcome(&mut remote, false, Some(ControlAction::EndDialog));
+        assert_eq!(remote.mode, Mode::Idle);
+        assert_eq!(remote.command_ignore_until, before);
     }
 }

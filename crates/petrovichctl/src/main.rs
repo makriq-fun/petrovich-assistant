@@ -1529,7 +1529,10 @@ fn audio_record(
     anyhow::ensure!(seconds > 0, "seconds должно быть > 0");
     if cfg.mic_gain > 0 {
         if let Err(e) = petrovich_audio::volume::set_mic_gain(0, cfg.mic_gain) {
-            eprintln!("микрофон: не удалось выставить PDM Gain {}%: {e:#}", cfg.mic_gain);
+            eprintln!(
+                "микрофон: не удалось выставить PDM Gain {}%: {e:#}",
+                cfg.mic_gain
+            );
         }
     }
     let mut capture = petrovich_audio::alsa::Pcm::open(
@@ -1542,7 +1545,8 @@ fn audio_record(
     )
     .with_context(|| format!("захват {} @ {} Гц", cfg.capture_pcm, cfg.capture_rate))?;
     let mut frontend = petrovich_audio::AudioFrontend::new(cfg)?;
-    let mut enhancer = denoise.then(|| petrovich_audio::rnnoise::SpeechEnhancer::new(cfg.speech_denoise_mix));
+    let mut enhancer =
+        denoise.then(|| petrovich_audio::rnnoise::SpeechEnhancer::new(cfg.speech_denoise_mix));
     println!(
         "тракт: {} Гц моно, VQE={}, шумодав={}",
         cfg.sample_rate,
@@ -1592,17 +1596,16 @@ fn audio_record(
     std::fs::write(out, &wav).with_context(|| format!("запись {}", out.display()))?;
 
     let rms_db = petrovich_audio::vad::dbfs(&recorded);
-    let peak = recorded
-        .iter()
-        .map(|s| s.unsigned_abs())
-        .max()
-        .unwrap_or(0);
+    let peak = recorded.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
     let peak_db = if peak == 0 {
         -120.0
     } else {
         20.0 * (f64::from(peak) / 32768.0).log10()
     };
-    let clips = recorded.iter().filter(|s| s.unsigned_abs() >= 32700).count();
+    let clips = recorded
+        .iter()
+        .filter(|s| s.unsigned_abs() >= 32700)
+        .count();
     println!(
         "сохранено: {} ({} байт, {} с) — RMS {rms_db:.1} dBFS, пик {peak_db:.1} dBFS (abs {peak}), клипов {clips}",
         out.display(),
