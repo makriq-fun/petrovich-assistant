@@ -14,14 +14,14 @@
 
 - В корне укажите `version = 2`. Вместо `[modules]` задавайте `enabled` в секциях интеграций и `[web_ui]`. Настройки индикации находятся в `[hardware.indication]`.
 - Вместо списка разрешённых встроенных инструментов укажите в `[tools] disabled` все запрещённые. Пустой список открывает все настроенные инструменты. Разрешения плагинов по-прежнему задаются отдельно через `[plugins] enabled`.
-- Настройки веба, погоды, Nightscout, песочницы, Spotify и YouTube находятся в подразделах `[tools.*]`. Встроенный прокси YouTube настраивается в `[tools.youtube.byedpi]`.
+- Настройки веба, погоды, песочницы, Spotify и YouTube находятся в подразделах `[tools.*]`. Встроенный прокси YouTube настраивается в `[tools.youtube.byedpi]`.
 - Удалите `llm.tools`, `audio.downmix_before_vqe`, `[privacy]` и `tools.music_command`. Если использовали смещение `wakeword.sensitivity`, прибавьте его к `threshold` и удалите смещение. Чтобы получить новые инструкции модели, уберите старый `llm.system_prompt`.
 
 ## `[network]`
 
 | Ключ | По умолчанию | Смысл |
 |---|---|---|
-| `proxy` | `""` | общий прокси для STT, LLM, TTS, Tavily, `web_fetch`, погоды, Nightscout, Spotify API, librespot и облачных запросов Tuya |
+| `proxy` | `""` | общий прокси для STT, LLM, TTS, Tavily, `web_fetch`, погоды, Spotify API, librespot и облачных запросов Tuya |
 
 Это SOCKS5/SOCKS5h/HTTP(S), например `socks5h://127.0.0.1:1080`. Явный
 `proxy` у STT, LLM, TTS или Spotify имеет приоритет над общим. Все компоненты,
@@ -270,7 +270,7 @@ chat-модель (например, Gemini через VoidAI), когда от�
 |---|---|---|
 | `disabled` | `[]` | запрещённые встроенные инструменты |
 | `timeout_ms` | `10000` | обычные инструменты |
-| `web.timeout_ms` | `15000` | веб, погода и сахар |
+| `web.timeout_ms` | `15000` | веб и погода |
 | `web.max_bytes` | `1048576` | предел ответа |
 | `web.search_proxy` | `""` | прокси только для Tavily; пусто — общий `[network] proxy` |
 | `web.search_api_key_env` | `""` | переменная secrets.env с ключом Tavily; пусто — `web_search` выключен |
@@ -282,8 +282,6 @@ chat-модель (например, Gemini через VoidAI), когда от�
 | `weather.latitude` | нет | широта |
 | `weather.longitude` | нет | долгота |
 | `weather.place` | `""` | название в ответе |
-| `nightscout.url` | `""` | базовый URL Nightscout (`https://ns.example`); пусто — `sugar` выключен |
-| `nightscout.token_env` | `""` | переменная secrets.env с access token Nightscout; пусто — без токена |
 | `sandbox.command` | `[]` | argv песочницы; пусто — `run_code` выключен |
 | `sandbox.timeout_ms` | `5000` | предел кода |
 | `youtube.proxy` | `""` | внешний прокси для `youtube`; пусто — встроенный ByeDPI |
@@ -307,13 +305,8 @@ chat-модель (например, Gemini через VoidAI), когда от�
 только читает состояние. Произвольных команд и оболочки нет. Проверка —
 `petrovichctl bluetooth-test on|off|status`.
 
-Управление ПК вынесено во [внешний плагин](installation.md#переход-на-внешний-плагин-пк).
+Управление ПК вынесено во [внешний плагин](installation.md#переход-на-внешний-плагин-пк). Показания сахара из Nightscout также вынесены во внешний плагин.
 
-`sugar` читает `/api/v1/entries/sgv.json` (только чтение), переводит mg/dL в
-ммоль/л и отдаёт значение, тренд, изменение за ~15 минут и диапазон за
-последние часы; `hours` в вызове задаёт глубину 1..24, по умолчанию 3.
-`nightscout.token_env` — имя переменной из `secrets.env` с access token
-Nightscout; для публичного чтения токен не нужен.
 `youtube` не требует отдельной программы: звук извлекается и декодируется
 самим демоном. При пустом `youtube.proxy` включается встроенный ByeDPI;
 заданный внешний прокси имеет приоритет. Ролик разрешается клиентом visionOS

@@ -55,8 +55,6 @@ $EDITOR config.toml secrets.env
   без них работает поиск по названному городу;
 - `[tools.web] search_api_key_env` — имя переменной с ключом Tavily; без ключа
   `web_search` недоступен;
-- `[tools.nightscout] url` — Nightscout для вопроса о сахаре; при закрытом
-  чтении `nightscout.token_env` — имя токена в `secrets.env`;
 - `[tools.spotify]` — встроенный Spotify Connect; без логина
   или access token модуль не запускается. Для голосового поиска при входе
   по access token нужен Tavily-ключ или `tools.spotify.client_id` + secret;

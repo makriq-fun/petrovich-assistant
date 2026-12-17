@@ -2,7 +2,6 @@
 
 pub mod bluetooth;
 pub mod html;
-pub mod nightscout;
 pub mod plugins;
 pub mod registry;
 pub mod scheduler;
@@ -15,7 +14,6 @@ pub mod web;
 mod testutil;
 
 pub use bluetooth::{Bluetooth, BluetoothAction};
-pub use nightscout::Nightscout;
 pub use registry::{ControlAction, ToolContext, ToolResult};
 pub use scheduler::Scheduler;
 pub use smart_home::SmartHome;

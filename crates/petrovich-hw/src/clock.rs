@@ -260,22 +260,6 @@ impl Clock {
         self.render_segments(&masks, 0, self.level)
     }
 
-    /// Сахар: ммоль/л с одним знаком. Двоеточие играет роль запятой.
-    pub fn show_glucose(&mut self, mmol: f32) -> Result<()> {
-        let v = (mmol.clamp(0.0, 99.9) * 10.0).round() as u32;
-        let masks = [
-            if v >= 100 {
-                digit_mask((v / 100) as u8)
-            } else {
-                0
-            },
-            digit_mask((v / 10 % 10) as u8),
-            digit_mask((v % 10) as u8),
-            0,
-        ];
-        self.set_masks(&masks, true)
-    }
-
     /// Позиция воспроизведения MM:SS; для длинных записей — часы и минуты.
     pub fn show_position(&mut self, position_s: u64) -> Result<()> {
         let secs = position_s % 86_400;

@@ -118,12 +118,6 @@ pub enum UiEvent {
         feels_like: Option<f32>,
         code: i64,
     },
-    /// Сахар из Nightscout: ммоль/л и направление тренда.
-    Glucose {
-        mmol: f32,
-        delta: f32,
-        trend: String,
-    },
     /// Воспроизведение медиа: состояние, позиция и длительность.
     Playback {
         playing: bool,

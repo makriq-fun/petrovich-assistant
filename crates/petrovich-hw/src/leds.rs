@@ -287,30 +287,6 @@ pub fn weather_colors(temp_c: f32, t: f32) -> Vec<[u8; 3]> {
     vec![color(r * level, g * level, b * level); PIXELS]
 }
 
-/// Сахар: зелёный в норме, жёлтый при отклонении, красный при опасном
-/// значении. Тренд задаёт направление бегущего импульса.
-pub fn glucose_colors(mmol: f32, trend: &str, t: f32) -> Vec<[u8; 3]> {
-    let (r, g, b) = if mmol < 3.9 {
-        (0.95, 0.25, 0.05)
-    } else if mmol > 10.0 {
-        (1.0, 0.65, 0.05)
-    } else {
-        (0.1, 0.85, 0.35)
-    };
-    let forward = !trend.to_lowercase().contains("down") && !trend.contains('↓');
-    let pos = (t * 1.6 * PIXELS as f32) % PIXELS as f32;
-    let pos = if forward { pos } else { PIXELS as f32 - pos };
-    (0..PIXELS)
-        .map(|i| {
-            let d = (i as f32 - pos)
-                .abs()
-                .min(PIXELS as f32 - (i as f32 - pos).abs());
-            let level = (1.0 - d / 2.5).max(0.0);
-            color(r * level, g * level, b * level)
-        })
-        .collect()
-}
-
 /// Воспроизведение: зелёная «эквалайзерная» волна; пауза — ровный тусклый
 /// свет. Кольцо остаётся читаемым, но не отвлекает.
 pub fn playback_colors(playing: bool, t: f32) -> Vec<[u8; 3]> {

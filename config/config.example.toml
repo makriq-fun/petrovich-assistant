@@ -3,7 +3,7 @@
 version = 2
 
 [network]
-# Общий прокси для сетевых компонентов (STT, LLM, TTS, web, погода, Nightscout,
+# Общий прокси для сетевых компонентов (STT, LLM, TTS, web, погода,
 # Spotify, облако Tuya). Явный proxy у компонента имеет приоритет; "direct"
 # отключает общий прокси. Поддерживается подстановка "${VAR}" из secrets.env.
 proxy = ""
@@ -146,11 +146,6 @@ latitude = 55.7558
 longitude = 37.6173
 place = "Москва"
 
-[tools.nightscout]
-enabled = true
-url = ""
-token_env = ""
-
 [tools.spotify]
 enabled = true
 device_name = "Петрович"
@@ -286,7 +281,6 @@ swipe_window_ms = 900
 
 [hardware.indication]
 weather = true
-glucose = true
 playback = true
 timer = true
 hold_s = 6

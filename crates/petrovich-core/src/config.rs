@@ -481,12 +481,10 @@ pub struct IndicationConfig {
     #[serde(default = "default_true")]
     pub weather: bool,
     #[serde(default = "default_true")]
-    pub glucose: bool,
-    #[serde(default = "default_true")]
     pub playback: bool,
     #[serde(default = "default_true")]
     pub timer: bool,
-    /// Сколько секунд держать погоду/сахар/воспроизведение на экране.
+    /// Сколько секунд держать погоду/воспроизведение на экране.
     #[serde(default = "default_indication_hold_s")]
     pub hold_s: u64,
 }
@@ -495,7 +493,6 @@ impl Default for IndicationConfig {
     fn default() -> Self {
         Self {
             weather: true,
-            glucose: true,
             playback: true,
             timer: true,
             hold_s: default_indication_hold_s(),
@@ -1455,28 +1452,6 @@ impl Default for WeatherConfig {
     }
 }
 
-/// Сахар (глюкоза) из Nightscout.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NightscoutConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub token_env: String,
-}
-
-impl Default for NightscoutConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            url: String::new(),
-            token_env: String::new(),
-        }
-    }
-}
-
 /// Песочница для инструмента `run_code`. Пустой `command` отключает инструмент.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1517,8 +1492,6 @@ pub struct ToolsConfig {
     #[serde(default)]
     pub weather: WeatherConfig,
     #[serde(default)]
-    pub nightscout: NightscoutConfig,
-    #[serde(default)]
     pub spotify: SpotifyConfig,
     #[serde(default)]
     pub youtube: YouTubeConfig,
@@ -1542,7 +1515,6 @@ impl Default for ToolsConfig {
             guard_after_web: true,
             web: WebConfig::default(),
             weather: WeatherConfig::default(),
-            nightscout: NightscoutConfig::default(),
             spotify: SpotifyConfig::default(),
             youtube: YouTubeConfig::default(),
             smart_home: SmartHomeConfig::default(),
@@ -2364,9 +2336,6 @@ impl Config {
                 );
             }
         }
-        if !self.tools.nightscout.url.is_empty() {
-            validate_http_url("tools.nightscout.url", &self.tools.nightscout.url)?;
-        }
         if !self.tools.weather.url.is_empty() {
             validate_http_url("tools.weather.url", &self.tools.weather.url)?;
             match (self.tools.weather.latitude, self.tools.weather.longitude) {
@@ -2614,15 +2583,6 @@ mod tests {
         let mut cfg = example();
         cfg.version = 1;
         assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn nightscout_requires_https() {
-        let mut cfg = example();
-        cfg.tools.nightscout.url = "http://example.com".into();
-        assert!(cfg.validate().is_err());
-        cfg.tools.nightscout.url = "https://example.com".into();
-        assert!(cfg.validate().is_ok());
     }
 
     #[test]

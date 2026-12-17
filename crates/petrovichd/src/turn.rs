@@ -532,7 +532,7 @@ async fn run_text_turn_inner(
                     }
                     let dedup = matches!(
                         name,
-                        "youtube" | "web_search" | "web_fetch" | "weather" | "sugar"
+                        "youtube" | "web_search" | "web_fetch" | "weather"
                     );
                     let first = !dedup
                         || seen_calls
@@ -1686,7 +1686,6 @@ pub(crate) mod integration_tests {
                 "web_search".into(),
                 "web_fetch".into(),
                 "weather".into(),
-                "sugar".into(),
                 "computer".into(),
                 "bluetooth".into(),
                 "smart_home".into(),

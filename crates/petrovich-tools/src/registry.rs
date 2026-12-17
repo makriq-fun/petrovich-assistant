@@ -18,7 +18,6 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::bluetooth::{Bluetooth, BluetoothAction};
-use crate::nightscout::Nightscout;
 use crate::plugins::{PluginRuntime, Plugins};
 use crate::scheduler::{ScheduledStep, Scheduler};
 use crate::smart_home::SmartHome;
@@ -62,7 +61,6 @@ pub struct ToolContext {
     scheduler: Scheduler,
     web: Web,
     weather: Option<Weather>,
-    nightscout: Option<Nightscout>,
     bluetooth: Bluetooth,
     smart_home: Option<Arc<SmartHome>>,
     memory: Option<SharedMemory>,
@@ -100,7 +98,6 @@ impl ToolContext {
             scheduler: Scheduler::default(),
             web,
             weather: None,
-            nightscout: None,
             bluetooth: Bluetooth::default(),
             smart_home: None,
             memory: None,
@@ -128,11 +125,6 @@ impl ToolContext {
 
     pub fn with_weather(mut self, weather: Weather) -> Self {
         self.weather = Some(weather);
-        self
-    }
-
-    pub fn with_nightscout(mut self, nightscout: Nightscout) -> Self {
-        self.nightscout = Some(nightscout);
         self
     }
 
@@ -319,7 +311,6 @@ impl ToolContext {
         "web_search",
         "web_fetch",
         "weather",
-        "sugar",
         "bluetooth",
         "smart_home",
         "remember",
@@ -341,7 +332,6 @@ impl ToolContext {
             "web_search" => self.cfg.web.enabled && self.web.has_search_api(),
             "web_fetch" => self.cfg.web.enabled,
             "weather" => self.weather.is_some(),
-            "sugar" => self.nightscout.is_some(),
             "smart_home" => self.smart_home.is_some(),
             "remember" | "forget" => self.memory.is_some(),
             "run_code" => !self.cfg.sandbox.command.is_empty(),
@@ -542,14 +532,6 @@ impl ToolContext {
                     json!([]),
                 ),
             ),
-            "sugar" => ToolDefinition::new(
-                "sugar",
-                "Сахар (глюкоза) из Nightscout: текущее значение, тренд, изменение и диапазон. hours — глубина истории 1..24, по умолчанию 3.",
-                obj(
-                    json!({"hours":{"type":"integer","minimum":1,"maximum":24}}),
-                    json!([]),
-                ),
-            ),
             "bluetooth" => ToolDefinition::new(
                 "bluetooth",
                 "Bluetooth колонки: on — включить и сделать видимой для сопряжения, off — выключить, status — состояние.",
@@ -630,7 +612,7 @@ impl ToolContext {
                     .clamp(0.1, 60.0);
                 Duration::from_secs_f64(secs) + Duration::from_secs(2)
             }
-            "web_fetch" | "web_search" | "weather" | "sugar" => {
+            "web_fetch" | "web_search" | "weather" => {
                 Duration::from_millis(self.cfg.web.timeout_ms)
             }
             "run_code" => Duration::from_millis(self.cfg.sandbox.timeout_ms),
@@ -1394,23 +1376,6 @@ impl ToolContext {
                 });
                 Ok(ToolResult::text(now.summary))
             }
-            "sugar" => {
-                let ns = self
-                    .nightscout
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Nightscout не настроен"))?;
-                let hours = args
-                    .get("hours")
-                    .and_then(Value::as_u64)
-                    .map(|h| h.clamp(1, 24));
-                let now = ns.sugar_data(hours).await?;
-                let _ = self.ui.send(UiEvent::Glucose {
-                    mmol: now.mmol,
-                    delta: now.delta,
-                    trend: now.trend.clone(),
-                });
-                Ok(ToolResult::text(now.text))
-            }
             "bluetooth" => {
                 let name = args
                     .get("action")
@@ -2124,31 +2089,6 @@ required = true
         assert!(r.content.contains("Москва"));
         assert!(r.content.contains("ясно"));
         handle.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn sugar_tool_is_available_when_configured() {
-        let now = chrono::Utc::now().timestamp_millis();
-        let body = format!(
-            r#"[{{"type":"sgv","sgv":136,"date":{},"direction":"Flat"}},
-                {{"type":"sgv","sgv":135,"date":{},"direction":"Flat"}}]"#,
-            now - 20 * 60_000,
-            now - 5 * 60_000
-        );
-        let (url, handle) = crate::testutil::serve_once(200, "application/json", &body).await;
-        let ns = crate::nightscout::Nightscout::new(url, "", 5000, true).unwrap();
-        let c = ctx(&["sugar"]).with_nightscout(ns);
-        let r = c.execute("sugar", "{}").await.unwrap();
-        assert!(r.content.contains("7.5 ммоль/л"), "{}", r.content);
-        assert!(r.content.contains("стабильный"), "{}", r.content);
-        handle.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn sugar_requires_nightscout() {
-        let c = ctx(&["sugar"]);
-        assert!(c.definitions().iter().all(|d| d.function.name != "sugar"));
-        assert!(c.execute("sugar", "{}").await.is_err());
     }
 
     #[tokio::test]

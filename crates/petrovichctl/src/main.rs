@@ -68,11 +68,6 @@ enum Cmd {
     LlmTest { text: String },
     /// Проверить инструмент погоды
     WeatherTest,
-    /// Проверить сахар из Nightscout за N часов
-    SugarTest {
-        #[arg(default_value_t = 3)]
-        hours: u64,
-    },
     /// Проверить Bluetooth: on, off или status
     BluetoothTest {
         #[arg(default_value = "status")]
@@ -229,7 +224,6 @@ fn main() -> Result<()> {
             | Cmd::SttTest { .. }
             | Cmd::TtsTest { .. }
             | Cmd::WeatherTest
-            | Cmd::SugarTest { .. }
             | Cmd::SearchTest { .. }
             | Cmd::FetchTest { .. }
             | Cmd::Plugins {
@@ -255,7 +249,6 @@ fn main() -> Result<()> {
         Cmd::SttTest { wav } => stt_test(&loaded, &wav),
         Cmd::LlmTest { text } => llm_test(&loaded, &text),
         Cmd::WeatherTest => weather_test(&loaded),
-        Cmd::SugarTest { hours } => sugar_test(&loaded, hours),
         Cmd::BluetoothTest { action } => {
             tokio::runtime::Runtime::new()?.block_on(bluetooth_test(&action))
         }
@@ -1328,27 +1321,6 @@ fn weather_test(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
     .with_proxy(loaded.config.network.proxy.trim());
     let rt = tokio::runtime::Runtime::new()?;
     println!("{}", rt.block_on(w.current())?);
-    Ok(())
-}
-
-fn sugar_test(loaded: &petrovich_core::LoadedConfig, hours: u64) -> Result<()> {
-    let t = &loaded.config.tools;
-    if t.nightscout.url.is_empty() {
-        bail!("Nightscout не настроен: tools.nightscout.url пуст");
-    }
-    let token = loaded
-        .secrets
-        .get(&t.nightscout.token_env)
-        .unwrap_or_default();
-    let ns = petrovich_tools::Nightscout::new(
-        t.nightscout.url.clone(),
-        token,
-        t.web.timeout_ms,
-        t.web.allow_private,
-    )?
-    .with_proxy(loaded.config.network.proxy.trim());
-    let rt = tokio::runtime::Runtime::new()?;
-    println!("{}", rt.block_on(ns.sugar(Some(hours)))?);
     Ok(())
 }
 

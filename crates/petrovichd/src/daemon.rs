@@ -29,7 +29,7 @@ use petrovich_providers::{stt_from_config, tts_from_config};
 use petrovich_tools::plugins::PluginRuntime;
 use petrovich_tools::timers::{AlarmFired, TimerFired};
 use petrovich_tools::{
-    AlarmManager, ControlAction, Nightscout, Scheduler, SmartHome, TimerManager, ToolContext,
+    AlarmManager, ControlAction, Scheduler, SmartHome, TimerManager, ToolContext,
     Weather, Web,
 };
 use petrovich_wakeword::WakeWord;
@@ -560,27 +560,6 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             weather
                 .with_geocoding(cfg.tools.weather.geocoding_url.clone())
                 .with_proxy(cfg.network.proxy.trim()),
-        );
-    }
-    if cfg.tools.nightscout.enabled && !cfg.tools.nightscout.url.is_empty() {
-        let token = loaded
-            .secrets
-            .get(&cfg.tools.nightscout.token_env)
-            .unwrap_or_default();
-        if !cfg.tools.nightscout.token_env.is_empty() && token.is_empty() {
-            tracing::warn!(
-                "Nightscout: {} не задан в secrets.env; запросы без токена",
-                cfg.tools.nightscout.token_env
-            );
-        }
-        tools = tools.with_nightscout(
-            Nightscout::new(
-                cfg.tools.nightscout.url.clone(),
-                token,
-                cfg.tools.web.timeout_ms,
-                cfg.tools.web.allow_private,
-            )?
-            .with_proxy(cfg.network.proxy.trim()),
         );
     }
     if let Some(memory) = &memory {

@@ -158,7 +158,6 @@ async fn run_ui(
     let mut notice: Option<(UiNotice, tokio::time::Instant)> = None;
     let mut timers = HashMap::new();
     let mut weather: Option<(f32, tokio::time::Instant)> = None;
-    let mut glucose: Option<(f32, String, tokio::time::Instant)> = None;
     let mut playback: Option<(bool, String, u64, u64, tokio::time::Instant)> = None;
     let hold = Duration::from_secs(indication.hold_s);
     let mut alarm_time: Option<(u32, u32)> = None;
@@ -236,11 +235,6 @@ async fn run_ui(
                             weather = Some((temp_c, tokio::time::Instant::now()));
                         }
                     }
-                    Some(UiEvent::Glucose { mmol, trend, .. }) => {
-                        if indication.glucose {
-                            glucose = Some((mmol, trend, tokio::time::Instant::now()));
-                        }
-                    }
                     Some(UiEvent::Playback {
                         playing,
                         title,
@@ -290,12 +284,6 @@ async fn run_ui(
         if weather.is_some_and(|(_, at)| now.duration_since(at) > hold) {
             weather = None;
         }
-        if glucose
-            .as_ref()
-            .is_some_and(|(_, _, at)| now.duration_since(*at) > hold)
-        {
-            glucose = None;
-        }
         if playback
             .as_ref()
             .is_some_and(|(_, _, _, _, at)| now.duration_since(*at) > hold)
@@ -319,8 +307,6 @@ async fn run_ui(
             leds::volume_colors(volume_percent)
         } else if let Some((temp, at)) = weather {
             leds::weather_colors(temp, now.duration_since(at).as_secs_f32())
-        } else if let Some((mmol, trend, at)) = &glucose {
-            leds::glucose_colors(*mmol, trend, now.duration_since(*at).as_secs_f32())
         } else if let Some((playing, _, _, _, at)) = &playback {
             leds::playback_colors(*playing, now.duration_since(*at).as_secs_f32())
         } else {
@@ -419,8 +405,6 @@ async fn run_ui(
                 c.show_time(hour, minute, true)
             } else if let Some((temp, _)) = weather {
                 c.show_temperature(temp)
-            } else if let Some((mmol, _, _)) = &glucose {
-                c.show_glucose(*mmol)
             } else if let Some(remaining) = next_timer(&mut timers, now) {
                 c.show_timer(remaining)
             } else if let Some((true, _, pos, _, _)) = &playback {
