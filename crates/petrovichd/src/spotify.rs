@@ -25,7 +25,7 @@ use librespot::playback::player::{Player, PlayerEvent};
 use petrovich_audio::alsa::Pcm;
 use petrovich_audio::volume::MediaGain;
 use petrovich_core::config::{Secrets, SpotifyConfig};
-use petrovich_core::ports::MusicControl;
+use petrovich_core::ports::{MusicControl, MusicKind};
 
 use crate::music::DeferredMusic;
 
@@ -112,6 +112,8 @@ struct Item {
     kind: &'static str,
     /// Для выпусков подкастов: дата публикации, чтобы выбрать последний.
     release: String,
+    /// Официальный плейлист редакции Spotify (`owner.id == "spotify"`).
+    official: bool,
 }
 
 struct Api {
@@ -148,65 +150,73 @@ impl Api {
             session,
             client_id: cfg.client_id.clone(),
             client_secret: secret,
-            market: cfg.market.clone(),
+            // В РФ Spotify закрыт с 2022 года: `market=RU` режет каталог и отдаёт мусор.
+            market: {
+                let m = cfg.market.trim().to_ascii_uppercase();
+                if m.is_empty() || m == "AUTO" || m == "RU" {
+                    "US".to_owned()
+                } else {
+                    m
+                }
+            },
             limit: cfg.search_limit.clamp(1, 20),
             token: Mutex::new(None),
             tavily_keys,
         })
     }
 
-    /// Сначала токен уже авторизованной Connect-сессии: отдельный
-    /// client_id не нужен, поиск идёт с теми же правами. Если сессия
-    /// авторизована только access token и keymaster недоступен, работает
-    /// резервный client_credentials.
+    /// Сначала `client_credentials` (если заданы `client_id` и `client_secret`:
+    /// работает стабильно и без лишнего запроса в отключённый keymaster).
+    /// Иначе пробует встроенный токен Connect-сессии.
     async fn token(&self) -> Result<String> {
+        let has_app_creds = !self.client_id.trim().is_empty() && !self.client_secret.is_empty();
+        if has_app_creds {
+            {
+                let guard = self.token.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((token, until)) = guard.as_ref() {
+                    if *until > Instant::now() {
+                        return Ok(token.clone());
+                    }
+                }
+            }
+            let resp = self
+                .client
+                .post("https://accounts.spotify.com/api/token")
+                .basic_auth(&self.client_id, Some(&self.client_secret))
+                .form(&[("grant_type", "client_credentials")])
+                .send()
+                .await
+                .context("Spotify: токен")?;
+            if !resp.status().is_success() {
+                bail!("Spotify: токен HTTP {}", resp.status());
+            }
+            let v: serde_json::Value = resp.json().await.context("Spotify: токен JSON")?;
+            let token = v
+                .get("access_token")
+                .and_then(|x| x.as_str())
+                .context("Spotify: нет access_token")?
+                .to_owned();
+            let ttl = v
+                .get("expires_in")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(3600)
+                .saturating_sub(60);
+            *self.token.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((token.clone(), Instant::now() + Duration::from_secs(ttl)));
+            return Ok(token);
+        }
         if let Ok(token) = self.session.token_provider().get_token("").await {
             return Ok(token.access_token);
         }
-        {
-            let guard = self.token.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((token, until)) = guard.as_ref() {
-                if *until > Instant::now() {
-                    return Ok(token.clone());
-                }
-            }
-        }
-        if self.client_id.trim().is_empty() || self.client_secret.is_empty() {
-            bail!(
-                "Spotify: поиск недоступен. Вход по старому токену не даёт Web API токен; \
-                 добавьте spotify.client_id и client_secret в secrets.env \
-                 (Spotify Developer Dashboard → Create app)."
-            );
-        }
-        let resp = self
-            .client
-            .post("https://accounts.spotify.com/api/token")
-            .basic_auth(&self.client_id, Some(&self.client_secret))
-            .form(&[("grant_type", "client_credentials")])
-            .send()
-            .await
-            .context("Spotify: токен")?;
-        if !resp.status().is_success() {
-            bail!("Spotify: токен HTTP {}", resp.status());
-        }
-        let v: serde_json::Value = resp.json().await.context("Spotify: токен JSON")?;
-        let token = v
-            .get("access_token")
-            .and_then(|x| x.as_str())
-            .context("Spotify: нет access_token")?
-            .to_owned();
-        let ttl = v
-            .get("expires_in")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(3600)
-            .saturating_sub(60);
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((token.clone(), Instant::now() + Duration::from_secs(ttl)));
-        Ok(token)
+        bail!(
+            "Spotify: поиск недоступен. Вход по старому токену не даёт Web API токен; \
+             добавьте spotify.client_id и client_secret в secrets.env \
+             (Spotify Developer Dashboard → Create app)."
+        );
     }
 
-    async fn search(&self, query: &str, want_episode: bool) -> Result<Vec<Item>> {
-        match self.search_api(query, want_episode).await {
+    async fn search(&self, query: &str, kind: MusicKind) -> Result<Vec<Item>> {
+        match self.search_api(query, kind).await {
             Ok(items) if !items.is_empty() => return Ok(items),
             Ok(_) => {}
             Err(e) if self.tavily_keys.is_empty() => return Err(e),
@@ -215,12 +225,15 @@ impl Api {
         self.search_tavily(query).await
     }
 
-    async fn search_api(&self, query: &str, want_episode: bool) -> Result<Vec<Item>> {
+    async fn search_api(&self, query: &str, kind: MusicKind) -> Result<Vec<Item>> {
         let token = self.token().await?;
-        let types = if want_episode {
-            "episode,show,track,album,playlist"
-        } else {
-            "track,album,playlist,episode,show"
+        let types = match kind {
+            MusicKind::Track => "track",
+            MusicKind::Playlist => "playlist",
+            MusicKind::Album => "album",
+            MusicKind::Episode => "episode",
+            MusicKind::Show => "show",
+            MusicKind::Auto => "track,playlist,album,episode,show",
         };
         let resp = self
             .client
@@ -248,16 +261,9 @@ impl Api {
                 }
             }
         }
-        if let Some(arr) = v.pointer("/episodes/items").and_then(|x| x.as_array()) {
+        if let Some(arr) = v.pointer("/playlists/items").and_then(|x| x.as_array()) {
             for it in arr {
-                if let Some(item) = parse_item(it, "выпуск", "show", true) {
-                    items.push(item);
-                }
-            }
-        }
-        if let Some(arr) = v.pointer("/shows/items").and_then(|x| x.as_array()) {
-            for it in arr {
-                if let Some(item) = parse_item(it, "подкаст", "publisher", false) {
+                if let Some(item) = parse_item(it, "плейлист", "owner", false) {
                     items.push(item);
                 }
             }
@@ -269,9 +275,16 @@ impl Api {
                 }
             }
         }
-        if let Some(arr) = v.pointer("/playlists/items").and_then(|x| x.as_array()) {
+        if let Some(arr) = v.pointer("/episodes/items").and_then(|x| x.as_array()) {
             for it in arr {
-                if let Some(item) = parse_item(it, "плейлист", "owner", false) {
+                if let Some(item) = parse_item(it, "выпуск", "show", true) {
+                    items.push(item);
+                }
+            }
+        }
+        if let Some(arr) = v.pointer("/shows/items").and_then(|x| x.as_array()) {
+            for it in arr {
+                if let Some(item) = parse_item(it, "подкаст", "publisher", false) {
                     items.push(item);
                 }
             }
@@ -391,6 +404,7 @@ fn item_from_web_url(url: &str, raw_title: &str) -> Option<Item> {
         subtitle,
         kind,
         release: String::new(),
+        official: false,
     })
 }
 
@@ -458,6 +472,12 @@ fn parse_item(
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_owned();
+    let official = kind == "плейлист"
+        && (it
+            .pointer("/owner/id")
+            .and_then(|x| x.as_str())
+            .is_some_and(|id| id.eq_ignore_ascii_case("spotify"))
+            || subtitle.eq_ignore_ascii_case("spotify"));
     let _ = episode;
     Some(Item {
         uri,
@@ -465,34 +485,163 @@ fn parse_item(
         subtitle,
         kind,
         release,
+        official,
     })
 }
 
-fn choose(items: &[Item], want_episode: bool) -> Option<&Item> {
-    if want_episode {
-        // «Последний выпуск»: сортируем по дате публикации, свежие первыми.
-        // Tavily-ссылки даты не содержат; тогда сохраняем порядок выдачи,
-        // а не берём случайный последний элемент.
-        let episodes: Vec<&Item> = items.iter().filter(|i| i.kind == "выпуск").collect();
-        if let Some(ep) = episodes
-            .iter()
-            .copied()
-            .filter(|i| !i.release.is_empty())
-            .max_by(|a, b| a.release.cmp(&b.release))
-        {
-            return Some(ep);
+/// Прямой запуск по Spotify URI (`spotify:playlist:...`) или веб-ссылке `open.spotify.com/...`.
+fn parse_direct_uri(raw: &str) -> Option<Item> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("spotify:") {
+        let mut parts = rest.split(':');
+        let kind_id = parts.next()?;
+        let id = parts.next()?;
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
         }
-        if let Some(ep) = episodes.first() {
-            return Some(ep);
+        let kind = match kind_id {
+            "track" => "трек",
+            "playlist" => "плейлист",
+            "album" => "альбом",
+            "episode" => "выпуск",
+            "show" => "подкаст",
+            _ => return None,
+        };
+        return Some(Item {
+            uri: format!("spotify:{kind_id}:{id}"),
+            name: String::new(),
+            subtitle: String::new(),
+            kind,
+            release: String::new(),
+            official: false,
+        });
+    }
+    if s.contains("open.spotify.com/") {
+        if let Some(mut item) = item_from_web_url(s, "Spotify") {
+            item.name.clear();
+            return Some(item);
         }
     }
-    items
-        .iter()
-        .find(|i| i.kind == "трек")
-        .or_else(|| items.iter().find(|i| i.kind == "выпуск"))
-        .or_else(|| items.iter().find(|i| i.kind == "альбом"))
-        .or_else(|| items.iter().find(|i| i.kind == "плейлист"))
-        .or_else(|| items.first())
+    None
+}
+
+/// Определяет нужный тип контента по запросу (если он не задан явно) и очищает
+/// поисковую строку от служебных слов вроде «плейлист», «крутой», «включи».
+fn infer_kind_and_clean_query(query: &str, explicit: MusicKind) -> (MusicKind, String) {
+    let mut inferred = explicit;
+    let mut kept = Vec::new();
+    for raw in query.split_whitespace() {
+        let clean = raw
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+            .to_lowercase();
+        if clean.is_empty() {
+            continue;
+        }
+        let is_playlist_word = clean.starts_with("плейлист")
+            || clean.starts_with("подборк")
+            || clean.starts_with("сборник")
+            || matches!(clean.as_str(), "playlist" | "playlists" | "микс" | "mix");
+        let is_album_word = clean.starts_with("альбом") || clean == "album";
+        let is_episode_word =
+            clean.starts_with("выпуск") || clean.starts_with("эпизод") || clean == "episode";
+        let is_show_word =
+            clean.starts_with("подкаст") || matches!(clean.as_str(), "шоу" | "podcast");
+        let is_track_word = clean.starts_with("трек")
+            || clean.starts_with("песн")
+            || matches!(clean.as_str(), "track" | "song");
+
+        if inferred == MusicKind::Auto {
+            if is_playlist_word {
+                inferred = MusicKind::Playlist;
+            } else if is_album_word {
+                inferred = MusicKind::Album;
+            } else if is_episode_word {
+                inferred = MusicKind::Episode;
+            } else if is_show_word {
+                inferred = MusicKind::Show;
+            } else if is_track_word {
+                inferred = MusicKind::Track;
+            }
+        }
+
+        let is_filler = is_playlist_word
+            || is_album_word
+            || is_episode_word
+            || is_show_word
+            || is_track_word
+            || matches!(
+                clean.as_str(),
+                "включи"
+                    | "поставь"
+                    | "найди"
+                    | "пожалуйста"
+                    | "какой-нибудь"
+                    | "какую-нибудь"
+                    | "какие-нибудь"
+                    | "что-нибудь"
+                    | "крутой"
+                    | "крутую"
+                    | "крутые"
+                    | "классный"
+                    | "классную"
+                    | "хороший"
+                    | "хорошую"
+                    | "нормальный"
+                    | "адекватный"
+                    | "spotify"
+                    | "спотифай"
+                    | "спотифае"
+                    | "на"
+                    | "в"
+                    | "с"
+            );
+        if !is_filler {
+            kept.push(raw.trim_matches(|c: char| c == ',' || c == '.' || c == '!' || c == '?'));
+        }
+    }
+    let cleaned = kept.join(" ");
+    let final_query = if cleaned.trim().is_empty() {
+        query.trim().to_owned()
+    } else {
+        cleaned
+    };
+    (inferred, final_query)
+}
+
+fn choose(items: &[Item], kind: MusicKind) -> Option<&Item> {
+    match kind {
+        MusicKind::Playlist => items
+            .iter()
+            .find(|i| i.kind == "плейлист" && i.official)
+            .or_else(|| items.iter().find(|i| i.kind == "плейлист"))
+            .or_else(|| items.first()),
+        MusicKind::Album => items
+            .iter()
+            .find(|i| i.kind == "альбом")
+            .or_else(|| items.first()),
+        MusicKind::Show => items
+            .iter()
+            .find(|i| i.kind == "подкаст")
+            .or_else(|| items.first()),
+        MusicKind::Episode => {
+            // «Последний выпуск»: сортируем по дате публикации, свежие первыми.
+            let episodes: Vec<&Item> = items.iter().filter(|i| i.kind == "выпуск").collect();
+            episodes
+                .iter()
+                .copied()
+                .filter(|i| !i.release.is_empty())
+                .max_by(|a, b| a.release.cmp(&b.release))
+                .or_else(|| episodes.first().copied())
+                .or_else(|| items.first())
+        }
+        MusicKind::Track | MusicKind::Auto => items
+            .iter()
+            .find(|i| i.kind == "трек")
+            .or_else(|| items.iter().find(|i| i.kind == "плейлист"))
+            .or_else(|| items.iter().find(|i| i.kind == "альбом"))
+            .or_else(|| items.iter().find(|i| i.kind == "выпуск"))
+            .or_else(|| items.first()),
+    }
 }
 
 /// Специальный контекст Spotify Connect для коллекции «Мне нравится».
@@ -507,6 +656,7 @@ fn liked_item(username: &str) -> Option<Item> {
         subtitle: "Мне нравится".into(),
         kind: "плейлист",
         release: String::new(),
+        official: true,
     })
 }
 
@@ -749,10 +899,13 @@ impl Spotify {
         Ok(())
     }
 
-    async fn search_items(&self, query: &str) -> Result<Vec<Item>> {
-        let want_episode =
-            query.to_lowercase().contains("выпуск") || query.to_lowercase().contains("подкаст");
-        self.api.search(query, want_episode).await
+    async fn search_items(&self, query: &str, kind: MusicKind) -> Result<(MusicKind, Vec<Item>)> {
+        let (effective_kind, clean_query) = infer_kind_and_clean_query(query, kind);
+        tracing::info!(
+            "Spotify: поиск «{clean_query}» (исходно «{query}», kind={effective_kind:?})"
+        );
+        let items = self.api.search(&clean_query, effective_kind).await?;
+        Ok((effective_kind, items))
     }
 
     /// Ждёт реального события от плеера, а не только успешной отправки
@@ -817,19 +970,78 @@ impl MusicControl for Spotify {
     }
 
     async fn play_search(&self, query: &str) -> petrovich_core::Result<String> {
-        let items = self.search_items(query).await.map_err(core_err)?;
-        let want_episode = query.to_lowercase().contains("выпуск");
-        let item = choose(&items, want_episode)
-            .cloned()
-            .ok_or_else(|| core_err(anyhow::anyhow!("Spotify: ничего не найдено")))?;
+        self.play_search_kind(query, MusicKind::Auto).await
+    }
+
+    async fn play_search_kind(
+        &self,
+        query: &str,
+        kind: MusicKind,
+    ) -> petrovich_core::Result<String> {
+        let item = if let Some(direct) = parse_direct_uri(query) {
+            tracing::info!("Spotify: прямой запуск {} ({})", direct.uri, direct.kind);
+            direct
+        } else {
+            let (effective_kind, items) = self.search_items(query, kind).await.map_err(core_err)?;
+            let chosen = choose(&items, effective_kind)
+                .cloned()
+                .ok_or_else(|| core_err(anyhow::anyhow!("Spotify: ничего не найдено")))?;
+            tracing::info!(
+                "Spotify: выбран {} «{}» — {} ({})",
+                chosen.kind,
+                chosen.name,
+                chosen.subtitle,
+                chosen.uri
+            );
+            chosen
+        };
         let before = self.state();
         self.load_uri(&item, 0).map_err(core_err)?;
         self.wait_started(&before).await.map_err(core_err)?;
-        let mut text = format!("Включаю: {} — {}", item.name, item.subtitle);
+        if item.name.is_empty() {
+            let st = self.state();
+            if !st.title.is_empty() {
+                return Ok(format!("Включаю: {} ({})", st.title, item.kind));
+            }
+            return Ok(format!("Включаю {} ({}).", item.kind, item.uri));
+        }
+        let mut text = if item.subtitle.is_empty() {
+            format!("Включаю: {}", item.name)
+        } else {
+            format!("Включаю: {} — {}", item.name, item.subtitle)
+        };
         if item.kind != "трек" {
             text.push_str(&format!(" ({})", item.kind));
         }
         Ok(text)
+    }
+
+    async fn search_music(&self, query: &str, kind: MusicKind) -> petrovich_core::Result<String> {
+        let (_, items) = self.search_items(query, kind).await.map_err(core_err)?;
+        if items.is_empty() {
+            return Ok("Spotify: ничего не найдено.".into());
+        }
+        let lines: Vec<String> = items
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(i, item)| {
+                let author = if item.subtitle.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", item.subtitle)
+                };
+                format!(
+                    "{}. [{}] {}{} | uri: {}",
+                    i + 1,
+                    item.kind,
+                    item.name,
+                    author,
+                    item.uri
+                )
+            })
+            .collect();
+        Ok(lines.join("\n"))
     }
 
     async fn liked(&self) -> petrovich_core::Result<String> {
@@ -933,11 +1145,17 @@ impl MusicControl for Spotify {
     }
 
     async fn queue(&self, query: &str) -> petrovich_core::Result<String> {
-        let items = self.search_items(query).await.map_err(core_err)?;
-        let want_episode = query.to_lowercase().contains("выпуск");
-        let item = choose(&items, want_episode)
-            .cloned()
-            .ok_or_else(|| core_err(anyhow::anyhow!("Spotify: ничего не найдено")))?;
+        let item = if let Some(direct) = parse_direct_uri(query) {
+            direct
+        } else {
+            let (effective_kind, items) = self
+                .search_items(query, MusicKind::Auto)
+                .await
+                .map_err(core_err)?;
+            choose(&items, effective_kind)
+                .cloned()
+                .ok_or_else(|| core_err(anyhow::anyhow!("Spotify: ничего не найдено")))?
+        };
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.push(item.clone());
         Ok(format!("В очереди: {} — {}.", item.name, item.subtitle))
@@ -969,6 +1187,7 @@ impl MusicControl for Spotify {
             subtitle: String::new(),
             kind,
             release: String::new(),
+            official: false,
         };
         let before = self.state();
         self.load_uri(&item, saved.position_ms.min(u64::from(u32::MAX)) as u32)
@@ -1040,16 +1259,19 @@ pub async fn start_resilient(
     let slot = DeferredMusic::new(
         "Spotify: подключение ещё не готово, прокси не отвечает. Повторите через полминуты.",
     );
-    match Spotify::start(
-        &cfg,
-        &secrets,
-        playback_pcm.clone(),
-        saved_path.clone(),
-        tavily_keys.clone(),
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        Spotify::start(
+            &cfg,
+            &secrets,
+            playback_pcm.clone(),
+            saved_path.clone(),
+            tavily_keys.clone(),
+        ),
     )
     .await
     {
-        Ok(Some(spotify)) => {
+        Ok(Ok(Some(spotify))) => {
             tracing::info!("Spotify Connect: «{}»", cfg.device_name);
             slot.install(spotify.clone());
             spawn_supervisor(
@@ -1063,8 +1285,11 @@ pub async fn start_resilient(
             );
             return Some(slot);
         }
-        Ok(None) => return None,
-        Err(e) => tracing::warn!("Spotify недоступен: {e:#}; повторяю в фоне"),
+        Ok(Ok(None)) => return None,
+        Ok(Err(e)) => tracing::warn!("Spotify недоступен: {e:#}; повторяю в фоне"),
+        Err(_) => {
+            tracing::warn!("Spotify: тайм-аут стартового подключения (10 с); повторяю в фоне")
+        }
     }
     let retry = slot.clone();
     let name = cfg.device_name.clone();
@@ -1229,6 +1454,7 @@ mod tests {
                 subtitle: "Подкаст X".into(),
                 kind: "выпуск",
                 release: "2025-01-01".into(),
+                official: false,
             },
             Item {
                 uri: "spotify:episode:new".into(),
@@ -1236,6 +1462,7 @@ mod tests {
                 subtitle: "Подкаст X".into(),
                 kind: "выпуск",
                 release: "2026-02-01".into(),
+                official: false,
             },
             Item {
                 uri: "spotify:track:noise".into(),
@@ -1243,12 +1470,81 @@ mod tests {
                 subtitle: "Noise".into(),
                 kind: "трек",
                 release: String::new(),
+                official: false,
             },
         ];
-        let chosen = choose(&items, true).unwrap();
+        let chosen = choose(&items, MusicKind::Episode).unwrap();
         assert_eq!(chosen.uri, "spotify:episode:new");
-        let chosen = choose(&items, false).unwrap();
+        let chosen = choose(&items, MusicKind::Auto).unwrap();
         assert_eq!(chosen.uri, "spotify:track:noise");
+    }
+
+    #[test]
+    fn picks_playlist_when_requested_and_prefers_official() {
+        let items = vec![
+            Item {
+                uri: "spotify:track:random".into(),
+                name: "Новогодняя песня".into(),
+                subtitle: "Random".into(),
+                kind: "трек",
+                release: String::new(),
+                official: false,
+            },
+            Item {
+                uri: "spotify:playlist:user1".into(),
+                name: "Новогодние хиты".into(),
+                subtitle: "PLAYD".into(),
+                kind: "плейлист",
+                release: String::new(),
+                official: false,
+            },
+            Item {
+                uri: "spotify:playlist:official".into(),
+                name: "Christmas Hits".into(),
+                subtitle: "Spotify".into(),
+                kind: "плейлист",
+                release: String::new(),
+                official: true,
+            },
+        ];
+        assert_eq!(
+            choose(&items, MusicKind::Playlist).unwrap().uri,
+            "spotify:playlist:official"
+        );
+        // Без официального всё равно выбирается плейлист, а не случайный трек.
+        assert_eq!(
+            choose(&items[..2], MusicKind::Playlist).unwrap().uri,
+            "spotify:playlist:user1"
+        );
+    }
+
+    #[test]
+    fn infers_kind_and_strips_filler_words() {
+        assert_eq!(
+            infer_kind_and_clean_query("крутой новогодний плейлист на Spotify", MusicKind::Auto),
+            (MusicKind::Playlist, "новогодний".into())
+        );
+        assert_eq!(
+            infer_kind_and_clean_query("новогодние хиты плейлист", MusicKind::Auto),
+            (MusicKind::Playlist, "новогодние хиты".into())
+        );
+        assert_eq!(
+            infer_kind_and_clean_query("альбом Random Access Memories", MusicKind::Auto),
+            (MusicKind::Album, "Random Access Memories".into())
+        );
+        assert_eq!(
+            infer_kind_and_clean_query("Daft Punk Get Lucky", MusicKind::Auto),
+            (MusicKind::Auto, "Daft Punk Get Lucky".into())
+        );
+        // Прямой URI и веб-ссылка распознаются без поиска.
+        let direct = parse_direct_uri("spotify:playlist:0IBl3vR4bdr9sJYVJAM65g").unwrap();
+        assert_eq!(direct.kind, "плейлист");
+        assert_eq!(direct.uri, "spotify:playlist:0IBl3vR4bdr9sJYVJAM65g");
+        let url_direct =
+            parse_direct_uri("https://open.spotify.com/playlist/0IBl3vR4bdr9sJYVJAM65g?si=1")
+                .unwrap();
+        assert_eq!(url_direct.kind, "плейлист");
+        assert_eq!(url_direct.uri, "spotify:playlist:0IBl3vR4bdr9sJYVJAM65g");
     }
 
     #[test]
@@ -1260,6 +1556,7 @@ mod tests {
                 subtitle: String::new(),
                 kind: "выпуск",
                 release: String::new(),
+                official: false,
             },
             Item {
                 uri: "spotify:episode:second".into(),
@@ -1267,9 +1564,13 @@ mod tests {
                 subtitle: String::new(),
                 kind: "выпуск",
                 release: String::new(),
+                official: false,
             },
         ];
-        assert_eq!(choose(&items, true).unwrap().uri, "spotify:episode:first");
+        assert_eq!(
+            choose(&items, MusicKind::Episode).unwrap().uri,
+            "spotify:episode:first"
+        );
     }
 
     #[test]

@@ -477,11 +477,13 @@ impl ToolContext {
             ),
             "music" => ToolDefinition::new(
                 "music",
-                "Spotify: liked — коллекция «Мне нравится» (любимые/залайканные треки); play (поиск трека, альбома, плейлиста, подкаста или продолжение без query); pause, resume, next, previous, status; seek (±секунды), seek_to (секунды), queue, sleep (минуты), save (пауза с сохранением), continue (сохранённая позиция).",
+                "Spotify: search (поиск без запуска — возвращает список вариантов с URI; используй сначала search, когда запрос общий/подборочный вроде «крутой новогодний плейлист» или «что-нибудь классическое», выбери лучший адекватный вариант и включи его через play с uri); play (включить по uri из search, либо по чистому короткому query + kind=playlist|track|album|episode|show, либо продолжить без аргументов); liked — коллекция «Мне нравится»; pause, resume, next, previous, status, seek (±секунды), seek_to (секунды), queue, sleep (минуты), save, continue.",
                 obj(
                     json!({
-                        "action":{"type":"string","enum":["play","liked","pause","resume","next","previous","status","seek","seek_to","queue","sleep","save","continue"]},
+                        "action":{"type":"string","enum":["search","play","liked","pause","resume","next","previous","status","seek","seek_to","queue","sleep","save","continue"]},
                         "query":{"type":"string","minLength":1,"maxLength":200},
+                        "uri":{"type":"string","minLength":1,"maxLength":200},
+                        "kind":{"type":"string","enum":["auto","track","playlist","album","episode","show"]},
                         "seconds":{"type":"integer","minimum":-86400,"maximum":86400},
                         "minutes":{"type":"integer","minimum":1,"maximum":1440}
                     }),
@@ -1031,16 +1033,40 @@ impl ToolContext {
                     .get("action")
                     .and_then(Value::as_str)
                     .unwrap_or("status");
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(petrovich_core::ports::MusicKind::parse)
+                    .unwrap_or_default();
                 match action {
+                    "search" => {
+                        let query = args
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|q| !q.is_empty())
+                            .ok_or_else(|| anyhow::anyhow!("music: для search нужен query"))?;
+                        let text = music.search_music(query, kind).await?;
+                        Ok(ToolResult::text(text))
+                    }
                     "play" => {
                         self.switch_to_music();
+                        if let Some(uri) = args
+                            .get("uri")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                        {
+                            let text = music.play_search_kind(uri, kind).await?;
+                            return Ok(ToolResult::text(text));
+                        }
                         match args.get("query").and_then(Value::as_str) {
                             Some(q) if is_liked_query(q) => {
                                 let text = music.liked().await?;
                                 Ok(ToolResult::text(text))
                             }
                             Some(q) if !q.trim().is_empty() => {
-                                let text = music.play_search(q.trim()).await?;
+                                let text = music.play_search_kind(q.trim(), kind).await?;
                                 Ok(ToolResult::text(text))
                             }
                             _ => {

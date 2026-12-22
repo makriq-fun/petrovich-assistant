@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use petrovich_core::ports::MusicControl;
+use petrovich_core::ports::{MusicControl, MusicKind};
 
 /// Музыкальный backend, который появляется позже. Spotify поднимается в фоне:
 /// прокси может стартовать медленнее демона. До готовности инструмент `music`
@@ -78,6 +78,24 @@ impl MusicControl for DeferredMusic {
     async fn play_search(&self, query: &str) -> petrovich_core::Result<String> {
         match self.backend() {
             Some(music) => music.play_search(query).await,
+            None => Err(self.not_ready()),
+        }
+    }
+
+    async fn play_search_kind(
+        &self,
+        query: &str,
+        kind: MusicKind,
+    ) -> petrovich_core::Result<String> {
+        match self.backend() {
+            Some(music) => music.play_search_kind(query, kind).await,
+            None => Err(self.not_ready()),
+        }
+    }
+
+    async fn search_music(&self, query: &str, kind: MusicKind) -> petrovich_core::Result<String> {
+        match self.backend() {
+            Some(music) => music.search_music(query, kind).await,
             None => Err(self.not_ready()),
         }
     }

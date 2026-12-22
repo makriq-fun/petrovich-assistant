@@ -27,6 +27,31 @@ pub trait VolumeControl: Send + Sync {
     }
 }
 
+/// Тип контента при поиске музыки.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MusicKind {
+    #[default]
+    Auto,
+    Track,
+    Playlist,
+    Album,
+    Episode,
+    Show,
+}
+
+impl MusicKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "track" | "song" | "трек" | "песня" => Self::Track,
+            "playlist" | "плейлист" | "подборка" => Self::Playlist,
+            "album" | "альбом" => Self::Album,
+            "episode" | "выпуск" | "эпизод" => Self::Episode,
+            "show" | "podcast" | "подкаст" | "шоу" => Self::Show,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait MusicControl: Send + Sync {
     fn play(&self) -> Result<()>;
@@ -40,6 +65,18 @@ pub trait MusicControl: Send + Sync {
     async fn play_search(&self, query: &str) -> Result<String> {
         self.play_query(query)?;
         Ok(format!("Включаю: {query}"))
+    }
+    /// Найти и включить контент с явным типом (`track`, `playlist`, `album` и т.д.)
+    /// или прямым URI (`spotify:...` / `open.spotify.com/...`).
+    async fn play_search_kind(&self, query: &str, _kind: MusicKind) -> Result<String> {
+        self.play_search(query).await
+    }
+    /// Поиск по каталогу без запуска воспроизведения: возвращает список вариантов с URI,
+    /// чтобы модель могла выбрать подходящий и включить его через `play` с `uri`.
+    async fn search_music(&self, _query: &str, _kind: MusicKind) -> Result<String> {
+        Err(crate::Error::Unsupported(
+            "поиск по каталогу не поддерживается".into(),
+        ))
     }
     /// Включить коллекцию «Мне нравится» (liked songs). У неё нет названия
     /// плейлиста, поэтому поиск по строке тут не подходит.
