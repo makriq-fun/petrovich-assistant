@@ -192,7 +192,7 @@ impl Stt for OpenAiStt {
             let mut form = Form::new()
                 .part("file", part)
                 .text("model", self.model.clone())
-                .text("response_format", "json")
+                .text("response_format", "verbose_json")
                 .text("temperature", "0");
             if !self.language.is_empty() {
                 form = form.text("language", self.language.clone());
@@ -211,14 +211,64 @@ impl Stt for OpenAiStt {
         let text = String::from_utf8_lossy(&bytes);
         let value: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("STT HTTP {status}: не JSON: {}", redact(&text)))?;
-        let text = value
-            .get("text")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("STT: в ответе нет text"))?
-            .trim()
-            .to_owned();
+        let text = extract_openai_transcript(&value)?;
         Ok(text)
     }
+}
+
+/// Разбирает ответ Whisper (`verbose_json` или обычный `json`) и отсеивает
+/// сегменты-галлюцинации на тишине/шуме по метрикам уверенности модели.
+fn extract_openai_transcript(value: &serde_json::Value) -> Result<String> {
+    if let Some(segments) = value.get("segments").and_then(|s| s.as_array()) {
+        if !segments.is_empty() {
+            let mut kept = Vec::new();
+            let mut dropped = 0usize;
+            for seg in segments {
+                let text = seg
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let no_speech = seg
+                    .get("no_speech_prob")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let avg_logprob = seg
+                    .get("avg_logprob")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let compression = seg
+                    .get("compression_ratio")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0);
+                let hallucination = no_speech > 0.85
+                    || (no_speech > 0.65 && avg_logprob < -0.75)
+                    || avg_logprob < -1.35
+                    || compression > 2.4;
+                if hallucination {
+                    dropped += 1;
+                    tracing::info!(
+                        "STT: отброшен неуверенный сегмент «{text}» (no_speech={no_speech:.2}, logprob={avg_logprob:.2}, comp={compression:.2})"
+                    );
+                } else {
+                    kept.push(text);
+                }
+            }
+            if dropped > 0 || !kept.is_empty() {
+                return Ok(kept.join(" ").trim().to_owned());
+            }
+        }
+    }
+    let text = value
+        .get("text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("STT: в ответе нет text"))?
+        .trim()
+        .to_owned();
+    Ok(text)
 }
 
 /// Распознавание через мультимодальную chat-модель. Некоторые провайдеры
@@ -456,6 +506,31 @@ mod tests {
         let s = OpenAiStt::new(&cfg, &Secrets::default()).unwrap();
         assert_eq!(s.transcribe(vec![0; 64]).await.unwrap(), "включи свет");
         handle.await.unwrap();
+    }
+
+    #[test]
+    fn filters_whisper_verbose_json_hallucinations() {
+        let hallucinated = serde_json::json!({
+            "text": "Выключи компьютер.",
+            "segments": [{
+                "text": "Выключи компьютер.",
+                "no_speech_prob": 0.91,
+                "avg_logprob": -0.95,
+                "compression_ratio": 1.1
+            }]
+        });
+        assert_eq!(extract_openai_transcript(&hallucinated).unwrap(), "");
+
+        let real = serde_json::json!({
+            "text": "Включи свет.",
+            "segments": [{
+                "text": " Включи свет.",
+                "no_speech_prob": 0.08,
+                "avg_logprob": -0.22,
+                "compression_ratio": 1.05
+            }]
+        });
+        assert_eq!(extract_openai_transcript(&real).unwrap(), "Включи свет.");
     }
 
     #[tokio::test]

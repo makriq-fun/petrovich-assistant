@@ -1,5 +1,8 @@
 //! Команды управления из локального сокета (`petrovichctl`) и веб-панели.
 
+use crate::ipc::{ControlCommand, ControlRequest, ControlResponse};
+
+use super::dialog::RequestInput;
 use super::*;
 
 impl App {

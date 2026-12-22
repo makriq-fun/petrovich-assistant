@@ -105,7 +105,8 @@ async fn main() -> Result<()> {
 /// пропущенном ID3-теге в начале сегмента и оценивает длительность по
 /// битрейту. Это норма, а не сбои, поэтому без явного `RUST_LOG` такие
 /// сообщения скрыты. `RUST_LOG` по-прежнему главнее.
-const QUIET_TARGETS: &str = "symphonia_core=error,symphonia_codec_aac=error";
+const QUIET_TARGETS: &str =
+    "symphonia_core=error,symphonia_codec_aac=error,symphonia_format_isomp4=warn";
 
 fn env_filter(base: &str) -> EnvFilter {
     if let Ok(custom) = std::env::var("RUST_LOG") {

@@ -113,6 +113,13 @@ impl WakeWord {
         }
     }
 
+    pub fn warm(&mut self, pcm: &[i16]) {
+        match &mut self.backend {
+            Backend::OpenWakeWord(d) => d.warm(pcm),
+            Backend::Micro(_) => {}
+        }
+    }
+
     pub fn reset(&mut self) {
         match &mut self.backend {
             Backend::OpenWakeWord(d) => d.reset(),

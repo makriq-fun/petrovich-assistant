@@ -1,5 +1,11 @@
 //! Кнопки, быстрые команды без слова активации и громкость.
 
+use petrovich_audio::spotter::Command;
+use petrovich_core::events::UiNotice;
+use petrovich_core::ports::ChimeSound;
+use petrovich_hw::ButtonEvent;
+
+use super::state::{stop_target, IdleReason, StopTarget};
 use super::*;
 
 impl App {
@@ -20,7 +26,7 @@ impl App {
         if self.announcement.is_some() {
             return;
         }
-        if self.playback.is_playing() {
+        if self.mode == Mode::Thinking && self.playback.is_playing() {
             return;
         }
         let sound = if up {
@@ -28,7 +34,7 @@ impl App {
         } else {
             ChimeSound::VolumeDown
         };
-        self.play_feedback(sound);
+        let _ = self.play_chime(sound);
     }
 
     pub(super) fn on_command(&mut self, command: Command) {
@@ -96,8 +102,7 @@ impl App {
             if self.mode == Mode::Thinking {
                 self.abort_turn();
             }
-            self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-            self.enter_idle();
+            self.enter_idle(IdleReason::Stopped);
             return;
         }
         let youtube_playing = self.youtube_playing();
@@ -119,8 +124,7 @@ impl App {
                 tracing::info!("глобальная пауза: ассистент");
                 self.abort_turn();
                 self.playback.stop();
-                self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                self.enter_idle();
+                self.enter_idle(IdleReason::Stopped);
             }
             StopTarget::Media => {
                 tracing::info!("глобальная пауза: музыка/видео");
@@ -146,7 +150,13 @@ impl App {
                     self.last_playback_video = youtube_playing;
                     self.playback_displayed = false;
                     let _ = self.ui.send(UiEvent::PlaybackStopped);
-                    self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
+                    if self.mode == Mode::Listening {
+                        self.enter_idle(IdleReason::Stopped);
+                    } else {
+                        self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
+                    }
+                } else if self.mode == Mode::Listening {
+                    self.enter_idle(IdleReason::Error);
                 } else {
                     self.feedback(ChimeSound::Error, UiNotice::Error);
                 }
@@ -184,6 +194,7 @@ impl App {
             // Короткое нажатие центральной кнопки: выключить звонящее оповещение /
             // прервать ассистента / поставить или снять медиа с паузы.
             ButtonEvent::ActionShort => {
+                tracing::info!("кнопка: короткое нажатие (mode={:?})", self.mode);
                 let ringing = self.mode == Mode::Idle
                     && self
                         .ringing_alarm
@@ -193,27 +204,25 @@ impl App {
                     self.dismiss_ringing_alarm();
                 }
                 if self.stop_foreground_announcement() || ringing {
-                    self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                    self.enter_idle();
+                    self.enter_idle(IdleReason::Stopped);
                     return;
                 }
                 match self.mode {
                     Mode::Idle => self.toggle_media_pause(),
                     Mode::Listening => {
                         self.playback.stop();
-                        self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                        self.enter_idle();
+                        self.enter_idle(IdleReason::Stopped);
                     }
                     Mode::Thinking => {
                         self.abort_turn();
                         self.playback.stop();
-                        self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
-                        self.enter_idle();
+                        self.enter_idle(IdleReason::Stopped);
                     }
                 }
             }
             // Удержание центральной кнопки: вызов ассистента.
             ButtonEvent::ActionLong => {
+                tracing::info!("кнопка: удержание (вызов ассистента)");
                 self.stop_foreground_announcement();
                 if self.mode == Mode::Thinking {
                     self.abort_turn();
@@ -249,6 +258,7 @@ impl App {
                 }
                 self.muted = m;
                 self.detect_ctrl.set_muted(m);
+                self.detect_ctrl.request_wake_reset();
                 let _ = self.ui.send(UiEvent::Muted(m));
                 if self
                     .announcement
@@ -265,7 +275,7 @@ impl App {
                 } else {
                     tracing::info!("микрофоны включены");
                 }
-                self.enter_idle();
+                self.enter_idle(IdleReason::Silent);
             }
         }
     }

@@ -13,6 +13,43 @@ use crate::vad::dbfs;
 /// Размер кадра RNNoise на 16 кГц: 160 сэмплов = 10 мс (480 на 48 кГц).
 const FRAME_16K: usize = DenoiseState::FRAME_SIZE / 3;
 
+/// Лёгкий потоковый фильтр верхних частот (~80 Гц при 16 кГц): убирает
+/// постоянную составляющую и низкий гул, не трогая разборчивость речи.
+pub struct HighPassFilter {
+    alpha: f32,
+    prev_x: f32,
+    prev_y: f32,
+}
+
+impl HighPassFilter {
+    pub fn new(sample_rate: u32, cutoff_hz: f32) -> Self {
+        let sr = sample_rate.max(1) as f32;
+        let alpha = 1.0 / (1.0 + 2.0 * std::f32::consts::PI * cutoff_hz / sr);
+        Self {
+            alpha,
+            prev_x: 0.0,
+            prev_y: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_x = 0.0;
+        self.prev_y = 0.0;
+    }
+
+    pub fn process(&mut self, samples: &[i16]) -> Vec<i16> {
+        let mut out = Vec::with_capacity(samples.len());
+        for &s in samples {
+            let x = f32::from(s);
+            let y = self.alpha * (self.prev_y + x - self.prev_x);
+            self.prev_x = x;
+            self.prev_y = y;
+            out.push(y.round().clamp(-32768.0, 32767.0) as i16);
+        }
+        out
+    }
+}
+
 /// Потоковый улучшитель речи: фильтр верхних частот (100 Гц) + RNNoise.
 pub struct SpeechEnhancer {
     denoise: Box<DenoiseState<'static>>,
@@ -25,6 +62,8 @@ pub struct SpeechEnhancer {
     wet: f32,
     /// Предыдущий сэмпл 16 кГц для плавной линейной интерполяции в 48 кГц.
     prev_16k: f32,
+    /// Предыдущий 10-мс кадр для фазового выравнивания dry/wet с задержкой RNNoise.
+    prev_dry_frame: [f32; FRAME_16K],
     /// Накопитель неполного 10-мс кадра (16 кГц, после ФВЧ).
     pending: Vec<f32>,
     last_vad_prob: f32,
@@ -40,6 +79,7 @@ impl SpeechEnhancer {
             hp_prev_y: 0.0,
             wet: wet.clamp(0.0, 1.0),
             prev_16k: 0.0,
+            prev_dry_frame: [0.0; FRAME_16K],
             pending: Vec::with_capacity(FRAME_16K * 2),
             last_vad_prob: 0.0,
         }
@@ -50,6 +90,7 @@ impl SpeechEnhancer {
         self.hp_prev_x = 0.0;
         self.hp_prev_y = 0.0;
         self.prev_16k = 0.0;
+        self.prev_dry_frame = [0.0; FRAME_16K];
         self.pending.clear();
         self.last_vad_prob = 0.0;
     }
@@ -103,18 +144,27 @@ impl SpeechEnhancer {
             }
             ran = true;
 
-            // Понижение 48 кГц → 16 кГц (усреднение 3 сэмплов) + мягкое смешивание.
+            // Понижение 48 кГц → 16 кГц (усреднение 3 сэмплов) + фазово-выровненное
+            // смешивание с задержанным на 1 кадр dry (компенсация overlap-add RNNoise).
             let dry_w = 1.0 - self.wet;
-            for (i, &dry) in chunk.iter().enumerate() {
+            for (i, &dry) in self.prev_dry_frame.iter().enumerate() {
                 let base = i * 3;
                 let clean = (out48[base] + out48[base + 1] + out48[base + 2]) * (1.0 / 3.0);
                 let mixed = clean * self.wet + dry * dry_w;
                 out.push(mixed.round().clamp(-32768.0, 32767.0) as i16);
             }
+            self.prev_dry_frame = chunk;
         }
 
         let prob = if ran { max_prob } else { self.last_vad_prob };
         (out, prob)
+    }
+
+    /// Оценивает вероятность человеческой речи через RNNoise, не меняя исходный
+    /// сигнал (нужно поверх штатного VQE прошивки, чтобы не было двойного шумодава).
+    pub fn vad_prob(&mut self, samples: &[i16]) -> f32 {
+        let (_, prob) = self.process(samples);
+        prob
     }
 
     /// Довыгружает остаток буфера (если был неполный 10-мс хвост).

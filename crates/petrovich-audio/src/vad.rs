@@ -59,6 +59,7 @@ pub struct Vad {
     speech_frames: u64,
     voiced_frames: u64,
     voiced: bool,
+    max_utterance_ms: u64,
 }
 
 impl Vad {
@@ -108,6 +109,7 @@ impl Vad {
             speech_frames: 0,
             voiced_frames: 0,
             voiced: false,
+            max_utterance_ms: 45_000,
         }
     }
 
@@ -117,6 +119,20 @@ impl Vad {
 
     pub fn in_speech(&self) -> bool {
         self.in_speech
+    }
+
+    /// Длительность текущей незавершённой фразы, мс (0, если речь ещё не идёт).
+    pub fn speech_ms(&self) -> u64 {
+        if self.in_speech {
+            self.speech_frames * FRAME_MS
+        } else {
+            0
+        }
+    }
+
+    /// Предохранитель максимальной длительности одной фразы (0 — без ограничения).
+    pub fn set_max_utterance_ms(&mut self, ms: u64) {
+        self.max_utterance_ms = ms;
     }
 
     pub fn voiced(&self) -> bool {
@@ -311,7 +327,16 @@ impl Vad {
                 } else {
                     self.neural_threshold
                 };
-                p >= thr && db > -72.0
+                // Нейровероятность ВСЕГДА сочетается с адаптивным энергетическим порогом:
+                // иначе в шумной комнате или на усиленном канале VQE (×50) гул/чим
+                // выше -72 dBFS мгновенно запускает ложную запись.
+                let high_conf = (thr + 0.25).min(0.85);
+                let energy_ok = if p >= high_conf {
+                    db > (onset - 3.0).max(self.noise_db + 3.0)
+                } else {
+                    db > onset
+                };
+                p >= thr && energy_ok && db > -72.0
             }
             None => match self.tflite.as_mut() {
                 Some(tf) => {
@@ -396,8 +421,9 @@ impl Vad {
         };
         let silence_frames = silence_ms.div_ceil(FRAME_MS);
         let done_silence = self.below as u64 >= silence_frames.max(1);
+        let done_cap = self.max_utterance_ms > 0 && speech_ms >= self.max_utterance_ms;
         self.tick_boost();
-        if done_silence {
+        if done_silence || done_cap {
             return self.finish();
         }
         None

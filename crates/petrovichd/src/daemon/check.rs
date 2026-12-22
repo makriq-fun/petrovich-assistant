@@ -1,6 +1,12 @@
 //! `petrovichd --check-config`: проверка конфигурации и файлов без запуска
 //! аудио и сети.
 
+use anyhow::bail;
+use petrovich_audio::spotter::CommandSpotter;
+use petrovich_core::memory::Memory;
+use petrovich_core::profile::HardwareProfile;
+
+use super::settings::load_settings;
 use super::*;
 
 /// Проверка конфигурации без запуска аудио и сети.

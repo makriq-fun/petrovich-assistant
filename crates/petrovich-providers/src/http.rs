@@ -21,6 +21,8 @@ pub fn client_with_ca_proxy(ca_file: Option<&std::path::Path>, proxy: &str) -> R
     let mut builder = Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(15))
         .user_agent(concat!("petrovich-assistant/", env!("CARGO_PKG_VERSION")));
     if let Some(path) = ca_file {
         let pem = std::fs::read(path).with_context(|| format!("сертификат {}", path.display()))?;

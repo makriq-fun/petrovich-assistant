@@ -34,11 +34,23 @@ const THRESHOLD_CAP: f32 = 0.95;
 /// Окно перед срабатыванием. Более старые звуки не подтверждают имя.
 pub const LEVEL_WINDOW_MS: u64 = 1_200;
 
-/// Уровни последних кадров перед срабатыванием.
+/// Высокая уверенность модели: не отбрасываем такой хит по `min_snr_db`,
+/// чтобы тихий голос с дальнего угла комнаты срабатывал с первого раза.
+const HIGH_CONFIDENCE_SCORE: f32 = 0.75;
+
+/// Гистограмма уровня фона (шаг 1 дБ, -90..=0 dBFS) по каналу активации.
+const NOISE_BINS: usize = 91;
+const NOISE_WINDOW_FRAMES: usize = 100; // ~2 с при кадрах 20 мс
+
+/// Уровни последних кадров перед срабатыванием и собственная шумовая полка
+/// канала `VQE_OMNI` (не смешивается с усиленным ×50 каналом VAD).
 pub struct LevelWindow {
     levels: VecDeque<(f32, usize)>,
     samples: usize,
     capacity: usize,
+    noise_counts: [u16; NOISE_BINS],
+    noise_window: VecDeque<u8>,
+    noise_db: f32,
 }
 
 impl LevelWindow {
@@ -52,6 +64,9 @@ impl LevelWindow {
             levels: VecDeque::new(),
             samples: 0,
             capacity: capacity_samples.max(1),
+            noise_counts: [0; NOISE_BINS],
+            noise_window: VecDeque::with_capacity(NOISE_WINDOW_FRAMES),
+            noise_db: -65.0,
         }
     }
 
@@ -63,8 +78,9 @@ impl LevelWindow {
         let frame_samples =
             self.capacity * petrovich_audio::vad::FRAME_MS as usize / LEVEL_WINDOW_MS as usize;
         for frame in samples.chunks(frame_samples.max(1)) {
-            self.levels
-                .push_back((petrovich_audio::vad::dbfs(frame), frame.len()));
+            let db = petrovich_audio::vad::dbfs(frame);
+            self.levels.push_back((db, frame.len()));
+            self.observe_noise(db);
         }
         self.samples += samples.len();
         while self.samples > self.capacity && self.levels.len() > 1 {
@@ -72,6 +88,35 @@ impl LevelWindow {
                 self.samples -= n;
             }
         }
+    }
+
+    fn observe_noise(&mut self, db: f32) {
+        let bin = (((db.clamp(-90.0, 0.0) + 90.0).round()) as usize).min(NOISE_BINS - 1);
+        if self.noise_window.len() >= NOISE_WINDOW_FRAMES {
+            if let Some(old) = self.noise_window.pop_front() {
+                let c = &mut self.noise_counts[old as usize];
+                *c = c.saturating_sub(1);
+            }
+        }
+        self.noise_window.push_back(bin as u8);
+        self.noise_counts[bin] = self.noise_counts[bin].saturating_add(1);
+        if self.noise_window.len() >= NOISE_WINDOW_FRAMES / 4 {
+            let total: u32 = self.noise_counts.iter().map(|&c| u32::from(c)).sum();
+            let target = (total / 10).max(1);
+            let mut seen = 0u32;
+            for (i, &c) in self.noise_counts.iter().enumerate() {
+                seen += u32::from(c);
+                if seen >= target {
+                    self.noise_db = (i as f32 - 90.0).clamp(-90.0, -20.0);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Шумовая полка канала активации (нижний дециль последних ~2 с).
+    pub fn noise_db(&self) -> f32 {
+        self.noise_db
     }
 
     /// Уровень, который суммарно превышен хотя бы 60 мс в окне.
@@ -169,10 +214,16 @@ impl WakeGuard {
     }
 
     /// Проверка уровня в момент срабатывания. `false` — срабатывание
-    /// отклонено: звук не громче фона и это не голос рядом с колонкой.
-    pub fn admit(&mut self, peak_db: Option<f32>, noise_db: f32) -> bool {
+    /// отклонено: звук не громче фона и модель недостаточно уверена.
+    pub fn admit(&mut self, score: f32, peak_db: Option<f32>, noise_db: f32) -> bool {
         let ok = match peak_db {
-            Some(peak) if self.min_snr_db > 0.0 => peak >= noise_db + self.min_snr_db,
+            Some(peak) if self.min_snr_db > 0.0 => {
+                if score >= HIGH_CONFIDENCE_SCORE {
+                    peak > -85.0
+                } else {
+                    peak >= noise_db + self.min_snr_db
+                }
+            }
             _ => true,
         };
         if ok {
@@ -268,24 +319,25 @@ mod tests {
     }
 
     #[test]
-    fn quiet_trigger_is_rejected() {
+    fn quiet_trigger_is_rejected_unless_high_confidence() {
         let mut g = WakeGuard::new(&cfg(), Instant::now());
-        assert!(!g.admit(Some(-58.0), -60.0));
-        assert!(g.admit(Some(-40.0), -60.0));
+        assert!(!g.admit(0.55, Some(-58.0), -60.0));
+        assert!(g.admit(0.55, Some(-40.0), -60.0));
+        // Уверенное распознавание (0.91) с дальнего расстояния проходит даже при малом SNR.
+        assert!(g.admit(0.91, Some(-56.7), -66.0));
         assert_eq!(g.stats().quiet_rejected, 1);
-        assert_eq!(g.stats().accepted, 1);
+        assert_eq!(g.stats().accepted, 2);
     }
 
-    /// Точки из журнала Станции Мини 2: самый тихий настоящий запрос
-    /// (+13 дБ над шумом) проходит, ночные ложные срабатывания (+7..9 дБ)
-    /// отсекаются.
+    /// Точки из журнала Станции Мини 2: тихий голос из комнаты проходит,
+    /// а слабые пограничные срабатывания близко к шумовой полке отсекаются.
     #[test]
     fn default_level_check_matches_device_log() {
         let mut g = WakeGuard::new(&WakewordConfig::default(), Instant::now());
-        assert!(g.admit(Some(-55.0), -68.0));
-        assert!(!g.admit(Some(-73.4), -82.0));
-        assert!(!g.admit(Some(-72.6), -80.0));
-        assert!(!g.admit(Some(-62.0), -68.0));
+        assert!(g.admit(0.58, Some(-56.5), -66.0));
+        assert!(g.admit(0.91, Some(-56.7), -66.0));
+        assert!(!g.admit(0.55, Some(-65.0), -68.0));
+        assert!(!g.admit(0.52, Some(-78.0), -82.0));
     }
 
     #[test]
@@ -293,10 +345,10 @@ mod tests {
         let mut c = cfg();
         c.min_snr_db = 0.0;
         let mut g = WakeGuard::new(&c, Instant::now());
-        assert!(g.admit(Some(-60.0), -60.0));
+        assert!(g.admit(0.5, Some(-60.0), -60.0));
         // Без замера уровня проверять нечего.
         let mut g = WakeGuard::new(&cfg(), Instant::now());
-        assert!(g.admit(None, -60.0));
+        assert!(g.admit(0.5, None, -60.0));
     }
 
     #[test]

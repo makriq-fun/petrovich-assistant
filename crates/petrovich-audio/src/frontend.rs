@@ -236,6 +236,7 @@ impl PlaybackHandle {
 pub struct AudioInput {
     pub frames: Vec<PcmFrame>,
     pub echo_cancelled: bool,
+    pub uses_vqe: bool,
 }
 
 pub struct AudioEngine {
@@ -305,11 +306,13 @@ impl AudioEngine {
                             // VQE/FIR+NLMS — самая тяжёлая работа на кадр,
                             // и она не должна занимать цикл событий демона.
                             let echo_cancelled = frontend.echo_cancelled();
+                            let uses_vqe = frontend.uses_vqe();
                             let frames = frontend.push(&block);
                             if capture_tx
                                 .blocking_send(AudioInput {
                                     frames,
                                     echo_cancelled,
+                                    uses_vqe,
                                 })
                                 .is_err()
                             {

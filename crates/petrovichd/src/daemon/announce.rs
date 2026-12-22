@@ -1,6 +1,11 @@
 //! Объявления: таймеры, будильники, служебные фразы. Объявление владеет
 //! голосовым трактом до завершения или отмены.
 
+use petrovich_core::ports::ChimeSound;
+
+use crate::turn::speak_text;
+
+use super::state::{IdleReason, ListenReason};
 use super::*;
 
 impl App {
@@ -147,19 +152,18 @@ impl App {
         {
             tracing::warn!("объявление: {e:#}");
             self.playback.stop();
-            if !matches!(announcement.after, AfterAnnouncement::Idle) {
-                self.feedback(ChimeSound::Error, UiNotice::Error);
-            }
-            self.enter_idle();
+            let reason = if matches!(announcement.after, AfterAnnouncement::Idle) {
+                IdleReason::Silent
+            } else {
+                IdleReason::Error
+            };
+            self.enter_idle(reason);
             return;
         }
         match announcement.after {
-            AfterAnnouncement::Idle => self.enter_idle(),
+            AfterAnnouncement::Idle => self.enter_idle(IdleReason::Silent),
             AfterAnnouncement::FollowUp => self.listen_after_answer(),
-            AfterAnnouncement::Retry => {
-                self.duck_for_listening();
-                self.enter_listening(true, false);
-            }
+            AfterAnnouncement::Retry => self.enter_listening(ListenReason::Retry),
         }
     }
 

@@ -116,6 +116,17 @@ impl Detector {
     }
 
     pub fn push(&mut self, pcm: &[i16], now_ms: u64) -> Vec<Detection> {
+        self.push_inner(pcm, now_ms, true)
+    }
+
+    /// Прогревает буфер признаков и скользящее окно без запуска головы модели
+    /// и без обновления `last_hit` — убирает 2-секундное слепое окно после выхода
+    /// из `Listening`/`Thinking`.
+    pub fn warm(&mut self, pcm: &[i16]) {
+        let _ = self.push_inner(pcm, 0, false);
+    }
+
+    fn push_inner(&mut self, pcm: &[i16], now_ms: u64, detect: bool) -> Vec<Detection> {
         let samples: &[i16] = if self.gain == 1 {
             pcm
         } else {
@@ -133,6 +144,10 @@ impl Detector {
             self.ring[(CTX - 1) * EMB_DIM..].copy_from_slice(&e);
             if self.have < CTX {
                 self.have += 1;
+                continue;
+            }
+            if !detect {
+                self.run = 0;
                 continue;
             }
             let score = self.head.score(&self.ring);

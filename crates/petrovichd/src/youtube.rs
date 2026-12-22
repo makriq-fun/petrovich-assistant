@@ -234,7 +234,7 @@ impl YouTubePlayer {
         if let Ok(mut guard) = self.visitor.lock() {
             *guard = Some((value.clone(), Instant::now()));
         }
-        tracing::info!("youtube: visitorData получен");
+        tracing::debug!("youtube: visitorData получен");
         Some(value)
     }
 
@@ -301,7 +301,7 @@ impl YouTubePlayer {
                     });
                 }
                 Err(e) => {
-                    tracing::info!("youtube: {profile:?} не сработал: {e:#}");
+                    tracing::debug!("youtube: {profile:?} не сработал: {e:#}");
                     last = Some(e);
                 }
             }

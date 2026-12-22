@@ -123,6 +123,7 @@ pub struct AnalyzedFrame {
 pub struct AnalyzedAudio {
     pub frames: Vec<AnalyzedFrame>,
     pub echo_cancelled: bool,
+    pub uses_vqe: bool,
 }
 
 /// Запускает выделенный OS-поток, принимающий `AudioInput` от `petrovich-capture`
@@ -158,11 +159,12 @@ pub fn spawn(
                 let announcement = control.announcement.load(Ordering::Acquire);
                 let barge_in = control.barge_in.load(Ordering::Acquire);
                 let speaker_playing = control.speaker_playing.load(Ordering::Acquire);
-                let media_playing = control.media_playing.load(Ordering::Acquire);
-                let vad_in_speech = control.vad_in_speech.load(Ordering::Acquire);
+                let _media_playing = control.media_playing.load(Ordering::Acquire);
+                let _vad_in_speech = control.vad_in_speech.load(Ordering::Acquire);
                 let ignore_until = control.command_ignore_until_ms.load(Ordering::Acquire);
                 let now_ms = control.now_ms();
                 let echo_cancelled = input.echo_cancelled;
+                let uses_vqe = input.uses_vqe;
 
                 let mut analyzed = Vec::with_capacity(input.frames.len());
                 for frame in input.frames {
@@ -175,10 +177,10 @@ pub fn spawn(
                         continue;
                     }
 
-                    let capturing = stage == DetectStage::Listening
-                        || (stage == DetectStage::ListeningFollowUp
-                            && !(media_playing && !vad_in_speech));
-                    let cmd_hits = if !capturing && now_ms >= ignore_until {
+                    // Быстрые команды («пауза», «стоп», «хватит») работают во всех
+                    // состояниях, включая Listening; фильтрацию по контексту фразы
+                    // делает демон, чтобы «пауза» в середине вопроса не обрывала его.
+                    let cmd_hits = if now_ms >= ignore_until {
                         match commands.as_mut() {
                             Some(spotter) => spotter.feed(&frame.samples),
                             None => Vec::new(),
@@ -191,7 +193,7 @@ pub fn spawn(
                         false
                     } else {
                         match stage {
-                            DetectStage::Idle => !speaker_playing,
+                            DetectStage::Idle => !speaker_playing || echo_cancelled,
                             DetectStage::Listening => false,
                             DetectStage::ListeningFollowUp => !speaker_playing || echo_cancelled,
                             DetectStage::Thinking => {
@@ -203,6 +205,11 @@ pub fn spawn(
                         wake.as_mut()
                             .and_then(|w| w.push(&frame.samples, now_ms).into_iter().next())
                     } else {
+                        // Держим буфер признаков прогретым, чтобы при возврате в Idle
+                        // не было 2-секундного слепого окна.
+                        if let Some(w) = wake.as_mut() {
+                            w.warm(&frame.samples);
+                        }
                         None
                     };
 
@@ -217,6 +224,7 @@ pub fn spawn(
                     .blocking_send(AnalyzedAudio {
                         frames: analyzed,
                         echo_cancelled,
+                        uses_vqe,
                     })
                     .is_err()
                 {
