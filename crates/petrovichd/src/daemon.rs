@@ -119,6 +119,8 @@ struct App {
     progress_at: Option<tokio::time::Instant>,
     volume_requests: mpsc::Sender<i32>,
     music: Option<Arc<dyn MusicControl>>,
+    #[cfg(feature = "spotify")]
+    spotify_name_tx: Option<tokio::sync::watch::Sender<String>>,
     chime: Arc<LocalChime>,
     detect_ctrl: Arc<DetectorControl>,
     vad: petrovich_audio::vad::Vad,

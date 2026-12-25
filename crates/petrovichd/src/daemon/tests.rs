@@ -76,6 +76,8 @@ fn test_app() -> App {
         use_rnnoise_vad: false,
         volume_requests: mpsc::channel(1).0,
         music: None,
+        #[cfg(feature = "spotify")]
+        spotify_name_tx: None,
         chime,
         detect_ctrl: DetectorControl::new(started, true),
         vad: petrovich_audio::vad::Vad::new(16_000, 250, 800, 450, 1_500, 700, 6.0, 200, -55.0),
@@ -101,6 +103,39 @@ fn test_app() -> App {
         wake_levels: LevelWindow::new(16_000),
         wake_base_threshold: 0.4,
     }
+}
+
+#[test]
+fn settings_backwards_compat_and_device_names() {
+    let old_json =
+        r#"{"llm":"gpt-4o-mini","stt":"whisper-1","tts":"tts-1","voice":"alloy","threshold":0.5}"#;
+    let parsed: Settings = serde_json::from_str(old_json).unwrap();
+    let mut cfg: petrovich_core::config::Config = serde_json::from_str("{}").unwrap();
+    cfg.device.hostname = "Petrovich".into();
+    cfg.device.bluetooth_name = "Петрович".into();
+    cfg.tools.spotify.device_name = "Петрович".into();
+    parsed.apply(&mut cfg).unwrap();
+    // Старый settings.json не затирает имена из config.toml.
+    assert_eq!(cfg.device.hostname, "Petrovich");
+    assert_eq!(cfg.device.bluetooth_name, "Петрович");
+    assert_eq!(cfg.tools.spotify.device_name, "Петрович");
+
+    let updated = Settings {
+        hostname: Some("my-speaker".into()),
+        bluetooth_name: Some("Мой Петрович".into()),
+        spotify_name: Some("Петрович Гостиная".into()),
+        ..parsed
+    };
+    updated.apply(&mut cfg).unwrap();
+    assert_eq!(cfg.device.hostname, "my-speaker");
+    assert_eq!(cfg.device.bluetooth_name, "Мой Петрович");
+    assert_eq!(cfg.tools.spotify.device_name, "Петрович Гостиная");
+
+    let invalid = Settings {
+        hostname: Some("bad host!".into()),
+        ..updated
+    };
+    assert!(invalid.apply(&mut cfg).is_err());
 }
 
 #[tokio::test]

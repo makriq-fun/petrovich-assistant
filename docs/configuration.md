@@ -37,6 +37,20 @@
 `tools.youtube.proxy`, `tools.web.search_proxy`, `tools.smart_home.proxy`.
 В журналах и в `petrovichctl doctor` пароль заменяется на `***`.
 
+## `[device]`
+
+| Ключ | По умолчанию | Смысл |
+|---|---|---|
+| `hostname` | `""` | сетевое имя устройства (hostname ядра и DHCP Option 12), например `Petrovich`; пусто — не менять системное |
+| `bluetooth_name` | `""` | видимое имя Bluetooth-адаптера (`BlueZ Alias`), например `Петрович`; пусто — не менять системное |
+
+На Станции Мини 2 корневая ФС смонтирована read-only, поэтому демон задаёт
+`hostname` через `sethostname(2)` и (если запущен `dhcpcd`) перезапускает его
+с временным конфигом `/run/petrovich-dhcpcd.conf`, не меняя `/etc/dhcpcd.conf`.
+Имя Bluetooth сохраняется через `bluetoothctl system-alias` в
+`/data/bluez_data`. Все три имени (сеть, Bluetooth и Spotify Connect) также
+можно менять в веб-панели на вкладке «Настройки» (сохраняются в `settings.json`).
+
 ## `[daemon]`
 
 | Ключ | По умолчанию | Смысл |

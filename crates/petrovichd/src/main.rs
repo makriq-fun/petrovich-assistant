@@ -4,6 +4,7 @@
 mod byedpi;
 mod daemon;
 mod detector_worker;
+mod device_name;
 mod ipc;
 mod local_intent;
 mod music;

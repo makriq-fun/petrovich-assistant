@@ -8,6 +8,12 @@ version = 2
 # отключает общий прокси. Поддерживается подстановка "${VAR}" из secrets.env.
 proxy = ""
 
+[device]
+# Имя устройства в сети (hostname ядра и DHCP Option 12). Пусто — не менять системное.
+hostname = "Petrovich"
+# Видимое имя Bluetooth-адаптера (BlueZ Alias). Пусто — не менять системное.
+bluetooth_name = "Петрович"
+
 [daemon]
 log_level = "info"
 state_dir = "/data/petrovich/state"

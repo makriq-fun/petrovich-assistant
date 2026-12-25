@@ -72,6 +72,10 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
     let mut cfg = loaded.config;
     load_settings(&mut cfg)?;
     setup_process(&cfg)?;
+    crate::device_name::spawn_apply_device_names(
+        cfg.device.hostname.clone(),
+        cfg.device.bluetooth_name.clone(),
+    );
 
     let profile = petrovich_core::profile::resolve(&cfg.hardware.model)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -104,7 +108,8 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
     let (web, search_keys) = build_web(&cfg, &loaded.secrets)?;
 
     #[cfg(feature = "spotify")]
-    let (music, spotify_bridge) = init_spotify(&cfg, &loaded.secrets, &search_keys).await;
+    let (music, spotify_bridge, spotify_name_tx) =
+        init_spotify(&cfg, &loaded.secrets, &search_keys).await;
     #[cfg(not(feature = "spotify"))]
     let music = init_spotify_disabled(&cfg);
 
@@ -247,6 +252,8 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         use_rnnoise_vad,
         volume_requests,
         music,
+        #[cfg(feature = "spotify")]
+        spotify_name_tx,
         chime,
         detect_ctrl,
         vad,
@@ -392,10 +399,14 @@ async fn init_spotify(
     cfg: &Config,
     secrets: &Secrets,
     search_keys: &petrovich_core::ApiKeys,
-) -> (Option<Arc<dyn MusicControl>>, Option<HttpConnectBridge>) {
+) -> (
+    Option<Arc<dyn MusicControl>>,
+    Option<HttpConnectBridge>,
+    Option<tokio::sync::watch::Sender<String>>,
+) {
     if !cfg.tools.spotify.enabled || cfg.tools.is_disabled("music") {
         tracing::info!("Spotify выключен в конфигурации");
-        return (None, None);
+        return (None, None, None);
     }
     let mut scfg = cfg.tools.spotify.clone();
     if scfg.cache_dir.is_none() {
@@ -419,22 +430,24 @@ async fn init_spotify(
             Err(e) => tracing::warn!("Spotify: SOCKS5-мост не запущен: {e:#}"),
         }
     }
-    let music = match start_resilient(
+    let (name_tx, name_rx) = tokio::sync::watch::channel(scfg.device_name.clone());
+    let (music, tx_out) = match start_resilient(
         scfg,
         secrets.clone(),
         cfg.audio.playback_pcm.clone(),
         Some(cfg.daemon.state_dir.join("spotify.json")),
         search_keys.clone(),
+        name_rx,
     )
     .await
     {
-        Some(spotify) => Some(spotify as Arc<dyn MusicControl>),
+        Some(spotify) => (Some(spotify as Arc<dyn MusicControl>), Some(name_tx)),
         None => {
             tracing::warn!("Spotify включён, но нет учётных данных; модуль не запущен");
-            None
+            (None, None)
         }
     };
-    (music, bridge_holder)
+    (music, bridge_holder, tx_out)
 }
 
 #[cfg(not(feature = "spotify"))]
