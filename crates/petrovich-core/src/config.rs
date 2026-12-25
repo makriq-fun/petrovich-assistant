@@ -21,6 +21,8 @@ pub struct Config {
     #[serde(default)]
     pub network: NetworkConfig,
     #[serde(default)]
+    pub device: DeviceConfig,
+    #[serde(default)]
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub audio: AudioConfig,
@@ -155,6 +157,80 @@ fn proxy_url_ok(p: &str) -> bool {
 pub struct NetworkConfig {
     #[serde(default)]
     pub proxy: String,
+}
+
+/// Имена устройства в сети и Bluetooth. Пустое значение оставляет системное имя.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfig {
+    /// Имя хоста в сети (kernel hostname и DHCP Option 12), например `"Petrovich"`.
+    #[serde(default)]
+    pub hostname: String,
+    /// Имя Bluetooth-адаптера (BlueZ Alias), например `"Петрович"`.
+    #[serde(default)]
+    pub bluetooth_name: String,
+}
+
+/// Проверяет сетевое имя (пустое разрешено — значит не менять системное).
+pub fn validate_hostname(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(());
+    }
+    if name.len() > 253 {
+        return Err("hostname не должен превышать 253 символа".into());
+    }
+    if name.ends_with('.') || name.starts_with('.') {
+        return Err("hostname не должен начинаться или заканчиваться точкой".into());
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("каждая часть hostname должна быть длиной 1..=63 символа".into());
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return Err("часть hostname не должна начинаться или заканчиваться дефисом".into());
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(
+                "hostname должен содержать только латинские буквы, цифры, '-' и '.'".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Проверяет имя Bluetooth-адаптера (пустое разрешено — значит не менять системное).
+pub fn validate_bluetooth_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(());
+    }
+    if name.len() > 248 {
+        return Err("имя Bluetooth не должно превышать 248 байт".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("имя Bluetooth не должно содержать управляющие символы".into());
+    }
+    Ok(())
+}
+
+/// Проверяет имя устройства в Spotify Connect.
+pub fn validate_spotify_device_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("tools.spotify.device_name пуст".into());
+    }
+    if name.len() > 200 {
+        return Err("tools.spotify.device_name не должен превышать 200 байт".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("tools.spotify.device_name не должен содержать управляющие символы".into());
+    }
+    Ok(())
 }
 
 impl Config {
@@ -2046,9 +2122,15 @@ impl Config {
         if self.dialog.max_tool_rounds > 50 {
             return invalid("dialog.max_tool_rounds не должен превышать 50".into());
         }
+        if let Err(msg) = validate_hostname(&self.device.hostname) {
+            return invalid(format!("device.hostname: {msg}"));
+        }
+        if let Err(msg) = validate_bluetooth_name(&self.device.bluetooth_name) {
+            return invalid(format!("device.bluetooth_name: {msg}"));
+        }
         if self.tools.spotify.enabled {
-            if self.tools.spotify.device_name.trim().is_empty() {
-                return invalid("tools.spotify.device_name пуст".into());
+            if let Err(msg) = validate_spotify_device_name(&self.tools.spotify.device_name) {
+                return invalid(msg);
             }
             if !matches!(self.tools.spotify.bitrate, 96 | 160 | 320) {
                 return invalid("tools.spotify.bitrate должен быть 96, 160 или 320".into());
@@ -2416,6 +2498,36 @@ mod tests {
 
     fn example() -> Config {
         toml::from_str(include_str!("../../../config/config.example.toml")).expect("example")
+    }
+
+    #[test]
+    fn device_names_are_validated() {
+        assert!(validate_hostname("").is_ok());
+        assert!(validate_hostname("Petrovich").is_ok());
+        assert!(validate_hostname("yandex-mini2.local").is_ok());
+        assert!(validate_hostname("-bad").is_err());
+        assert!(validate_hostname("bad-").is_err());
+        assert!(validate_hostname("Петрович").is_err());
+        assert!(validate_hostname("has space").is_err());
+        assert!(validate_hostname(&"a".repeat(64)).is_err());
+
+        assert!(validate_bluetooth_name("").is_ok());
+        assert!(validate_bluetooth_name("Петрович").is_ok());
+        assert!(validate_bluetooth_name("bad\nname").is_err());
+        assert!(validate_bluetooth_name(&"a".repeat(249)).is_err());
+
+        assert!(validate_spotify_device_name("Петрович").is_ok());
+        assert!(validate_spotify_device_name("   ").is_err());
+        assert!(validate_spotify_device_name("bad\0name").is_err());
+
+        let mut cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.device.hostname, "");
+        assert_eq!(cfg.device.bluetooth_name, "");
+        cfg.device.hostname = "Petrovich".into();
+        cfg.device.bluetooth_name = "Петрович".into();
+        assert!(cfg.validate().is_ok());
+        cfg.device.hostname = "bad name!".into();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

@@ -408,6 +408,16 @@
           /></label>
         </div>
         <p>Чем ниже порог, тем легче активировать Петровича.</p>
+        <h2>Имена устройства</h2>
+        <div class="row">
+          <label>Имя в сети (hostname)<input id="hostname" placeholder="Petrovich" /></label
+          ><label>Имя Bluetooth<input id="bluetooth_name" placeholder="Петрович" /></label
+          ><label>Spotify Connect<input id="spotify_name" placeholder="Петрович" required /></label>
+        </div>
+        <p>
+          Пустое имя в сети или Bluetooth оставляет системное. При смене имени Spotify Connect
+          переподключится.
+        </p>
         <div class="row">
           <button class="main">Применить</button
           ><button type="button" onclick="command('reload').then(settings)">Перечитать конфиг</button
@@ -596,10 +606,10 @@
           });
         }
     }
-    const keys = ["stt", "llm", "tts", "voice", "threshold"];
+    const keys = ["stt", "llm", "tts", "voice", "threshold", "hostname", "bluetooth_name", "spotify_name"];
     async function settings() {
       const s = await api("settings");
-      keys.forEach((k) => (el(k).value = s[k]));
+      keys.forEach((k) => (el(k).value = s[k] ?? ""));
       el("level").textContent = s.threshold;
     }
     async function configure(e) {

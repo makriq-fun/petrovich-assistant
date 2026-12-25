@@ -31,6 +31,12 @@ pub enum ControlCommand {
         tts: String,
         voice: String,
         threshold: f32,
+        #[serde(default)]
+        hostname: Option<String>,
+        #[serde(default)]
+        bluetooth_name: Option<String>,
+        #[serde(default)]
+        spotify_name: Option<String>,
     },
     Execute {
         tool: String,

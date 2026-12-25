@@ -29,6 +29,12 @@ pub(super) struct Settings {
     pub(super) tts: String,
     pub(super) voice: String,
     pub(super) threshold: f32,
+    #[serde(default)]
+    pub(super) hostname: Option<String>,
+    #[serde(default)]
+    pub(super) bluetooth_name: Option<String>,
+    #[serde(default)]
+    pub(super) spotify_name: Option<String>,
 }
 
 impl Settings {
@@ -45,6 +51,24 @@ impl Settings {
         cfg.tts.model = self.tts.clone();
         cfg.tts.voice = self.voice.clone();
         cfg.wakeword.threshold = Some(self.threshold);
+        if let Some(ref hostname) = self.hostname {
+            let trimmed = hostname.trim();
+            petrovich_core::config::validate_hostname(trimmed)
+                .map_err(|e| anyhow::anyhow!("hostname: {e}"))?;
+            cfg.device.hostname = trimmed.to_owned();
+        }
+        if let Some(ref bt_name) = self.bluetooth_name {
+            let trimmed = bt_name.trim();
+            petrovich_core::config::validate_bluetooth_name(trimmed)
+                .map_err(|e| anyhow::anyhow!("bluetooth_name: {e}"))?;
+            cfg.device.bluetooth_name = trimmed.to_owned();
+        }
+        if let Some(ref spotify_name) = self.spotify_name {
+            let trimmed = spotify_name.trim();
+            petrovich_core::config::validate_spotify_device_name(trimmed)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            cfg.tools.spotify.device_name = trimmed.to_owned();
+        }
         cfg.validate()?;
         Ok(())
     }
@@ -56,6 +80,9 @@ impl Settings {
             tts: cfg.tts.model.clone(),
             voice: cfg.tts.voice.clone(),
             threshold,
+            hostname: Some(cfg.device.hostname.clone()),
+            bluetooth_name: Some(cfg.device.bluetooth_name.clone()),
+            spotify_name: Some(cfg.tools.spotify.device_name.clone()),
         }
     }
 }
@@ -212,6 +239,16 @@ impl App {
         self.wake_base_threshold = threshold;
         self.wake_guard.update_config(&cfg.wakeword);
         self.settings = Settings::from_config(&cfg, threshold);
+        crate::device_name::spawn_apply_device_names(
+            cfg.device.hostname.clone(),
+            cfg.device.bluetooth_name.clone(),
+        );
+        #[cfg(feature = "spotify")]
+        if let Some(tx) = &self.spotify_name_tx {
+            if *tx.borrow() != cfg.tools.spotify.device_name {
+                let _ = tx.send(cfg.tools.spotify.device_name.clone());
+            }
+        }
         self.turn.night = cfg.night.clone();
         self.apply_wake_threshold();
         self.turn.addressee_check = cfg.dialog.addressee_check;

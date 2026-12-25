@@ -116,6 +116,24 @@ impl Bluetooth {
         }
     }
 
+    /// Задаёт видимое имя (Alias) адаптера через `bluetoothctl system-alias`.
+    /// Возвращает `true`, если имя было изменено, и `false`, если оно уже совпадало.
+    pub async fn set_alias(&self, alias: &str) -> Result<bool> {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            bail!("Bluetooth: пустое имя адаптера");
+        }
+        petrovich_core::config::validate_bluetooth_name(alias)
+            .map_err(|e| anyhow::anyhow!("Bluetooth: {e}"))?;
+        if let Ok(state) = self.state().await {
+            if state.name.as_deref() == Some(alias) {
+                return Ok(false);
+            }
+        }
+        self.run(&["system-alias", alias]).await?;
+        Ok(true)
+    }
+
     async fn state(&self) -> Result<AdapterState> {
         let output = self.run(&["show"]).await?;
         parse_show(&output)
@@ -279,5 +297,44 @@ mod tests {
         let text = b.perform(BluetoothAction::Status).await.unwrap();
         assert!(text.contains("видимость для сопряжения: да"), "{text}");
         assert_eq!(*state.lock().unwrap(), (true, true));
+    }
+
+    #[tokio::test]
+    async fn set_alias_updates_only_when_changed() {
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let alias = Arc::new(Mutex::new("Станция Max".to_owned()));
+        let alias_ref = Arc::clone(&alias);
+        let b = Bluetooth::fake(move |args| {
+            calls_ref
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            match args {
+                ["show"] => Ok(format!(
+                    "Controller 00:11 (public)\n\tName: Yandex.Mini2\n\tAlias: {}\n\tPowered: yes\n\tDiscoverable: yes\n",
+                    alias_ref.lock().unwrap()
+                )),
+                ["system-alias", new_name] => {
+                    *alias_ref.lock().unwrap() = (*new_name).to_owned();
+                    Ok(format!("Changing {new_name} succeeded"))
+                }
+                _ => bail!("unexpected args: {args:?}"),
+            }
+        });
+
+        assert!(b.set_alias("Петрович").await.unwrap());
+        assert_eq!(&*alias.lock().unwrap(), "Петрович");
+        assert!(!b.set_alias("Петрович").await.unwrap());
+        assert!(b.set_alias("  ").await.is_err());
+        assert!(b.set_alias("bad\nname").await.is_err());
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|c| c.first().map(String::as_str) == Some("system-alias"))
+                .count(),
+            1
+        );
     }
 }

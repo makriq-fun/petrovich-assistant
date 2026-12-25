@@ -73,6 +73,9 @@ impl App {
                 tts,
                 voice,
                 threshold,
+                hostname,
+                bluetooth_name,
+                spotify_name,
             } => match self.configure(
                 Some(Settings {
                     llm,
@@ -80,6 +83,9 @@ impl App {
                     tts,
                     voice,
                     threshold,
+                    hostname,
+                    bluetooth_name,
+                    spotify_name,
                 }),
                 false,
             ) {

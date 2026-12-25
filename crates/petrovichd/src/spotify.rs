@@ -1250,15 +1250,17 @@ impl MusicControl for Spotify {
 /// завершает задачу Connect, и без перезапуска все команды возвращают
 /// `channel closed` до перезапуска демона.
 pub async fn start_resilient(
-    cfg: SpotifyConfig,
+    mut cfg: SpotifyConfig,
     secrets: Secrets,
     playback_pcm: String,
     saved_path: Option<std::path::PathBuf>,
     tavily_keys: petrovich_core::ApiKeys,
+    name_rx: tokio::sync::watch::Receiver<String>,
 ) -> Option<Arc<dyn MusicControl>> {
     let slot = DeferredMusic::new(
         "Spotify: подключение ещё не готово, прокси не отвечает. Повторите через полминуты.",
     );
+    cfg.device_name = name_rx.borrow().clone();
     match tokio::time::timeout(
         Duration::from_secs(10),
         Spotify::start(
@@ -1282,6 +1284,7 @@ pub async fn start_resilient(
                 playback_pcm,
                 saved_path,
                 tavily_keys,
+                name_rx,
             );
             return Some(slot);
         }
@@ -1292,11 +1295,11 @@ pub async fn start_resilient(
         }
     }
     let retry = slot.clone();
-    let name = cfg.device_name.clone();
     tokio::spawn(async move {
         let mut delay = Duration::from_secs(5);
         loop {
             tokio::time::sleep(delay).await;
+            cfg.device_name = name_rx.borrow().clone();
             match Spotify::start(
                 &cfg,
                 &secrets,
@@ -1308,7 +1311,10 @@ pub async fn start_resilient(
             {
                 Ok(Some(spotify)) => {
                     retry.install(spotify.clone());
-                    tracing::info!("Spotify Connect: «{name}» подключён после повтора");
+                    tracing::info!(
+                        "Spotify Connect: «{}» подключён после повтора",
+                        cfg.device_name
+                    );
                     spawn_supervisor(
                         retry.clone(),
                         spotify,
@@ -1317,6 +1323,7 @@ pub async fn start_resilient(
                         playback_pcm.clone(),
                         saved_path.clone(),
                         tavily_keys.clone(),
+                        name_rx,
                     );
                     return;
                 }
@@ -1347,25 +1354,54 @@ const SUPERVISE_INTERVAL: Duration = Duration::from_secs(15);
 /// Раньше Spotify в этом состоянии молчал до перезапуска демона — так он и
 /// простоял 17 часов. Сторож замечает мёртвую сессию и поднимает модуль
 /// заново; последний трек и позиция восстанавливаются из `spotify.json`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_supervisor(
     slot: Arc<DeferredMusic>,
     first: Arc<Spotify>,
-    cfg: SpotifyConfig,
+    mut cfg: SpotifyConfig,
     secrets: Secrets,
     playback_pcm: String,
     saved_path: Option<std::path::PathBuf>,
     tavily_keys: petrovich_core::ApiKeys,
+    mut name_rx: tokio::sync::watch::Receiver<String>,
 ) {
     tokio::spawn(async move {
         let mut current = first;
         loop {
-            tokio::time::sleep(SUPERVISE_INTERVAL).await;
-            if !current.is_dead() {
-                continue;
+            let mut rename = false;
+            tokio::select! {
+                _ = tokio::time::sleep(SUPERVISE_INTERVAL) => {
+                    if !current.is_dead() {
+                        continue;
+                    }
+                    tracing::warn!("Spotify: сессия Connect умерла, переподключаюсь");
+                }
+                changed = name_rx.changed() => {
+                    if changed.is_err() {
+                        continue;
+                    }
+                    let next_name = name_rx.borrow().clone();
+                    if next_name.trim().is_empty() || next_name == cfg.device_name {
+                        continue;
+                    }
+                    tracing::info!(
+                        "Spotify Connect: смена имени «{}» → «{}», переподключаюсь",
+                        cfg.device_name,
+                        next_name
+                    );
+                    cfg.device_name = next_name;
+                    rename = true;
+                }
             }
-            tracing::warn!("Spotify: сессия Connect умерла, переподключаюсь");
+            if rename {
+                let _ = current.spirc.shutdown();
+            }
             let mut delay = Duration::from_secs(5);
             loop {
+                let latest = name_rx.borrow().clone();
+                if !latest.trim().is_empty() {
+                    cfg.device_name = latest;
+                }
                 match Spotify::start(
                     &cfg,
                     &secrets,
