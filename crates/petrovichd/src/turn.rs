@@ -8,7 +8,7 @@ mod speech;
 mod tests;
 
 pub use phrases::{is_farewell_phrase, strip_wake_word};
-pub use speech::speak_text;
+pub use speech::{play_pcm_audio, speak_text};
 #[cfg(test)]
 pub(crate) use tests::integration_tests;
 
@@ -59,6 +59,8 @@ pub struct TurnContext {
     pub tts: Arc<dyn Tts>,
     pub tts_cache: TtsCache,
     pub tools: ToolContext,
+    /// Единый авторизованный шлюз инструментов (включает внешние MCP-инструменты).
+    pub executor: Option<petrovich_control::AuthorizedToolExecutor>,
     pub playback: PlaybackHandle,
     pub speech_started: Option<(u64, UnboundedSender<u64>)>,
     pub max_tool_rounds: u8,
@@ -397,6 +399,9 @@ async fn run_text_turn_inner(
         });
     }
     let mut tools = ctx.tools.definitions();
+    if let Some(exec) = &ctx.executor {
+        tools.extend(exec.external_definitions());
+    }
     if ctx.agents.is_some() && ctx.max_tool_rounds > 0 {
         tools.push(agents::definition());
     }
@@ -437,7 +442,12 @@ async fn run_text_turn_inner(
         if untrusted_seen && ctx.guard_after_web {
             // Не предлагать модели критичные системные действия после внешнего текста.
             round_tools.retain(|t| {
-                !is_guarded_tool(&t.function.name) && !ctx.tools.is_plugin(&t.function.name)
+                !is_guarded_tool(&t.function.name)
+                    && !ctx.tools.is_plugin(&t.function.name)
+                    && !ctx
+                        .executor
+                        .as_ref()
+                        .is_some_and(|e| e.is_external_tool(&t.function.name))
             });
         }
         if !force_final && round == 0 && offer_not_for_me {
@@ -534,13 +544,20 @@ async fn run_text_turn_inner(
                         continue;
                     }
                     let plugin = ctx.tools.is_plugin(name);
-                    if untrusted_seen && ctx.guard_after_web && (plugin || is_guarded_tool(name)) {
+                    let external_mcp = ctx
+                        .executor
+                        .as_ref()
+                        .is_some_and(|e| e.is_external_tool(name));
+                    if untrusted_seen
+                        && ctx.guard_after_web
+                        && (plugin || external_mcp || is_guarded_tool(name))
+                    {
                         tracing::warn!("инструмент {name} отклонён: в ходе есть внешние данные");
                         jobs.push(None);
                         skipped.push(Some(GUARDED_REFUSAL.to_owned()));
                         continue;
                     }
-                    if plugin || is_command_tool(name) {
+                    if plugin || external_mcp || is_command_tool(name) {
                         command_tool_ran = true;
                     }
                     let dedup = matches!(name, "youtube" | "web_search" | "web_fetch" | "weather");
@@ -549,6 +566,7 @@ async fn run_text_turn_inner(
                             .insert((call.function.name.clone(), call.function.arguments.clone()));
                     if first {
                         let tools = ctx.tools.clone();
+                        let executor = ctx.executor.clone();
                         let agents = ctx.agents.clone();
                         let llm = ctx.llm.clone();
                         let name = call.function.name.clone();
@@ -561,6 +579,20 @@ async fn run_text_turn_inner(
                                     .context("Субагенты отключены")?
                                     .execute(llm, tools, &args)
                                     .await
+                            } else if external_mcp {
+                                let exec = executor.context("MCP-реестр недоступен")?;
+                                let out = exec
+                                    .execute(
+                                        &petrovich_control::CallerIdentity::Builtin,
+                                        &name,
+                                        &args,
+                                        true,
+                                    )
+                                    .await?;
+                                Ok(petrovich_tools::ToolResult {
+                                    content: out.content,
+                                    control: out.control,
+                                })
                             } else {
                                 tools.execute(&name, &args).await
                             };
@@ -597,6 +629,10 @@ async fn run_text_turn_inner(
                         }
                     };
                     let untrusted = ctx.tools.is_untrusted_plugin(&call.function.name)
+                        || ctx
+                            .executor
+                            .as_ref()
+                            .is_some_and(|e| e.is_external_tool(&call.function.name))
                         || reads_untrusted(&call.function.name, &call.function.arguments);
                     results.push((
                         call.id.clone(),

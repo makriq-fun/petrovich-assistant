@@ -38,6 +38,21 @@ fn test_app() -> App {
     let (task_tx, _) = mpsc::channel(1);
     let (speech_tx, _) = mpsc::unbounded_channel();
     let started = Instant::now();
+    let (agents, _notif_rx) = petrovich_agents::build_agent_manager(
+        &petrovich_core::config::AgentsConfig::default(),
+        "",
+        &petrovich_core::Secrets::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let perms = petrovich_control::PermissionEngine::new(
+        petrovich_core::config::ControlConfig::default(),
+        std::collections::BTreeMap::new(),
+        petrovich_core::config::PermissionTier::StationControl,
+    );
+    let executor = petrovich_control::AuthorizedToolExecutor::new(turn.tools.clone(), perms);
+    let mcp_clients = petrovich_mcp::McpClientManager::new();
     App {
         settings: Settings::default(),
         initial_threshold: 0.4,
@@ -100,6 +115,10 @@ fn test_app() -> App {
         ),
         wake_levels: LevelWindow::new(16_000),
         wake_base_threshold: 0.4,
+        agents,
+        executor,
+        mcp_clients,
+        mcp_server_addr: None,
     }
 }
 
@@ -107,22 +126,20 @@ fn test_app() -> App {
 async fn ask_returns_to_event_loop_and_is_interruptible() {
     let mut app = test_app();
     let (reply, mut rx) = tokio::sync::oneshot::channel();
-    app.on_control(ControlRequest {
-        command: ControlCommand::Ask {
+    app.on_control(ControlRequest::local(
+        ControlCommand::Ask {
             text: "Вопрос".into(),
             speak: false,
+            agent: None,
         },
         reply,
-    })
+    ))
     .await;
     assert!(app.task.is_some());
     assert!(rx.try_recv().is_err());
     let (reply, status) = tokio::sync::oneshot::channel();
-    app.on_control(ControlRequest {
-        command: ControlCommand::Status,
-        reply,
-    })
-    .await;
+    app.on_control(ControlRequest::local(ControlCommand::Status, reply))
+        .await;
     assert!(status.await.unwrap().ok);
     app.abort_turn();
     assert!(!rx.await.unwrap().ok);
@@ -139,6 +156,7 @@ fn simulated_outcome(app: &mut App, not_heard: bool, control: Option<ControlActi
             keep_listening: true,
             timings: TurnTimings::default(),
         }),
+        switched_agent: None,
     });
 }
 
@@ -181,6 +199,7 @@ async fn wake_word_by_itself_keeps_listening_without_retry_prompt() {
             keep_listening: false,
             timings: TurnTimings::default(),
         }),
+        switched_agent: None,
     });
     assert_eq!(app.mode, Mode::Listening);
     assert!(app.announcement.is_none());
@@ -259,6 +278,7 @@ fn outcome(app: &mut App, no_request: Option<NoRequest>, spoken: &str) {
             keep_listening: false,
             timings: TurnTimings::default(),
         }),
+        switched_agent: None,
     });
 }
 
@@ -584,6 +604,7 @@ async fn end_dialog_and_completed_command_return_straight_to_idle() {
             keep_listening: false,
             timings: TurnTimings::default(),
         }),
+        switched_agent: None,
     });
     assert_eq!(app.mode, Mode::Idle);
 }
@@ -657,6 +678,7 @@ async fn listening_end_chime_plays_on_quiet_deactivation_and_end_dialog() {
                 keep_listening: false,
                 timings: TurnTimings::default(),
             }),
+            switched_agent: None,
         });
         assert_eq!(app.mode, Mode::Idle);
         assert!(
@@ -695,4 +717,47 @@ async fn listening_end_chime_respects_state_chimes_night_and_remote() {
     simulated_outcome(&mut remote, false, Some(ControlAction::EndDialog));
     assert_eq!(remote.mode, Mode::Idle);
     assert_eq!(remote.command_ignore_until, before);
+}
+
+#[tokio::test]
+async fn control_agents_list_tools_and_permissions() {
+    let mut app = test_app();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.on_control(ControlRequest::local(ControlCommand::AgentsList, tx))
+        .await;
+    let resp = rx.await.unwrap();
+    assert!(resp.ok);
+    let data = resp.data.unwrap();
+    assert_eq!(data["active"], "petrovich");
+    assert!(!data["agents"].as_array().unwrap().is_empty());
+
+    // Web UI (StationControl tier) can execute volume, but is denied Admin-only run_code.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.on_control(ControlRequest::web(
+        ControlCommand::Execute {
+            tool: "run_code".into(),
+            args: serde_json::json!({}),
+            confirmed: false,
+        },
+        tx,
+    ))
+    .await;
+    let denied = rx.await.unwrap();
+    assert!(
+        !denied.ok,
+        "Web UI не должен вызывать run_code без прав Admin"
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.on_control(ControlRequest::web(
+        ControlCommand::Execute {
+            tool: "volume".into(),
+            args: serde_json::json!({"action": "set", "value": 60}),
+            confirmed: false,
+        },
+        tx,
+    ))
+    .await;
+    let allowed = rx.await.unwrap();
+    assert!(allowed.ok, "{:?}", allowed.message);
 }

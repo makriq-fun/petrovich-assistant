@@ -2,7 +2,7 @@
 
 **Замените Алису на помощника, которого можно настроить под себя.** Выбирайте модель и голос, слушайте Spotify и YouTube, управляйте светом и домашним ПК. Петрович работает прямо на Станции. Отдельный сервер и Home Assistant не нужны.
 
-[Установить](docs/installation.md) · [Скачать выпуск](https://github.com/makriq-fun/petrovich-assistant/releases) · [Выбрать провайдеров](docs/providers.md) · [Настроить сценарии](docs/routines.md)
+[Установить](docs/installation.md) · [Скачать выпуск](https://github.com/makriq-fun/petrovich-assistant/releases) · [Агенты 2.0](docs/agents.md) · [MCP и доступ](docs/mcp.md) · [Выбрать провайдеров](docs/providers.md) · [Настроить сценарии](docs/routines.md)
 
 > **Вы** — Петрович, поставь таймер на пять минут.<br>
 > **Петрович** — Поставил таймер на 5 минут.<br>

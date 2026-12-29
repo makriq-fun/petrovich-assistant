@@ -87,12 +87,34 @@ enum Cmd {
     Live,
     /// Озвучить текст на колонке через работающий демон
     Say { text: String },
-    /// Задать текстовый вопрос работающему демону (через LLM и инструменты)
+    /// Задать текстовый вопрос работающему демону (через активного или указанного агента)
     Ask {
         text: String,
         /// Также озвучить ответ через динамик колонки
         #[arg(long)]
         speak: bool,
+        /// Конкретный агент (по ID или имени); по умолчанию активный
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Выполнить инструмент Станции через единый реестр с проверкой прав
+    Exec {
+        tool: String,
+        #[arg(default_value = "{}")]
+        args: String,
+        /// Подтвердить выполнение инструмента, требующего подтверждения
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Управление подключаемыми агентами (Петрович, Муся, Dot, GPT-Live, Gemini Live, Hermes, OpenClaw)
+    Agents {
+        #[command(subcommand)]
+        cmd: AgentsCmd,
+    },
+    /// Встроенный MCP-сервер и внешние MCP-клиенты
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
     },
     /// Горячая перезагрузка config.toml и secrets.env без остановки демона
     Reload,
@@ -111,6 +133,46 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SmartHomeCmd,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum AgentsCmd {
+    /// Список настроенных агентов, их возможностей и статуса
+    List,
+    /// Переключить активного агента Станции по ID или имени
+    Use { agent: String },
+    /// Подробный статус конкретного агента
+    Status { agent: String },
+    /// Запустить фоновую задачу у указанного агента
+    Task { agent: String, prompt: String },
+    /// Список фоновых задач агентов
+    Tasks,
+    /// История диалога агента (по умолчанию активного)
+    History { agent: Option<String> },
+    /// Очистить историю диалога агента
+    Clear { agent: Option<String> },
+    /// Справка и статус сопряжения/авторизации агента (Muse, Dot, GPT-Live)
+    Pair { agent: String },
+    /// Отправить инициативное голосовое уведомление от имени агента
+    Notify {
+        text: String,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum McpCmd {
+    /// Состояние встроенного MCP-сервера и внешних MCP-клиентов
+    Status,
+    /// Список доступных инструментов и действующая политика разрешений
+    Tools {
+        /// Проверить права для субъекта (ipc, web_ui, builtin, agent:<id>, mcp:<id>)
+        #[arg(long)]
+        caller: Option<String>,
+    },
+    /// Переподключить внешние MCP-серверы по config.toml
+    Reload,
 }
 
 #[derive(Subcommand, Debug)]
@@ -257,7 +319,14 @@ fn main() -> Result<()> {
         Cmd::LightTest => light_test(&loaded),
         Cmd::Live => ipc_live(&loaded),
         Cmd::Say { text } => ipc_say(&loaded, &text),
-        Cmd::Ask { text, speak } => ipc_ask(&loaded, &text, speak),
+        Cmd::Ask { text, speak, agent } => ipc_ask(&loaded, &text, speak, agent.as_deref()),
+        Cmd::Exec {
+            tool,
+            args,
+            confirm,
+        } => ipc_exec(&loaded, &tool, &args, confirm),
+        Cmd::Agents { cmd } => agents_cmd(&loaded, cmd),
+        Cmd::Mcp { cmd } => mcp_cmd(&loaded, cmd),
         Cmd::Reload => ipc_reload(&loaded),
         Cmd::Plugins { cmd } => plugins_cmd(&loaded, cmd),
         Cmd::Memory { cmd } => memory_cmd(&loaded, cmd),
@@ -570,10 +639,15 @@ fn ipc_say(loaded: &petrovich_core::LoadedConfig, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn ipc_ask(loaded: &petrovich_core::LoadedConfig, text: &str, speak: bool) -> Result<()> {
+fn ipc_ask(
+    loaded: &petrovich_core::LoadedConfig,
+    text: &str,
+    speak: bool,
+    agent: Option<&str>,
+) -> Result<()> {
     let resp = ipc_call(
         loaded,
-        serde_json::json!({"cmd": "ask", "text": text, "speak": speak}),
+        serde_json::json!({"cmd": "ask", "text": text, "speak": speak, "agent": agent}),
     )?;
     if let Some(ans) = resp
         .get("data")
@@ -584,6 +658,73 @@ fn ipc_ask(loaded: &petrovich_core::LoadedConfig, text: &str, speak: bool) -> Re
     }
     if let Some(t) = resp.get("data").and_then(|d| d.get("timings")) {
         eprintln!("тайминги: {t}");
+    }
+    Ok(())
+}
+
+fn ipc_exec(
+    loaded: &petrovich_core::LoadedConfig,
+    tool: &str,
+    args_str: &str,
+    confirmed: bool,
+) -> Result<()> {
+    let args: serde_json::Value =
+        serde_json::from_str(args_str).context("args должны быть корректным JSON")?;
+    let resp = ipc_call(
+        loaded,
+        serde_json::json!({
+            "cmd": "execute",
+            "tool": tool,
+            "args": args,
+            "confirmed": confirmed,
+        }),
+    )?;
+    if let Some(msg) = resp.get("message").and_then(|v| v.as_str()) {
+        println!("{msg}");
+    } else if let Some(data) = resp.get("data") {
+        println!("{}", serde_json::to_string_pretty(data)?);
+    }
+    Ok(())
+}
+
+fn agents_cmd(loaded: &petrovich_core::LoadedConfig, cmd: AgentsCmd) -> Result<()> {
+    let payload = match cmd {
+        AgentsCmd::List => serde_json::json!({"cmd": "agents_list"}),
+        AgentsCmd::Use { agent } => serde_json::json!({"cmd": "agent_switch", "agent": agent}),
+        AgentsCmd::Status { agent } => serde_json::json!({"cmd": "agent_status", "agent": agent}),
+        AgentsCmd::Task { agent, prompt } => {
+            serde_json::json!({"cmd": "agent_task_start", "agent": agent, "task": prompt})
+        }
+        AgentsCmd::Tasks => serde_json::json!({"cmd": "agent_tasks"}),
+        AgentsCmd::History { agent } => serde_json::json!({"cmd": "agent_history", "agent": agent}),
+        AgentsCmd::Clear { agent } => {
+            serde_json::json!({"cmd": "agent_clear_history", "agent": agent})
+        }
+        AgentsCmd::Pair { agent } => serde_json::json!({"cmd": "agent_pair", "agent": agent}),
+        AgentsCmd::Notify { text, agent } => {
+            serde_json::json!({"cmd": "agent_notify", "agent": agent, "text": text})
+        }
+    };
+    let resp = ipc_call(loaded, payload)?;
+    if let Some(data) = resp.get("data") {
+        println!("{}", serde_json::to_string_pretty(data)?);
+    } else if let Some(msg) = resp.get("message").and_then(|v| v.as_str()) {
+        println!("{msg}");
+    }
+    Ok(())
+}
+
+fn mcp_cmd(loaded: &petrovich_core::LoadedConfig, cmd: McpCmd) -> Result<()> {
+    let payload = match cmd {
+        McpCmd::Status => serde_json::json!({"cmd": "mcp_status"}),
+        McpCmd::Tools { caller } => serde_json::json!({"cmd": "tools_list", "caller": caller}),
+        McpCmd::Reload => serde_json::json!({"cmd": "mcp_reload"}),
+    };
+    let resp = ipc_call(loaded, payload)?;
+    if let Some(data) = resp.get("data") {
+        println!("{}", serde_json::to_string_pretty(data)?);
+    } else if let Some(msg) = resp.get("message").and_then(|v| v.as_str()) {
+        println!("{msg}");
     }
     Ok(())
 }
@@ -820,6 +961,26 @@ fn status(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
         _ => println!("демон: не запущен ({})", pidfile.display()),
     }
     let cfg = &loaded.config;
+    let agents_eff = cfg.agents.effective_entries();
+    let enabled_agents: Vec<&str> = agents_eff
+        .iter()
+        .filter(|(_, a)| a.enabled)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    println!(
+        "агенты: по умолчанию={}, включены=[{}]",
+        cfg.agents.default,
+        enabled_agents.join(", ")
+    );
+    println!(
+        "MCP: сервер={}, клиентов={}",
+        if cfg.mcp.server.enabled {
+            cfg.mcp.server.bind.as_str()
+        } else {
+            "выключен"
+        },
+        cfg.mcp.clients.values().filter(|c| c.enabled).count()
+    );
     println!(
         "активация: {}",
         if cfg.wakeword.enabled {

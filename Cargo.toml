@@ -6,6 +6,9 @@ members = [
     "crates/petrovich-wakeword",
     "crates/petrovich-providers",
     "crates/petrovich-tools",
+    "crates/petrovich-control",
+    "crates/petrovich-mcp",
+    "crates/petrovich-agents",
     "crates/petrovich-hw",
     "crates/petrovichd",
     "crates/petrovichctl",
@@ -42,7 +45,14 @@ petrovich-audio = { path = "crates/petrovich-audio" }
 petrovich-wakeword = { path = "crates/petrovich-wakeword" }
 petrovich-providers = { path = "crates/petrovich-providers" }
 petrovich-tools = { path = "crates/petrovich-tools" }
+petrovich-control = { path = "crates/petrovich-control" }
+petrovich-mcp = { path = "crates/petrovich-mcp" }
+petrovich-agents = { path = "crates/petrovich-agents" }
 petrovich-hw = { path = "crates/petrovich-hw" }
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 opt-level = 3

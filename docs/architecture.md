@@ -4,14 +4,17 @@
 
 | Крейт | Ответственность |
 |---|---|
-| `petrovich-core` | конфигурация, секреты, история, WAV, профили моделей, типы сообщений |
+| `petrovich-core` | конфигурация (`[agents]`, `[mcp]`, `[control]`), секреты, история, WAV, профили моделей |
 | `petrovich-audio` | ALSA через dlopen, VQE, AEC, VAD, ресемплинг, громкость, звуки |
 | `petrovich-wakeword` | microWakeWord/TFLite и openWakeWord-совместимый бэкенд |
 | `petrovich-providers` | STT, LLM (SSE, tool calls), TTS (PCM/WAV, поток) |
 | `petrovich-tools` | таймеры, громкость, Spotify/YouTube, погода, Tuya, Tavily, песочница |
-| `petrovich-hw` | светодиоды, часы, кнопки evdev, GPIO-мут, датчик света |
-| `petrovichd` | голосовой автомат, librespot, ByeDPI, декодер YouTube, жизненный цикл |
-| `petrovichctl` | диагностика без запуска аудио |
+| `petrovich-control` | единый авторизованный шлюз инструментов и трёхуровневая модель разрешений |
+| `petrovich-mcp` | встроенный MCP-сервер (Streamable HTTP) и MCP-клиент (HTTP + stdio) |
+| `petrovich-agents` | интерфейс агента, менеджер агентов, встроенный Петрович, Dot, Muse, GPT-Live, Gemini Live, Hermes, OpenClaw |
+| `petrovich-hw` | светодиоды (с подсветкой цветом активного агента), часы, кнопки evdev, GPIO-мут, датчик света |
+| `petrovichd` | ядро Станции, голосовой автомат, librespot, ByeDPI, декодер YouTube, жизненный цикл |
+| `petrovichctl` | управление агентами, MCP, инструментами и диагностика |
 
 Зависимости направлены вниз: `petrovichd` знает все крейты, но ни один крейт не
 зависит от демона. Провайдеры и инструменты тестируются без ALSA и колонки.

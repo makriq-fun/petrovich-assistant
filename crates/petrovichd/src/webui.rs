@@ -227,6 +227,10 @@ async fn handle_conn(
         ("GET", "/api/history") => Ok(ControlCommand::History),
         ("GET", "/api/routines") => Ok(ControlCommand::Routines),
         ("GET", "/api/settings") => Ok(ControlCommand::Settings),
+        ("GET", "/api/agents") => Ok(ControlCommand::AgentsList),
+        ("GET", "/api/agents/tasks") => Ok(ControlCommand::AgentTasks),
+        ("GET", "/api/mcp/status") => Ok(ControlCommand::McpStatus),
+        ("GET", "/api/tools") => Ok(ControlCommand::ToolsList { caller: None }),
         ("POST", "/api/control") => parse_body::<ControlCommand>(body).and_then(|cmd| {
             if matches!(cmd, ControlCommand::PluginsReload) {
                 Err("управление плагинами доступно только через локальный сокет".into())
@@ -239,13 +243,38 @@ async fn handle_conn(
         ("GET", "/api/timers") => Ok(ControlCommand::Timers),
         ("GET", "/api/logs") => Ok(ControlCommand::Logs { lines: 100 }),
         ("POST", "/api/reload") => Ok(ControlCommand::Reload),
+        ("POST", "/api/mcp/reload") => Ok(ControlCommand::McpReload),
         ("POST", "/api/say") => {
             parse_body::<SayBody>(body).map(|b| ControlCommand::Say { text: b.text })
         }
         ("POST", "/api/ask") => parse_body::<AskBody>(body).map(|b| ControlCommand::Ask {
             text: b.text,
             speak: b.speak,
+            agent: b.agent,
         }),
+        ("POST", "/api/agents/switch") => parse_body::<AgentSwitchBody>(body)
+            .map(|b| ControlCommand::AgentSwitch { agent: b.agent }),
+        ("POST", "/api/agents/task") => {
+            parse_body::<AgentTaskBody>(body).map(|b| ControlCommand::AgentTaskStart {
+                agent: b.agent,
+                task: b.task,
+            })
+        }
+        ("POST", "/api/agents/pair") => parse_body::<AgentSwitchBody>(body)
+            .map(|b| ControlCommand::AgentPair { agent: b.agent }),
+        ("POST", "/api/agents/notify") => {
+            parse_body::<AgentNotifyBody>(body).map(|b| ControlCommand::AgentNotify {
+                agent: b.agent,
+                text: b.text,
+            })
+        }
+        ("POST", "/api/execute") => {
+            parse_body::<ExecuteBody>(body).map(|b| ControlCommand::Execute {
+                tool: b.tool,
+                args: b.args,
+                confirmed: b.confirmed,
+            })
+        }
         ("POST", "/api/memory/add") => {
             parse_body::<MemAddBody>(body).map(|b| ControlCommand::MemoryAdd {
                 text: b.text,
@@ -276,14 +305,7 @@ async fn handle_conn(
     let resp = match command {
         Ok(cmd) => {
             let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(ControlRequest {
-                    command: cmd,
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
+            if tx.send(ControlRequest::web(cmd, reply_tx)).await.is_err() {
                 ControlResponse::err("демон остановлен")
             } else {
                 reply_rx
@@ -314,6 +336,31 @@ struct AskBody {
     text: String,
     #[serde(default)]
     speak: bool,
+    #[serde(default)]
+    agent: Option<String>,
+}
+#[derive(serde::Deserialize)]
+struct AgentSwitchBody {
+    agent: String,
+}
+#[derive(serde::Deserialize)]
+struct AgentTaskBody {
+    agent: String,
+    task: String,
+}
+#[derive(serde::Deserialize)]
+struct AgentNotifyBody {
+    #[serde(default)]
+    agent: Option<String>,
+    text: String,
+}
+#[derive(serde::Deserialize)]
+struct ExecuteBody {
+    tool: String,
+    #[serde(default)]
+    args: serde_json::Value,
+    #[serde(default)]
+    confirmed: bool,
 }
 #[derive(serde::Deserialize)]
 struct MemAddBody {

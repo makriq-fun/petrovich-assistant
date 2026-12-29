@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use crate::agents_config::{
+    parse_hex_color, AgentConfig, AgentTransport, AgentType, AgentsConfig, ControlConfig,
+    McpClientConfig, McpClientTransport, McpConfig, McpServerConfig, OpenAiLiveAuth,
+    PermissionRuleConfig, PermissionTier,
+};
 use crate::errors::ConfigError;
 
 pub const DEFAULT_CONFIG: &str = "/data/petrovich/config.toml";
@@ -52,6 +57,12 @@ pub struct Config {
     pub hardware: HardwareConfig,
     #[serde(default)]
     pub web_ui: WebUiConfig,
+    #[serde(default)]
+    pub agents: AgentsConfig,
+    #[serde(default)]
+    pub mcp: McpConfig,
+    #[serde(default)]
+    pub control: ControlConfig,
 }
 
 fn default_version() -> u32 {
@@ -196,6 +207,12 @@ impl Config {
         }
         if let Some(fb) = &mut self.tts.fallback {
             fb.proxy = expand_secrets(&fb.proxy, secrets, path)?;
+        }
+        for agent in self.agents.entries.values_mut() {
+            agent.proxy = expand_secrets(&agent.proxy, secrets, path)?;
+        }
+        for client in self.mcp.clients.values_mut() {
+            client.proxy = expand_secrets(&client.proxy, secrets, path)?;
         }
         Ok(())
     }
@@ -1722,6 +1739,10 @@ impl std::fmt::Debug for Secrets {
 }
 
 impl Secrets {
+    pub fn from_map(map: BTreeMap<String, String>) -> Self {
+        Self(map)
+    }
+
     pub fn load(path: &Path) -> std::result::Result<Self, ConfigError> {
         let meta = fs::metadata(path).map_err(|source| ConfigError::SecretRead {
             path: path.to_path_buf(),
@@ -2350,6 +2371,7 @@ impl Config {
                 }
             }
         }
+        crate::agents_config::validate_agents_and_mcp(&self.agents, &self.mcp, proxy_url_ok)?;
         Ok(())
     }
 
@@ -2753,5 +2775,91 @@ mod tests {
             let err = bad.validate().unwrap_err().to_string();
             assert!(err.contains(label), "{label}: {err}");
         }
+    }
+
+    #[test]
+    fn agents_mcp_and_control_parse_and_validate() {
+        let cfg: Config = toml::from_str(
+            r##"
+            [agents]
+            default = "muse"
+            voice_routing = true
+            proactive_notifications = true
+
+            [agents.petrovich]
+            type = "builtin"
+            name = "Петрович"
+            color = "#36C98D"
+
+            [agents.muse]
+            type = "muse_gadget"
+            name = "Муся"
+            aliases = ["муся", "muse"]
+            color = "#628BFF"
+            voice = "native"
+            session_token_env = "MUSE_DEVICE_TOKEN"
+
+            [agents.dot]
+            type = "chatgpt_dot"
+            name = "Дот"
+            color = "#FFFFFF"
+            dot_id = "my_dot"
+            session_token_env = "CHATGPT_SESSION_TOKEN"
+
+            [agents.gpt]
+            type = "openai_live"
+            auth = "codex"
+            name = "Джарвис"
+            color = "#A078FF"
+            voice = "native"
+
+            [agents.gemini]
+            type = "gemini_live"
+            auth = "api_key"
+            name = "Джемини"
+            color = "#FFB340"
+            api_key_env = "GEMINI_API_KEY"
+
+            [agents.hermes]
+            type = "hermes"
+            base_url = "http://192.168.1.50:8000/v1"
+
+            [agents.openclaw]
+            type = "openclaw"
+            base_url = "http://192.168.1.60:18789"
+            ws_url = "ws://192.168.1.60:18789/ws"
+
+            [mcp.server]
+            enabled = true
+            bind = "127.0.0.1:8081"
+            permission_tier = "station_control"
+
+            [mcp.clients.home]
+            enabled = true
+            transport = "http"
+            url = "http://192.168.1.10:3000/mcp"
+            allow_lan_http = true
+
+            [control]
+            remote_tier = "station_control"
+            ipc_tier = "admin"
+            require_confirmation = ["run_code"]
+            "##,
+        )
+        .expect("parse v2.0 config");
+        cfg.validate().expect("valid v2.0 config");
+        assert_eq!(cfg.agents.default, "muse");
+        assert_eq!(cfg.agents.entries["gpt"].auth, OpenAiLiveAuth::Codex);
+        assert_eq!(parse_hex_color("#628BFF"), Some([0x62, 0x8B, 0xFF]));
+
+        // Gemini Live rejects non-api_key auth.
+        let mut bad_gemini = cfg.clone();
+        bad_gemini.agents.entries.get_mut("gemini").unwrap().auth = OpenAiLiveAuth::ChatgptWeb;
+        assert!(bad_gemini.validate().is_err());
+
+        // Invalid color is rejected.
+        let mut bad_color = cfg.clone();
+        bad_color.agents.entries.get_mut("muse").unwrap().color = Some("blue".into());
+        assert!(bad_color.validate().is_err());
     }
 }

@@ -1899,6 +1899,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "petrovich-agents"
+version = "0.4.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "petrovich-control",
+ "petrovich-core",
+ "petrovich-tools",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "petrovich-audio"
 version = "0.4.5"
 dependencies = [
@@ -1908,6 +1931,20 @@ dependencies = [
  "nnnoiseless",
  "petrovich-core",
  "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "petrovich-control"
+version = "0.4.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "petrovich-core",
+ "petrovich-tools",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -1938,6 +1975,23 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "petrovich-mcp"
+version = "0.4.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "petrovich-control",
+ "petrovich-core",
+ "petrovich-tools",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2030,9 +2084,12 @@ dependencies = [
  "futures-util",
  "libc",
  "librespot",
+ "petrovich-agents",
  "petrovich-audio",
+ "petrovich-control",
  "petrovich-core",
  "petrovich-hw",
+ "petrovich-mcp",
  "petrovich-providers",
  "petrovich-tools",
  "petrovich-wakeword",
@@ -3672,6 +3729,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
  "getrandom 0.4.3",
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]

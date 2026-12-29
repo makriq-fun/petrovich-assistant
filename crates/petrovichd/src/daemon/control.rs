@@ -1,5 +1,9 @@
 //! Команды управления из локального сокета (`petrovichctl`) и веб-панели.
 
+use petrovich_agents::BackgroundTaskStatus;
+use petrovich_control::CallerIdentity;
+use petrovich_core::events::UiEvent;
+
 use crate::ipc::{ControlCommand, ControlRequest, ControlResponse};
 
 use super::dialog::RequestInput;
@@ -17,9 +21,24 @@ impl App {
                     .unwrap_or((0, 0));
                 let timers = self.turn.tools.timer_manager().count().await;
                 let alarms = self.alarms.count().await;
+                let active_agent = self.agents.active_agent();
+                let agents_count = self.agents.list_statuses().await.len();
+                let bg_running = self
+                    .agents
+                    .list_tasks()
+                    .iter()
+                    .filter(|t| t.status == BackgroundTaskStatus::Running)
+                    .count();
                 ControlResponse::ok_data(serde_json::json!({
                     "version": petrovich_core::VERSION,
                     "mode": format!("{:?}", self.mode),
+                    "active_agent": self.agents.active_id(),
+                    "active_agent_name": active_agent.as_ref().map(|a| a.display_name()).unwrap_or("Петрович"),
+                    "active_agent_color": active_agent.as_ref().and_then(|a| a.config().color.clone()),
+                    "agents_count": agents_count,
+                    "background_tasks_running": bg_running,
+                    "mcp_server": self.mcp_server_addr,
+                    "mcp_clients": self.mcp_clients.statuses().len(),
                     "cpu_percent":self.cpu.percent,
                     "uptime_s": self.started.elapsed().as_secs(),
                     "muted": self.muted,
@@ -51,16 +70,210 @@ impl App {
                     ControlResponse::ok_msg("поставлено в озвучку")
                 }
             }
-            ControlCommand::Ask { text, speak } => {
+            ControlCommand::Ask { text, speak, agent } => {
                 if text.trim().is_empty() {
                     ControlResponse::err("пустой вопрос")
                 } else if self.mode != Mode::Idle || self.announcement.is_some() {
-                    ControlResponse::err("Петрович занят")
+                    ControlResponse::err("Станция занята")
                 } else {
                     self.reply = Some(req.reply);
-                    self.start_request(RequestInput::Text(text.trim().to_owned(), speak));
+                    self.start_request(RequestInput::Text {
+                        text: text.trim().to_owned(),
+                        speak,
+                        agent,
+                    });
                     return;
                 }
+            }
+            ControlCommand::AgentsList => {
+                let list = self.agents.list_statuses().await;
+                ControlResponse::ok_data(serde_json::json!({
+                    "active": self.agents.active_id(),
+                    "agents": list,
+                }))
+            }
+            ControlCommand::AgentSwitch { agent } => match self.agents.switch_active(&agent) {
+                Ok(switched) => {
+                    let _ = self
+                        .ui
+                        .send(UiEvent::AgentColor(self.agents.active_color_rgb()));
+                    ControlResponse::ok_data(serde_json::json!({
+                        "active": switched.id(),
+                        "name": switched.display_name(),
+                        "color": switched.config().color,
+                        "message": format!("Активный агент: {}", switched.display_name()),
+                    }))
+                }
+                Err(e) => ControlResponse::err(format!("{e:#}")),
+            },
+            ControlCommand::AgentStatus { agent } => match self.agents.resolve(&agent) {
+                Some(found) => {
+                    let mut st = found.status().await;
+                    st.active = st.id == self.agents.active_id();
+                    ControlResponse::ok_data(serde_json::json!(st))
+                }
+                None => ControlResponse::err(format!("агент '{agent}' не найден")),
+            },
+            ControlCommand::AgentTaskStart { agent, task } => {
+                if task.trim().is_empty() {
+                    ControlResponse::err("пустой текст поручения")
+                } else {
+                    match self.agents.start_background_task(
+                        &agent,
+                        task.trim().to_owned(),
+                        self.executor.clone(),
+                    ) {
+                        Ok(info) => ControlResponse::ok_data(serde_json::json!(info)),
+                        Err(e) => ControlResponse::err(format!("{e:#}")),
+                    }
+                }
+            }
+            ControlCommand::AgentTasks => {
+                ControlResponse::ok_data(serde_json::json!(self.agents.list_tasks()))
+            }
+            ControlCommand::AgentHistory { agent } => {
+                let use_builtin = agent
+                    .as_deref()
+                    .and_then(|q| self.agents.resolve(q))
+                    .map(|a| a.kind() == petrovich_core::config::AgentType::Builtin)
+                    .unwrap_or_else(|| self.agents.active_is_builtin());
+                if use_builtin {
+                    self.history.expire_if_idle();
+                    let messages: Vec<_> = self
+                        .history
+                        .snapshot()
+                        .into_iter()
+                        .filter(|m| {
+                            matches!(
+                                m.role,
+                                petrovich_core::chat::Role::User
+                                    | petrovich_core::chat::Role::Assistant
+                            ) && m.content.is_some()
+                        })
+                        .map(|m| serde_json::json!({"role": m.role, "text": m.content}))
+                        .collect();
+                    ControlResponse::ok_data(serde_json::json!(messages))
+                } else {
+                    match self.agents.agent_history(agent.as_deref()).await {
+                        Ok(msgs) => ControlResponse::ok_data(serde_json::json!(msgs)),
+                        Err(e) => ControlResponse::err(format!("{e:#}")),
+                    }
+                }
+            }
+            ControlCommand::AgentClearHistory { agent } => {
+                let is_builtin = agent
+                    .as_deref()
+                    .and_then(|q| self.agents.resolve(q))
+                    .map(|a| a.kind() == petrovich_core::config::AgentType::Builtin)
+                    .unwrap_or_else(|| self.agents.active_is_builtin());
+                if is_builtin {
+                    if self.task.is_some() {
+                        ControlResponse::err("дождитесь конца ответа")
+                    } else {
+                        self.history.reset();
+                        self.last_answer.clear();
+                        self.turn.recent.clear();
+                        ControlResponse::ok_msg("История очищена")
+                    }
+                } else {
+                    match self.agents.clear_agent_history(agent.as_deref()).await {
+                        Ok(msg) => ControlResponse::ok_msg(msg),
+                        Err(e) => ControlResponse::err(format!("{e:#}")),
+                    }
+                }
+            }
+            ControlCommand::AgentPair { agent } => match self.agents.resolve(&agent) {
+                Some(found) => match found.pair_info().await {
+                    Ok(info) => ControlResponse::ok_data(info),
+                    Err(e) => ControlResponse::err(format!("{e:#}")),
+                },
+                None => ControlResponse::err(format!("агент '{agent}' не найден")),
+            },
+            ControlCommand::AgentNotify { agent, text } => {
+                if text.trim().is_empty() {
+                    ControlResponse::err("пустой текст уведомления")
+                } else {
+                    let (agent_id, agent_name, color) = agent
+                        .as_deref()
+                        .and_then(|q| self.agents.resolve(q))
+                        .map(|a| {
+                            (
+                                a.id().to_owned(),
+                                a.display_name().to_owned(),
+                                a.config().color.clone(),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            let name = agent.unwrap_or_else(|| "Агент".into());
+                            (name.to_lowercase(), name, None)
+                        });
+                    let _ = self.agents.notifications_sender().send(
+                        petrovich_agents::AgentNotification {
+                            agent_id,
+                            agent_name,
+                            text: text.trim().to_owned(),
+                            task_id: None,
+                            color,
+                        },
+                    );
+                    ControlResponse::ok_msg("уведомление поставлено в очередь")
+                }
+            }
+            ControlCommand::McpStatus => ControlResponse::ok_data(serde_json::json!({
+                "server": {
+                    "enabled": self.mcp_server_addr.is_some(),
+                    "endpoint": self.mcp_server_addr,
+                },
+                "clients": self.mcp_clients.statuses(),
+            })),
+            ControlCommand::McpReload => {
+                let loaded = Config::load(&self.config_path).map_err(anyhow::Error::from);
+                match loaded {
+                    Ok(loaded) => {
+                        let statuses = self
+                            .mcp_clients
+                            .sync_from_config(
+                                &loaded.config.mcp.clients,
+                                &loaded.config.network.proxy,
+                                &loaded.secrets,
+                            )
+                            .await;
+                        ControlResponse::ok_data(serde_json::json!({
+                            "clients": statuses,
+                        }))
+                    }
+                    Err(e) => ControlResponse::err(format!("{e:#}")),
+                }
+            }
+            ControlCommand::ToolsList { caller } => {
+                let who = match caller.as_deref() {
+                    Some("builtin") => CallerIdentity::Builtin,
+                    Some("ipc") => CallerIdentity::LocalIpc,
+                    Some("web_ui") => CallerIdentity::WebUi,
+                    Some(rest) if rest.starts_with("agent:") => {
+                        CallerIdentity::Agent(rest["agent:".len()..].to_owned())
+                    }
+                    Some(rest) if rest.starts_with("mcp:") => {
+                        CallerIdentity::McpClient(rest["mcp:".len()..].to_owned())
+                    }
+                    Some(other) => CallerIdentity::Agent(other.to_owned()),
+                    None => req.source.clone(),
+                };
+                let defs = self.executor.definitions_for(&who);
+                let tools: Vec<_> = defs
+                    .into_iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "name": d.function.name,
+                            "description": d.function.description,
+                            "external_mcp": self.executor.is_external_tool(&d.function.name),
+                        })
+                    })
+                    .collect();
+                ControlResponse::ok_data(serde_json::json!({
+                    "policy": self.executor.describe_permissions(&who),
+                    "tools": tools,
+                }))
             }
             ControlCommand::ResetSettings => match self.configure(None, true) {
                 Ok(msg) => ControlResponse::ok_msg(msg),
@@ -122,26 +335,30 @@ impl App {
                     Err(e) => ControlResponse::err(e.to_string()),
                 }
             }
-            ControlCommand::Execute { tool, args } => {
-                if !matches!(
-                    tool.as_str(),
-                    "music" | "youtube" | "timer" | "alarm" | "volume"
-                ) {
-                    ControlResponse::err("недоступная команда")
-                } else {
-                    let tools =
-                        self.turn.tools.clone().with_volume_chimes(
-                            self.dialog.state_chimes && !self.turn.night.active(),
-                        );
-                    tokio::spawn(async move {
-                        let resp = match tools.execute(&tool, &args.to_string()).await {
-                            Ok(r) => ControlResponse::ok_msg(r.content),
-                            Err(e) => ControlResponse::err(e.to_string()),
-                        };
-                        let _ = req.reply.send(resp);
-                    });
-                    return;
-                }
+            ControlCommand::Execute {
+                tool,
+                args,
+                confirmed,
+            } => {
+                let tools_with_chime = self
+                    .turn
+                    .tools
+                    .clone()
+                    .with_volume_chimes(self.dialog.state_chimes && !self.turn.night.active());
+                let executor = self.executor.clone();
+                executor.update_tools(tools_with_chime);
+                let caller = req.source.clone();
+                tokio::spawn(async move {
+                    let resp = match executor
+                        .execute(&caller, &tool, &args.to_string(), confirmed)
+                        .await
+                    {
+                        Ok(r) => ControlResponse::ok_msg(r.content),
+                        Err(e) => ControlResponse::err(format!("{e:#}")),
+                    };
+                    let _ = req.reply.send(resp);
+                });
+                return;
             }
             ControlCommand::PluginsReload => {
                 match Config::load(&self.config_path)

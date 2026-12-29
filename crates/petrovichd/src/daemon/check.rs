@@ -139,6 +139,26 @@ pub fn check(loaded: &LoadedConfig) -> Result<()> {
         println!("быстрые команды: {}", cfg.commands.model.display());
     }
     println!("отключённые инструменты: {:?}", cfg.tools.disabled);
+    let agents_map = cfg.agents.effective_entries();
+    let agent_summary: Vec<String> = agents_map
+        .iter()
+        .filter(|(_, a)| a.enabled)
+        .map(|(id, a)| format!("{id} ({})", a.kind.as_str()))
+        .collect();
+    println!(
+        "агенты (по умолчанию {}): {}",
+        cfg.agents.default,
+        agent_summary.join(", ")
+    );
+    println!(
+        "MCP: сервер={}, клиентов={}",
+        if cfg.mcp.server.enabled {
+            cfg.mcp.server.bind.as_str()
+        } else {
+            "выключен"
+        },
+        cfg.mcp.clients.values().filter(|c| c.enabled).count()
+    );
     if cfg.tools.weather.latitude.is_some() && cfg.tools.weather.longitude.is_some() {
         println!("погода: включена");
     }

@@ -2,16 +2,23 @@
 //! обработка результата, повтор, переход в follow-up и отмена.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use anyhow::Context;
+use petrovich_agents::{AgentManager, AgentTurnContext, VoiceRoute};
+use petrovich_control::{AuthorizedToolExecutor, CallerIdentity};
 use petrovich_core::chat::ChatMessage;
+use petrovich_core::config::{AgentType, SttAudioFormat};
 use petrovich_core::events::{UiEvent, UiNotice, VoiceState};
 use petrovich_core::memory::inject_shared;
 use petrovich_core::ports::ChimeSound;
 use petrovich_tools::ControlAction;
 
 use crate::ipc::ControlResponse;
-use crate::turn::{run_text_turn, run_turn, NoRequest, TurnOrigin, TurnOutcome};
+use crate::turn::{
+    play_pcm_audio, run_text_turn, run_turn, speak_text, strip_wake_word, NoRequest, TurnContext,
+    TurnOrigin, TurnOutcome, TurnTimings,
+};
 use crate::wake_guard::FalseWake;
 
 use super::state::{IdleReason, ListenReason, Mode};
@@ -19,12 +26,17 @@ use super::{AfterAnnouncement, App};
 
 pub(super) enum RequestInput {
     Voice(Vec<i16>),
-    Text(String, bool),
+    Text {
+        text: String,
+        speak: bool,
+        agent: Option<String>,
+    },
 }
 
 pub(super) struct TurnEvent {
     pub(super) generation: u64,
     pub(super) result: std::result::Result<TurnOutcome, String>,
+    pub(super) switched_agent: Option<String>,
 }
 
 /// Короткая причина для озвучки. Технический текст остаётся в журнале, а
@@ -105,21 +117,30 @@ impl App {
         ctx.speech_started = Some((generation, self.speech_tx.clone()));
         let tx = self.task_tx.clone();
         let timeout = Duration::from_millis(self.dialog.response_timeout_ms);
+        let agents = self.agents.clone();
+        let executor = self.executor.clone();
         self.task = Some(tokio::spawn(async move {
-            let request = async {
-                match input {
-                    RequestInput::Voice(pcm) => run_turn(&ctx, snapshot, pcm).await,
-                    RequestInput::Text(text, speak) => {
-                        run_text_turn(&ctx, snapshot, text, speak).await
-                    }
-                }
-            };
+            let mut switched_agent = None;
+            let request = run_multi_agent_request(
+                &ctx,
+                &agents,
+                &executor,
+                snapshot,
+                input,
+                &mut switched_agent,
+            );
             let result = match tokio::time::timeout(timeout, request).await {
                 Ok(Ok(o)) => Ok(o),
                 Ok(Err(e)) => Err(format!("{e:#}")),
                 Err(_) => Err("превышено время ответа".into()),
             };
-            let _ = tx.send(TurnEvent { generation, result }).await;
+            let _ = tx
+                .send(TurnEvent {
+                    generation,
+                    result,
+                    switched_agent,
+                })
+                .await;
         }));
     }
 
@@ -151,6 +172,13 @@ impl App {
         }
         self.task = None;
         self.progress_at = None;
+        if let Some(new_id) = ev.switched_agent {
+            if self.agents.switch_active(&new_id).is_ok() {
+                let _ = self
+                    .ui
+                    .send(UiEvent::AgentColor(self.agents.active_color_rgb()));
+            }
+        }
         let remote = self.reply.is_some();
         let quiet_idle = if remote {
             IdleReason::Silent
@@ -321,4 +349,236 @@ impl App {
         // Ход прерван: был ли запрос настоящим, уже не узнать.
         self.wake_guard.abandon();
     }
+}
+
+/// Диспетчер хода диалога Петровича 2.0:
+/// - для нативных голосовых агентов (`openai_live`, `gemini_live`) передаёт PCM16 напрямую
+///   и воспроизводит полученный аудиопоток без локальных STT/TTS;
+/// - для остальных агентов распознаёт речь через STT, проверяет голосовое переключение /
+///   адресное обращение («Муся, ...», «Переключись на Дота»), и направляет ход либо в
+///   штатный конвейер встроенного Петровича, либо в выбранного внешнего агента.
+async fn run_multi_agent_request(
+    ctx: &TurnContext,
+    agents: &AgentManager,
+    executor: &AuthorizedToolExecutor,
+    snapshot: Vec<ChatMessage>,
+    input: RequestInput,
+    switched_agent: &mut Option<String>,
+) -> anyhow::Result<TurnOutcome> {
+    let turn_start = Instant::now();
+    match input {
+        RequestInput::Voice(pcm) => {
+            let active = agents.active_agent();
+            if let Some(agent) = active.as_ref() {
+                if agent.capabilities().native_voice {
+                    tracing::info!(
+                        "ход диалога (нативный голос): агент «{}» ({})",
+                        agent.display_name(),
+                        agent.id()
+                    );
+                    let agent_ctx = make_agent_ctx(ctx, agents, executor, agent.id(), true);
+                    let resp = agent.send_audio(&agent_ctx, &pcm).await?;
+                    return finish_external_response(ctx, turn_start, 0, true, resp).await;
+                }
+            }
+
+            let has_multiple_agents = agents.list_statuses().await.len() > 1;
+            let active_builtin = agents.active_is_builtin();
+            if active_builtin && !has_multiple_agents {
+                return run_turn(ctx, snapshot, pcm).await;
+            }
+
+            // Распознаём речь через STT, чтобы выполнить голосовую маршрутизацию или
+            // передать текст текстовому агенту (Dot, Muse, Hermes, OpenClaw, Builtin).
+            let normalized = petrovich_audio::rnnoise::normalize_speech(&pcm);
+            let audio = match ctx.stt.audio_format() {
+                SttAudioFormat::Flac => petrovich_core::flac::encode_mono(16_000, &normalized),
+                SttAudioFormat::Wav => petrovich_core::wav::encode_mono(16_000, &normalized),
+            };
+            let stt_start = Instant::now();
+            let heard = ctx.stt.transcribe(audio).await.context("распознавание")?;
+            let stt_ms = stt_start.elapsed().as_millis() as u64;
+            let text = strip_wake_word(&heard);
+            if text.trim().is_empty() {
+                return Ok(TurnOutcome {
+                    messages: Vec::new(),
+                    spoken: String::new(),
+                    control: None,
+                    no_request: Some(if !heard.trim().is_empty() {
+                        NoRequest::WakeOnly
+                    } else {
+                        NoRequest::Unclear
+                    }),
+                    keep_listening: false,
+                    timings: TurnTimings {
+                        stt_ms,
+                        ..TurnTimings::default()
+                    },
+                });
+            }
+            tracing::info!("STT ({stt_ms} мс): «{text}»");
+            dispatch_text_with_routing(
+                ctx,
+                agents,
+                executor,
+                snapshot,
+                text,
+                true,
+                None,
+                stt_ms,
+                turn_start,
+                switched_agent,
+            )
+            .await
+        }
+        RequestInput::Text { text, speak, agent } => {
+            dispatch_text_with_routing(
+                ctx,
+                agents,
+                executor,
+                snapshot,
+                text,
+                speak,
+                agent,
+                0,
+                turn_start,
+                switched_agent,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_text_with_routing(
+    ctx: &TurnContext,
+    agents: &AgentManager,
+    executor: &AuthorizedToolExecutor,
+    snapshot: Vec<ChatMessage>,
+    text: String,
+    speak: bool,
+    explicit_agent: Option<String>,
+    stt_ms: u64,
+    turn_start: Instant,
+    switched_agent: &mut Option<String>,
+) -> anyhow::Result<TurnOutcome> {
+    let (target_agent, prompt) = if let Some(explicit) = explicit_agent {
+        let resolved = agents
+            .resolve(&explicit)
+            .ok_or_else(|| anyhow::anyhow!("агент '{explicit}' не найден"))?;
+        (resolved, text)
+    } else {
+        match agents.route_voice_text(&text) {
+            VoiceRoute::SwitchOnly {
+                agent_id,
+                agent_name,
+            } => {
+                *switched_agent = Some(agent_id);
+                let spoken = format!("Переключил на {agent_name}.");
+                if speak {
+                    let _ = speak_text(ctx, &spoken).await;
+                }
+                return Ok(TurnOutcome {
+                    messages: Vec::new(),
+                    spoken,
+                    control: None,
+                    no_request: None,
+                    keep_listening: true,
+                    timings: TurnTimings {
+                        stt_ms,
+                        local_intent: true,
+                        ..TurnTimings::default()
+                    },
+                });
+            }
+            VoiceRoute::Addressed {
+                agent_id,
+                remainder,
+                make_active,
+                ..
+            } => {
+                if make_active {
+                    *switched_agent = Some(agent_id.clone());
+                }
+                let resolved = agents
+                    .get(&agent_id)
+                    .ok_or_else(|| anyhow::anyhow!("агент '{agent_id}' не найден"))?;
+                (resolved, remainder)
+            }
+            VoiceRoute::Active => {
+                let active = agents
+                    .active_agent()
+                    .ok_or_else(|| anyhow::anyhow!("активный агент не настроен"))?;
+                (active, text)
+            }
+        }
+    };
+
+    if target_agent.kind() == AgentType::Builtin {
+        let mut outcome = run_text_turn(ctx, snapshot, prompt, speak).await?;
+        if stt_ms > 0 {
+            outcome.timings.stt_ms = stt_ms;
+        }
+        return Ok(outcome);
+    }
+
+    tracing::info!(
+        "ход диалога: агент «{}» ({}, {:?})",
+        target_agent.display_name(),
+        target_agent.id(),
+        target_agent.kind()
+    );
+    let agent_ctx = make_agent_ctx(ctx, agents, executor, target_agent.id(), speak);
+    let resp = target_agent.send_text(&agent_ctx, &prompt).await?;
+    finish_external_response(ctx, turn_start, stt_ms, speak, resp).await
+}
+
+fn make_agent_ctx(
+    ctx: &TurnContext,
+    agents: &AgentManager,
+    executor: &AuthorizedToolExecutor,
+    agent_id: &str,
+    speak: bool,
+) -> AgentTurnContext {
+    AgentTurnContext {
+        executor: executor.clone(),
+        caller: CallerIdentity::Agent(agent_id.to_owned()),
+        cancelled: ctx.cancelled.clone(),
+        notifications: agents.notifications_sender(),
+        speak,
+    }
+}
+
+async fn finish_external_response(
+    ctx: &TurnContext,
+    turn_start: Instant,
+    stt_ms: u64,
+    speak: bool,
+    resp: petrovich_agents::AgentResponse,
+) -> anyhow::Result<TurnOutcome> {
+    let mut timings = TurnTimings {
+        stt_ms,
+        ..TurnTimings::default()
+    };
+    if speak {
+        if let Some(audio) = resp.audio {
+            timings.total_to_voice_ms = Some(turn_start.elapsed().as_millis() as u64);
+            play_pcm_audio(ctx, audio.pcm, audio.sample_rate).await?;
+        } else if !resp.text.trim().is_empty() {
+            let tts_start = Instant::now();
+            speak_text(ctx, &resp.text).await?;
+            timings.tts_ttfa_ms = Some(tts_start.elapsed().as_millis() as u64);
+            timings.total_to_voice_ms = Some(turn_start.elapsed().as_millis() as u64);
+        }
+    }
+    Ok(TurnOutcome {
+        // Внешние агенты хранят собственную историю в AgentManager/адаптере,
+        // чтобы не смешивать контекст со встроенным Петровичем.
+        messages: Vec::new(),
+        spoken: resp.text,
+        control: resp.control,
+        no_request: None,
+        keep_listening: resp.keep_listening,
+        timings,
+    })
 }

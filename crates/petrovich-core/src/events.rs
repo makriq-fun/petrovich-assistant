@@ -129,6 +129,8 @@ pub enum UiEvent {
     PlaybackStopped,
     /// Аппаратный мут микрофонов.
     Muted(bool),
+    /// Цвет активного агента для подсветки кольца LED (None — стандартная палитра Петровича).
+    AgentColor(Option<[u8; 3]>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

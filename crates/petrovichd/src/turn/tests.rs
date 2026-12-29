@@ -409,6 +409,7 @@ pub(crate) mod integration_tests {
             tts: Arc::new(FakeTts),
             tts_cache: crate::tts_cache::TtsCache::default(),
             tools,
+            executor: None,
             playback: PlaybackHandle::detached(),
             speech_started: None,
             max_tool_rounds: 2,

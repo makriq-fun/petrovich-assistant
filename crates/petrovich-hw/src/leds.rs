@@ -134,6 +134,49 @@ fn color(r: f32, g: f32, b: f32) -> [u8; 3] {
     ]
 }
 
+/// Базовые цвета состояния с учётом цвета активного агента (`agent_rgb`).
+/// Когда `agent_rgb` равен `None`, используется классическая палитра Петровича.
+pub fn state_colors_for_agent(
+    state: VoiceState,
+    t: f32,
+    agent_rgb: Option<[u8; 3]>,
+) -> Vec<[u8; 3]> {
+    let Some([r, g, b]) = agent_rgb else {
+        return state_colors(state, t);
+    };
+    let (rf, gf, bf) = (
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    );
+    let mut out = vec![[0u8; 3]; PIXELS];
+    match state {
+        VoiceState::Idle => {}
+        VoiceState::Listening => {
+            let level = 0.25 + 0.75 * smoothstep(pulse(t, 2.4));
+            out.fill(color(rf * level, gf * level, bf * level));
+        }
+        VoiceState::Thinking => {
+            let pos = (t / 1.35 * PIXELS as f32).rem_euclid(PIXELS as f32);
+            for (i, p) in out.iter_mut().enumerate() {
+                let d = (i as f32 - pos).rem_euclid(PIXELS as f32);
+                let d = d.min(PIXELS as f32 - d);
+                let level = (1.0 - d / 2.2).max(0.0).powf(1.6) * 0.92 + 0.08;
+                *p = color(rf * level, gf * level, bf * level);
+            }
+        }
+        VoiceState::Speaking => {
+            let level = 0.35 + 0.65 * pulse(t, 1.1);
+            out.fill(color(rf * level, gf * level, bf * level));
+        }
+        VoiceState::Error => {
+            let level = 0.45 + 0.55 * pulse(t, 0.7);
+            out.fill(color(0.85 * level, 0.03 * level, 0.03 * level));
+        }
+    }
+    out
+}
+
 /// Базовые цвета состояния. `t` — секунды с начала анимации.
 pub fn state_colors(state: VoiceState, t: f32) -> Vec<[u8; 3]> {
     let mut out = vec![[0u8; 3]; PIXELS];

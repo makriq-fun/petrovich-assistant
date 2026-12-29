@@ -149,6 +149,7 @@ async fn run_ui(
     }
 
     let mut state = VoiceState::Idle;
+    let mut agent_color: Option<[u8; 3]> = None;
     let mut muted = false;
     let mut volume_percent = 0;
     let mut volume_until = tokio::time::Instant::now();
@@ -254,6 +255,7 @@ async fn run_ui(
                     Some(UiEvent::PlaybackStopped) => playback = None,
                     Some(UiEvent::Night(active)) => night = active,
                     Some(UiEvent::Muted(m)) => muted = m,
+                    Some(UiEvent::AgentColor(color)) => agent_color = color,
                 }
                 continue;
             }
@@ -302,7 +304,7 @@ async fn run_ui(
         } else if muted {
             leds::mute_colors(t)
         } else if state != VoiceState::Idle {
-            leds::state_colors(state, state_t)
+            leds::state_colors_for_agent(state, state_t, agent_color)
         } else if now < volume_until {
             leds::volume_colors(volume_percent)
         } else if let Some((temp, at)) = weather {

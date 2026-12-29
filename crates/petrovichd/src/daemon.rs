@@ -18,6 +18,7 @@ mod check;
 mod control;
 mod dialog;
 mod input;
+mod mcp_bridge;
 mod settings;
 mod state;
 #[cfg(test)]
@@ -31,13 +32,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use petrovich_agents::AgentManager;
 use petrovich_audio::frontend::PlaybackHandle;
 use petrovich_audio::LocalChime;
+use petrovich_control::AuthorizedToolExecutor;
 use petrovich_core::config::{Config, DialogConfig, LoadedConfig};
 use petrovich_core::events::{UiAlert, UiEvent};
 use petrovich_core::history::ConversationHistory;
 use petrovich_core::memory::SharedMemory;
 use petrovich_core::ports::MusicControl;
+use petrovich_mcp::McpClientManager;
 use petrovich_tools::timers::{AlarmFired, TimerFired};
 use petrovich_tools::AlarmManager;
 use tokio::signal::unix::{signal, SignalKind};
@@ -150,6 +154,14 @@ struct App {
     wake_levels: LevelWindow,
     /// Порог из конфигурации и настроек, без надбавок `wake_guard`.
     wake_base_threshold: f32,
+    /// Менеджер подключаемых агентов Петровича 2.0 (активный + фоновые).
+    agents: AgentManager,
+    /// Единый авторизованный реестр инструментов (встроенные + плагины + MCP).
+    executor: AuthorizedToolExecutor,
+    /// Подключённые внешние MCP-серверы.
+    mcp_clients: McpClientManager,
+    /// Состояние встроенного MCP-сервера.
+    mcp_server_addr: Option<String>,
 }
 
 async fn sleep_opt(at: Option<tokio::time::Instant>) {
@@ -221,6 +233,14 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             }
             Some(text) = rt.schedule_notices.recv(), if app.mode == Mode::Idle && app.announcement.is_none() => {
                 app.announce(text, None, AfterAnnouncement::Idle);
+            }
+            Some(notif) = rt.agent_notifications.recv(), if app.mode == Mode::Idle && app.announcement.is_none() => {
+                let spoken = if notif.agent_id == "petrovich" {
+                    notif.text
+                } else {
+                    format!("{}: {}", notif.agent_name, notif.text)
+                };
+                app.announce(spoken, None, AfterAnnouncement::Idle);
             }
             Some(fired) = rt.announce_rx.recv() => {
                 app.pending_alerts.push_back(Alert::Timer(fired));

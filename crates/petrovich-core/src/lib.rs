@@ -3,6 +3,7 @@
 //! Крейт намеренно не знает ни про ALSA, ни про HTTP: его можно тестировать
 //! на хосте и переиспользовать в установщике и диагностике.
 
+pub mod agents_config;
 pub mod chat;
 pub mod config;
 pub mod errors;
