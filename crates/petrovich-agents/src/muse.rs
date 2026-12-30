@@ -10,6 +10,7 @@
 //! - помощник первичного сопряжения (SDK-токен / BLE BlueZ GATT проверка).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,9 +20,11 @@ use petrovich_core::config::{AgentConfig, AgentType};
 use petrovich_core::Secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use url::Url;
 
+use crate::muse_ble::{is_sdk_token, MuseIdentity, PairingSession, ProvisionCredentials, SERVICE_UUID};
+use crate::muse_bluez::{run_ble_pairing_server, BlePairingHandle, BlePairingOutcome};
 use crate::types::{
     build_http_client, Agent, AgentCapabilities, AgentConnectionState, AgentMessage, AgentResponse,
     AgentRuntimeStatus, AgentTurnContext,
@@ -69,6 +72,12 @@ struct MusePersistedState {
     device_token: Option<String>,
     refresh_token: Option<String>,
     muse_name: Option<String>,
+    username: Option<String>,
+    node_id: Option<String>,
+    identity_mac: Option<String>,
+    api_url_v2: Option<String>,
+    noise_host: Option<String>,
+    preferred_vm_id: Option<String>,
     vm: Option<MuseVmLease>,
 }
 
@@ -76,9 +85,13 @@ pub struct MuseGadgetAgent {
     id: String,
     cfg: AgentConfig,
     api_base: String,
+    sdk_token: Option<String>,
+    identity: MuseIdentity,
     http: reqwest::Client,
     state_path: Option<PathBuf>,
-    state: RwLock<MusePersistedState>,
+    state: Arc<RwLock<MusePersistedState>>,
+    ble_handle: Arc<RwLock<Option<BlePairingHandle>>>,
+    ble_last_error: Arc<RwLock<Option<String>>>,
     history: RwLock<Vec<AgentMessage>>,
 }
 
@@ -105,32 +118,214 @@ impl MuseGadgetAgent {
             .and_then(|s| serde_json::from_str::<MusePersistedState>(&s).ok())
             .unwrap_or_default();
 
-        // Секрет из secrets.env инициализирует токен, если файл состояния ещё пуст.
-        if persisted.device_token.is_none() {
-            for env_name in [cfg.session_token_env.trim(), cfg.api_key_env.trim()] {
-                if env_name.is_empty() {
-                    continue;
-                }
-                if let Some(tok) = secrets
-                    .get(env_name)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+        // Отделяем SDK-токен (mgst_...) для BLE-сопряжения от рабочего device_token.
+        let mut sdk_token = None;
+        for env_name in [cfg.session_token_env.trim(), cfg.api_key_env.trim()] {
+            if env_name.is_empty() {
+                continue;
+            }
+            if let Some(tok) = secrets
+                .get(env_name)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if is_sdk_token(tok) {
+                    if sdk_token.is_none() {
+                        sdk_token = Some(tok.to_owned());
+                    }
+                } else if persisted.device_token.is_none() {
                     persisted.device_token = Some(tok.to_owned());
-                    break;
                 }
             }
         }
+
+        let identity = match persisted
+            .identity_mac
+            .as_deref()
+            .filter(|m| MuseIdentity::is_valid_mac(m))
+        {
+            Some(mac) => MuseIdentity {
+                mac: mac.to_owned(),
+            },
+            None => {
+                let gen = MuseIdentity::generate();
+                persisted.identity_mac = Some(gen.mac.clone());
+                if let Some(path) = &state_path {
+                    let _ = petrovich_core::jsonfile::write_atomic(path, &persisted);
+                }
+                gen
+            }
+        };
 
         Ok(Self {
             id,
             cfg,
             api_base,
+            sdk_token,
+            identity,
             http,
             state_path,
-            state: RwLock::new(persisted),
+            state: Arc::new(RwLock::new(persisted)),
+            ble_handle: Arc::new(RwLock::new(None)),
+            ble_last_error: Arc::new(RwLock::new(None)),
             history: RwLock::new(Vec::new()),
         })
+    }
+
+    async fn effective_api_base(&self) -> String {
+        let st = self.state.read().await;
+        st.api_url_v2
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(|s| s.trim_end_matches('/').to_owned())
+            .unwrap_or_else(|| self.api_base.clone())
+    }
+
+    /// Запускает окно BLE-сопряжения (BlueZ GATT + LE-реклама) в фоне.
+    ///
+    /// Если устройство уже сопряжено или окно уже открыто, ничего заново не запускает.
+    pub async fn start_ble_pairing(&self, timeout: Duration) -> Result<Value> {
+        if self.state.read().await.device_token.is_some() {
+            return Ok(json!({
+                "status": "already_paired",
+                "ble_name": self.identity.ble_name(),
+                "node_id": self.identity.setup_node_id(),
+            }));
+        }
+        {
+            let guard = self.ble_handle.read().await;
+            if let Some(h) = guard.as_ref() {
+                return Ok(json!({
+                    "status": "active",
+                    "ble_name": h.ble_name(),
+                    "node_id": h.node_id(),
+                    "service_uuid": SERVICE_UUID,
+                }));
+            }
+        }
+        if !std::path::Path::new("/sys/class/bluetooth/hci0").exists() {
+            bail!("Bluetooth-адаптер (hci0) не найден");
+        }
+
+        let ble_name = self.identity.ble_name();
+        let node_id = self.identity.setup_node_id();
+        let stop = Arc::new(Notify::new());
+        let handle = BlePairingHandle::new(ble_name.clone(), node_id.clone(), stop.clone());
+        *self.ble_handle.write().await = Some(handle);
+        *self.ble_last_error.write().await = None;
+
+        let pairing = PairingSession::new(
+            &self.identity,
+            env!("CARGO_PKG_VERSION"),
+            self.sdk_token.clone(),
+        );
+        let http = self.http.clone();
+        let fallback_api = self.api_base.clone();
+        let state = self.state.clone();
+        let state_path = self.state_path.clone();
+        let node_id_saved = node_id.clone();
+
+        let on_provision: crate::muse_bluez::ProvisionCallback =
+            Arc::new(move |creds: ProvisionCredentials| {
+                let http = http.clone();
+                let fallback_api = fallback_api.clone();
+                let state = state.clone();
+                let state_path = state_path.clone();
+                let node_id_saved = node_id_saved.clone();
+                Box::pin(async move {
+                    let api_root = if creds.api_url_v2.starts_with("https://") {
+                        creds.api_url_v2.trim_end_matches('/').to_owned()
+                    } else {
+                        fallback_api
+                    };
+                    let url = format!("{api_root}{MUSE_FETCH_VMS_PATH}");
+                    let resp = http
+                        .get(&url)
+                        .bearer_auth(&creds.access_token)
+                        .timeout(Duration::from_secs(15))
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            tracing::warn!("Muse BLE verify /fetch_vms: {e:#}");
+                            "auth_failed"
+                        })?;
+                    if !resp.status().is_success() {
+                        tracing::warn!("Muse BLE verify /fetch_vms: HTTP {}", resp.status());
+                        return Err("auth_failed");
+                    }
+                    let body: Value = resp.json().await.map_err(|_| "auth_failed")?;
+                    let lease = parse_vm_lease(&body, &api_root).ok();
+
+                    let snapshot = {
+                        let mut st = state.write().await;
+                        st.device_token = Some(creds.access_token);
+                        st.refresh_token = Some(creds.refresh_token);
+                        st.username = if creds.username.is_empty() {
+                            None
+                        } else {
+                            Some(creds.username)
+                        };
+                        st.node_id = Some(node_id_saved);
+                        st.api_url_v2 = if creds.api_url_v2.is_empty() {
+                            None
+                        } else {
+                            Some(creds.api_url_v2)
+                        };
+                        st.noise_host = if creds.noise_host.is_empty() {
+                            None
+                        } else {
+                            Some(creds.noise_host)
+                        };
+                        st.preferred_vm_id = if creds.preferred_vm_id.is_empty() {
+                            None
+                        } else {
+                            Some(creds.preferred_vm_id)
+                        };
+                        st.vm = lease;
+                        st.clone()
+                    };
+                    if let Some(path) = &state_path {
+                        petrovich_core::jsonfile::write_atomic(path, &snapshot).map_err(|e| {
+                            tracing::warn!("Muse BLE save state {}: {e:#}", path.display());
+                            "error_storage"
+                        })?;
+                    }
+                    Ok(())
+                })
+            });
+
+        let ble_handle_slot = self.ble_handle.clone();
+        let ble_err_slot = self.ble_last_error.clone();
+        let ble_name_task = ble_name.clone();
+        tokio::spawn(async move {
+            match run_ble_pairing_server(ble_name_task, pairing, timeout, on_provision, stop).await
+            {
+                Ok(BlePairingOutcome::Paired) => {
+                    tracing::info!("Muse BLE: устройство успешно сопряжено");
+                }
+                Ok(BlePairingOutcome::WindowClosed) => {
+                    tracing::info!("Muse BLE: окно сопряжения закрыто по таймауту");
+                }
+                Ok(BlePairingOutcome::Cancelled) => {
+                    tracing::info!("Muse BLE: сопряжение отменено");
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    tracing::warn!("Muse BLE ошибка: {msg}");
+                    *ble_err_slot.write().await = Some(msg);
+                }
+            }
+            *ble_handle_slot.write().await = None;
+        });
+
+        Ok(json!({
+            "status": "started",
+            "ble_name": ble_name,
+            "node_id": node_id,
+            "service_uuid": SERVICE_UUID,
+            "timeout_s": timeout.as_secs(),
+        }))
     }
 
     async fn save_state(&self) {
@@ -220,8 +415,9 @@ impl MuseGadgetAgent {
 
     /// Обнаружение VM Муси (`GET /fetch_vms`), при необходимости пробуждение (`POST /vm/wake`).
     pub async fn fetch_or_wake_vm(&self) -> Result<MuseVmLease> {
+        let api_base = self.effective_api_base().await;
         let token = self.device_token().await?;
-        let url = format!("{}{MUSE_FETCH_VMS_PATH}", self.api_base);
+        let url = format!("{api_base}{MUSE_FETCH_VMS_PATH}");
         let resp = self
             .http
             .get(&url)
@@ -238,11 +434,11 @@ impl MuseGadgetAgent {
             bail!("Muse /fetch_vms: HTTP {}", resp.status().as_u16());
         }
         let body: Value = resp.json().await.context("разбор ответа /fetch_vms")?;
-        let mut lease = parse_vm_lease(&body, &self.api_base)?;
+        let mut lease = parse_vm_lease(&body, &api_base)?;
         if lease.status.eq_ignore_ascii_case("sleeping")
             || lease.status.eq_ignore_ascii_case("stopped")
         {
-            let wake_url = format!("{}{MUSE_WAKE_VM_PATH}", self.api_base);
+            let wake_url = format!("{api_base}{MUSE_WAKE_VM_PATH}");
             let _ = self
                 .http
                 .post(&wake_url)
@@ -503,6 +699,7 @@ impl Agent for MuseGadgetAgent {
 
     async fn status(&self) -> AgentRuntimeStatus {
         let st = self.state.read().await;
+        let ble_active = self.ble_handle.read().await.is_some();
         let state = if st.device_token.is_none() {
             AgentConnectionState::PairingRequired
         } else if st.vm.is_some() {
@@ -511,9 +708,23 @@ impl Agent for MuseGadgetAgent {
             AgentConnectionState::Ready
         };
         let detail = if st.device_token.is_none() {
-            Some("требуется SDK-токен или сопряжение через приложение Muse".into())
+            if ble_active {
+                Some(format!(
+                    "идёт BLE-сопряжение: выберите {} в приложении Muse",
+                    self.identity.ble_name()
+                ))
+            } else if self.sdk_token.is_some() {
+                Some(format!(
+                    "SDK-токен задан; запустите сопряжение: petrovichctl agents pair {}",
+                    self.id
+                ))
+            } else {
+                Some("требуется SDK-токен или BLE-сопряжение через приложение Muse".into())
+            }
         } else if let Some(name) = &st.muse_name {
             Some(format!("Muse Gadget SDK ({name})"))
+        } else if let Some(user) = &st.username {
+            Some(format!("Muse Gadget SDK (@{user})"))
         } else {
             Some(format!(
                 "Muse Gadget SDK (device_id={})",
@@ -562,21 +773,41 @@ impl Agent for MuseGadgetAgent {
 
     async fn pair_info(&self) -> Result<Value> {
         let ble_present = std::path::Path::new("/sys/class/bluetooth/hci0").exists();
-        let st = self.state.read().await;
+        let paired = self.state.read().await.device_token.is_some();
+        let mut ble_session = Value::Null;
+        if !paired && ble_present && self.cfg.ble_pairing {
+            match self.start_ble_pairing(Duration::from_secs(600)).await {
+                Ok(info) => ble_session = info,
+                Err(e) => {
+                    *self.ble_last_error.write().await = Some(format!("{e:#}"));
+                }
+            }
+        }
+        let ble_active = self.ble_handle.read().await.is_some();
+        let ble_last_error = self.ble_last_error.read().await.clone();
+        let ble_name = self.identity.ble_name();
         Ok(json!({
             "agent": self.id,
             "kind": "muse_gadget",
-            "paired": st.device_token.is_some(),
+            "paired": paired,
+            "sdk_token_configured": self.sdk_token.is_some(),
             "device_id": self.cfg.device_id,
             "model_id": self.cfg.device_model_id,
-            "api_base": self.api_base,
+            "node_id": self.identity.setup_node_id(),
+            "ble_name": ble_name,
+            "service_uuid": SERVICE_UUID,
+            "api_base": self.effective_api_base().await,
             "ble_adapter_present": ble_present,
             "ble_pairing_enabled": self.cfg.ble_pairing,
+            "ble_pairing_active": ble_active,
+            "ble_session": ble_session,
+            "ble_last_error": ble_last_error,
             "steps": [
-                "1. Получите SDK-токен устройства в аккаунте Meta Muse.",
-                "2. Запишите токен в secrets.env (переменная из session_token_env).",
-                "3. При использовании BLE-сопряжения включите ble_pairing = true и добавьте устройство в приложении Muse на телефоне.",
-                "4. Выберите Мусю активным агентом через панель или petrovichctl agents use muse."
+                "1. Включите в приложении Muse: Settings -> Devices -> Allow community devices.",
+                "2. Запишите SDK-токен (mgst_...) в secrets.env (переменная из session_token_env).",
+                "3. Включите ble_pairing = true в [agents.muse] и выполните: petrovichctl agents pair muse.",
+                format!("4. В приложении Muse на телефоне выберите устройство {ble_name} — токены сохранятся автоматически."),
+                "5. Выберите Мусю активным агентом через панель или petrovichctl agents use muse."
             ]
         }))
     }
@@ -735,5 +966,26 @@ mod tests {
         };
         let resp = muse.send_text(&ctx, "Подбери путешествие").await.unwrap();
         assert!(resp.text.contains("три варианта"), "{}", resp.text);
+    }
+
+    #[tokio::test]
+    async fn sdk_token_does_not_become_device_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AgentConfig {
+            kind: AgentType::MuseGadget,
+            name: "Муся".into(),
+            session_token_env: "MUSE_DEVICE_TOKEN".into(),
+            ..AgentConfig::default()
+        };
+        let secrets = Secrets::from_map(BTreeMap::from([(
+            "MUSE_DEVICE_TOKEN".into(),
+            "mgst_example_sdk_token".into(),
+        )]));
+        let muse = MuseGadgetAgent::new("muse", cfg, "", &secrets, Some(dir.path().to_path_buf()))
+            .unwrap();
+        let st = muse.status().await;
+        assert_eq!(st.state, AgentConnectionState::PairingRequired);
+        assert!(muse.sdk_token.as_deref() == Some("mgst_example_sdk_token"));
+        assert!(muse.device_token().await.is_err());
     }
 }

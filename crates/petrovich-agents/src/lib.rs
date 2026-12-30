@@ -16,6 +16,8 @@ pub mod gemini_live;
 pub mod hermes;
 pub mod manager;
 pub mod muse;
+pub mod muse_ble;
+pub mod muse_bluez;
 pub mod openai_live;
 pub mod openclaw;
 pub mod types;

@@ -591,6 +591,12 @@ impl ToolContext {
         if plugins.contains(name) {
             return plugins.run(name, args).await.map(ToolResult::text);
         }
+        if !Self::BUILTINS.contains(&name) {
+            if name.starts_with("station_") {
+                bail!("инструмент '{name}' доступен только через MCP-сервер (нет в реестре инструментов)");
+            }
+            bail!("неизвестный инструмент '{name}'");
+        }
         if !self.enabled(name) {
             bail!("инструмент {name} запрещён конфигурацией");
         }
