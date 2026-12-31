@@ -10,9 +10,7 @@ use petrovich_core::chat::ToolDefinition;
 use petrovich_core::config::ToolsConfig;
 use petrovich_core::events::{Emotion, UiEvent};
 use petrovich_core::memory::SharedMemory;
-use petrovich_core::ports::{
-    Chime, ChimeSound, MusicControl, RoutineControl, VolumeControl, YouTubeControl,
-};
+use petrovich_core::ports::{MusicControl, RoutineControl, VolumeControl, YouTubeControl};
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -64,13 +62,11 @@ pub struct ToolContext {
     bluetooth: Bluetooth,
     smart_home: Option<Arc<SmartHome>>,
     memory: Option<SharedMemory>,
-    chime: Arc<dyn Chime>,
     ui: mpsc::UnboundedSender<UiEvent>,
     cfg: ToolsConfig,
     turn_plugins: Option<Arc<Plugins>>,
     plugins: tokio::sync::watch::Sender<Arc<Plugins>>,
     volume_step: i32,
-    volume_chimes: bool,
 }
 
 impl ToolContext {
@@ -81,7 +77,6 @@ impl ToolContext {
         timers: TimerManager,
         alarms: AlarmManager,
         web: Web,
-        chime: Arc<dyn Chime>,
         ui: mpsc::UnboundedSender<UiEvent>,
         cfg: ToolsConfig,
         volume_step: i32,
@@ -101,11 +96,9 @@ impl ToolContext {
             bluetooth: Bluetooth::default(),
             smart_home: None,
             memory: None,
-            chime,
             ui,
             cfg,
             volume_step: volume_step.clamp(1, 50),
-            volume_chimes: true,
         }
     }
 
@@ -211,16 +204,6 @@ impl ToolContext {
                 let _ = music.pause();
             }
         }
-    }
-
-    pub fn with_volume_chimes(mut self, enabled: bool) -> Self {
-        self.volume_chimes = enabled;
-        self
-    }
-
-    pub fn with_chime(mut self, chime: Arc<dyn Chime>) -> Self {
-        self.chime = chime;
-        self
     }
 
     fn plugin_set(&self) -> Arc<Plugins> {
@@ -458,7 +441,7 @@ impl ToolContext {
             ),
             "emotion" => ToolDefinition::new(
                 "emotion",
-                "Показать эмоцию на часах и кольце коротким звуком.",
+                "Кратко подсветить кольцо цветом эмоции без звука.",
                 obj(
                     json!({"name":{"type":"string","enum":["happy","sad","surprised","angry","calm","greeting","neutral"]}}),
                     json!(["name"]),
@@ -590,6 +573,12 @@ impl ToolContext {
         let plugins = self.plugin_set();
         if plugins.contains(name) {
             return plugins.run(name, args).await.map(ToolResult::text);
+        }
+        if !Self::BUILTINS.contains(&name) {
+            if name.starts_with("station_") {
+                bail!("инструмент '{name}' доступен только через MCP-сервер (нет в реестре инструментов)");
+            }
+            bail!("неизвестный инструмент '{name}'");
         }
         if !self.enabled(name) {
             bail!("инструмент {name} запрещён конфигурацией");
@@ -971,7 +960,6 @@ impl ToolContext {
                     })?;
                 let emotion = Emotion::parse(name)
                     .ok_or_else(|| anyhow::anyhow!("emotion: неизвестная эмоция {name}"))?;
-                self.chime.play(ChimeSound::Emotion(emotion))?;
                 let _ = self.ui.send(UiEvent::Emotion(emotion));
                 Ok(ToolResult::text(format!(
                     "Эмоция «{}» показана.",
@@ -981,11 +969,6 @@ impl ToolContext {
             "volume" => {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
                 let mut clamp_note = String::new();
-                let before = if action == "get" {
-                    None
-                } else {
-                    Some(self.volume.get()?.percent)
-                };
                 let status = match action {
                     "set" => {
                         let v = args
@@ -1003,16 +986,8 @@ impl ToolContext {
                     "get" => self.volume.get()?,
                     _ => bail!("volume: неизвестное действие {action}"),
                 };
-                if let Some(before) = before {
+                if action != "get" {
                     let _ = self.ui.send(UiEvent::Volume(status.percent));
-                    if self.volume_chimes && status.percent != before {
-                        let sound = if status.percent > before {
-                            ChimeSound::VolumeUp
-                        } else {
-                            ChimeSound::VolumeDown
-                        };
-                        let _ = self.chime.play(sound);
-                    }
                 }
                 Ok(ToolResult::text(format!(
                     "Громкость {}%{}.{clamp_note}",
@@ -1615,13 +1590,6 @@ mod tests {
         }
     }
 
-    struct FakeChime;
-    impl Chime for FakeChime {
-        fn play(&self, _sound: ChimeSound) -> petrovich_core::Result<()> {
-            Ok(())
-        }
-    }
-
     struct FakeYouTube;
     #[async_trait::async_trait]
     impl YouTubeControl for FakeYouTube {
@@ -1668,7 +1636,6 @@ mod tests {
             TimerManager::new(ui.clone(), ann),
             AlarmManager::new(ui.clone(), alarm_ann),
             Web::new(5000, 100_000, true).unwrap(),
-            Arc::new(FakeChime),
             ui,
             cfg,
             5,

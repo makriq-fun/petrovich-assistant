@@ -134,42 +134,45 @@ fn color(r: f32, g: f32, b: f32) -> [u8; 3] {
     ]
 }
 
-/// Базовые цвета состояния. `t` — секунды с начала анимации.
-pub fn state_colors(state: VoiceState, t: f32) -> Vec<[u8; 3]> {
-    let mut out = vec![[0u8; 3]; PIXELS];
-    match state {
-        VoiceState::Idle => {}
-        VoiceState::Listening => {
-            // Медленное «дыхание» синью: 2,4 с на цикл.
-            let level = 0.22 + 0.78 * smoothstep(pulse(t, 2.4));
-            out.fill(color(0.0, 0.18, level));
-        }
-        VoiceState::Thinking => {
-            // Бегущая точка с мягким хвостом; позиция непрерывна.
-            let pos = (t / 1.35 * PIXELS as f32).rem_euclid(PIXELS as f32);
-            for (i, p) in out.iter_mut().enumerate() {
-                let d = (i as f32 - pos).rem_euclid(PIXELS as f32);
-                let d = d.min(PIXELS as f32 - d);
-                let level = (1.0 - d / 2.2).max(0.0).powf(1.6);
-                *p = color(0.0, 0.55 * level + 0.04, 0.75 * level + 0.05);
+/// Слушание — спокойное полное кольцо, ожидание — одна движущаяся
+/// точка, ответ — две встречные дуги. Цвет агента сохраняется.
+pub fn state_colors_for_agent(
+    state: VoiceState,
+    t: f32,
+    agent_rgb: Option<[u8; 3]>,
+) -> [[u8; 3]; PIXELS] {
+    let tint = agent_rgb.unwrap_or([50, 158, 255]);
+    std::array::from_fn(|i| {
+        let phase = i as f32 / PIXELS as f32;
+        let level = match state {
+            VoiceState::Idle => return [0; 3],
+            VoiceState::Listening => 0.52 + 0.30 * smoothstep(1.0 - pulse(t, 3.2)),
+            VoiceState::Thinking => {
+                let v = (phase - t / 1.65).rem_euclid(1.0);
+                0.06 + 0.87 * smoothstep(1.0 - v.min(1.0 - v) * 3.0)
             }
-        }
-        VoiceState::Speaking => {
-            // Пульс в такт речи; период заметно быстрее «дыхания».
-            let level = 0.35 + 0.65 * pulse(t, 1.1);
-            out.fill(color(0.0, 0.72 * level, 0.30 * level));
-        }
-        VoiceState::Error => {
-            let level = 0.45 + 0.55 * pulse(t, 0.7);
-            out.fill(color(0.85 * level, 0.03 * level, 0.03 * level));
-        }
-    }
-    out
+            VoiceState::Speaking => {
+                let wave = (std::f32::consts::TAU * (phase * 2.0 - t / 1.24)).cos();
+                0.18 + 0.8 * smoothstep(0.5 + 0.5 * wave)
+            }
+            VoiceState::Error => return [217, 24, 12],
+        };
+        tint.map(|v| (v as f32 * level).round() as u8)
+    })
+}
+
+pub fn state_colors(state: VoiceState, t: f32) -> [[u8; 3]; PIXELS] {
+    state_colors_for_agent(state, t, None)
+}
+
+/// Общая фаза для цифр и кольца, без полного гашения.
+pub fn alert_intensity(t: f32) -> f32 {
+    1.0 - 0.60 * smoothstep(pulse(t, 1.5))
 }
 
 /// Кратковременное событие поверх состояния. `t` — секунды с начала.
-pub fn notice_colors(notice: UiNotice, t: f32) -> Vec<[u8; 3]> {
-    let mut out = vec![[0u8; 3]; PIXELS];
+pub fn notice_colors(notice: UiNotice, t: f32) -> [[u8; 3]; PIXELS] {
+    let mut out = [[0u8; 3]; PIXELS];
     match notice {
         UiNotice::Listening => {
             let level = (-t / 0.45).exp();
@@ -199,15 +202,15 @@ pub fn notice_colors(notice: UiNotice, t: f32) -> Vec<[u8; 3]> {
             }
         }
         UiNotice::Error => {
-            let level = 0.55 + 0.45 * pulse(t, 0.45);
+            let level = 0.95 * (1.0 - smoothstep(t / 1.8));
             out.fill(color(0.95 * level, 0.02 * level, 0.02 * level));
         }
         UiNotice::Timer => {
-            let level = 0.45 + 0.55 * pulse(t, 0.55);
+            let level = alert_intensity(t);
             out.fill(color(1.0 * level, 0.82 * level, 0.55 * level));
         }
         UiNotice::Alarm => {
-            let level = 0.55 + 0.45 * pulse(t, 0.42);
+            let level = alert_intensity(t);
             out.fill(color(1.0 * level, 0.30 * level, 0.02 * level));
         }
         UiNotice::Emotion(e) => return emotion_colors(e, t),
@@ -216,8 +219,8 @@ pub fn notice_colors(notice: UiNotice, t: f32) -> Vec<[u8; 3]> {
 }
 
 /// Цветовая «мимика» кольца для эмоций.
-pub fn emotion_colors(emotion: Emotion, t: f32) -> Vec<[u8; 3]> {
-    let mut out = vec![[0u8; 3]; PIXELS];
+pub fn emotion_colors(emotion: Emotion, t: f32) -> [[u8; 3]; PIXELS] {
+    let mut out = [[0u8; 3]; PIXELS];
     match emotion {
         Emotion::Happy => {
             let level = 0.45 + 0.55 * pulse(t, 0.8);
@@ -256,49 +259,37 @@ pub fn emotion_colors(emotion: Emotion, t: f32) -> Vec<[u8; 3]> {
     out
 }
 
-/// Красная индикация мута поверх состояния.
-pub fn mute_colors(t: f32) -> Vec<[u8; 3]> {
-    let level = 0.55 + 0.45 * pulse(t, 1.6);
-    vec![color(0.55 * level, 0.02 * level, 0.02 * level); PIXELS]
+/// Постоянный красный свет обозначает аппаратное отключение микрофона.
+pub fn mute_colors() -> [[u8; 3]; PIXELS] {
+    [[84, 3, 0]; PIXELS]
 }
 
-/// Показ уровня громкости: заполненная дуга из 6 пикселей.
-pub fn volume_colors(percent: i32) -> Vec<[u8; 3]> {
-    let n = ((percent.clamp(0, 100) as f32 / 100.0) * PIXELS as f32).round() as usize;
-    (0..PIXELS)
-        .map(|i| {
-            if i < n {
-                color(0.0, 0.55, 0.85)
-            } else {
-                [0, 0, 0]
-            }
-        })
-        .collect()
+/// У последнего деления дуги меняется яркость даже при малом шаге.
+pub fn volume_colors(percent: i32) -> [[u8; 3]; PIXELS] {
+    let filled = percent.clamp(0, 100) as f32 * PIXELS as f32 / 100.0;
+    std::array::from_fn(|i| {
+        let level = (filled - i as f32).clamp(0.0, 1.0);
+        color(0.0, 0.55 * level, 0.85 * level)
+    })
 }
 
 /// Погода: тёплые оттенки для положительной температуры, холодные — для
 /// отрицательной. Яркость мягко дышит.
-pub fn weather_colors(temp_c: f32, t: f32) -> Vec<[u8; 3]> {
+pub fn weather_colors(temp_c: f32, t: f32) -> [[u8; 3]; PIXELS] {
     let level = 0.35 + 0.65 * (0.5 + 0.5 * (t * 1.4).sin());
     let warm = (temp_c.clamp(-30.0, 35.0) + 30.0) / 65.0;
     let r = 0.9 * warm + 0.15 * (1.0 - warm);
     let g = 0.55 + 0.15 * warm;
     let b = 0.95 * (1.0 - warm) + 0.2 * warm;
-    vec![color(r * level, g * level, b * level); PIXELS]
+    [color(r * level, g * level, b * level); PIXELS]
 }
 
-/// Воспроизведение: зелёная «эквалайзерная» волна; пауза — ровный тусклый
-/// свет. Кольцо остаётся читаемым, но не отвлекает.
-pub fn playback_colors(playing: bool, t: f32) -> Vec<[u8; 3]> {
-    if !playing {
-        return vec![color(0.0, 0.12, 0.08); PIXELS];
-    }
-    (0..PIXELS)
-        .map(|i| {
-            let level = 0.18 + 0.82 * (0.5 + 0.5 * (t * 5.0 + i as f32 * 0.9).sin());
-            color(0.0, 0.75 * level, 0.35 * level)
-        })
-        .collect()
+/// Короткая волна при старте плеера.
+pub fn playback_colors(t: f32) -> [[u8; 3]; PIXELS] {
+    std::array::from_fn(|i| {
+        let level = 0.25 + 0.55 * pulse(t + i as f32 * 0.32, 2.0);
+        color(0.0, 0.66 * level, 0.38 * level)
+    })
 }
 
 /// Пути для тестов и диагностики.
@@ -376,8 +367,8 @@ mod tests {
         ] {
             assert_eq!(notice_colors(n, 0.3).len(), 6);
         }
-        assert_eq!(volume_colors(0), vec![[0, 0, 0]; 6]);
-        assert_eq!(volume_colors(100), vec![[0, 140, 217]; 6]);
+        assert_eq!(volume_colors(0), [[0, 0, 0]; 6]);
+        assert_eq!(volume_colors(100), [[0, 140, 217]; 6]);
     }
 
     #[test]
@@ -386,6 +377,17 @@ mod tests {
         let b = state_colors(VoiceState::Listening, 1.2)[0][2];
         assert_ne!(a, b);
         assert!(a > 0 && b > 0);
+    }
+
+    #[test]
+    fn listening_and_speaking_have_different_shapes_in_agent_color() {
+        let tint = Some([255, 179, 64]);
+        let listen = state_colors_for_agent(VoiceState::Listening, 0.0, tint);
+        let speak = state_colors_for_agent(VoiceState::Speaking, 0.0, tint);
+        assert!(listen.iter().all(|c| *c == listen[0]));
+        assert_eq!(speak[0], speak[3]);
+        assert_ne!(speak[0], speak[1]);
+        assert_ne!(volume_colors(31), volume_colors(32));
     }
 
     #[test]

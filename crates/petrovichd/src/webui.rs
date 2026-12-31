@@ -90,7 +90,17 @@ async fn serve(listener: TcpListener, token: Option<String>, tx: mpsc::Sender<Co
             }
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
-            tracing::debug!("Web UI: слишком много соединений, закрываю новое");
+            tracing::debug!("Web UI: слишком много соединений, отвечаю 503");
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let _ = write_response(
+                    &mut stream,
+                    503,
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"message":"too_many_connections"}"#,
+                )
+                .await;
+            });
             continue;
         };
         let tx = tx.clone();
@@ -162,6 +172,7 @@ async fn handle_conn(
 
     let mut json_body = false;
     let mut content_length = 0usize;
+    let mut bad_content_length = false;
     let mut auth_header = None::<String>;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -172,15 +183,24 @@ async fn handle_conn(
                     .next()
                     .is_some_and(|s| s.eq_ignore_ascii_case("application/json"));
             } else if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_length = n,
+                    Err(_) => bad_content_length = true,
+                }
             } else if k.eq_ignore_ascii_case("authorization") {
-                if let Some(tok) = v.trim().strip_prefix("Bearer ") {
-                    auth_header = Some(tok.trim().to_owned());
+                if let Some((scheme, tok)) = v.trim().split_once(' ') {
+                    if scheme.eq_ignore_ascii_case("bearer") && !tok.trim().is_empty() {
+                        auth_header = Some(tok.trim().to_owned());
+                    }
                 }
             } else if k.eq_ignore_ascii_case("x-token") {
                 auth_header = Some(v.trim().to_owned());
             }
         }
+    }
+    if bad_content_length {
+        write_response(&mut stream, 400, "text/plain", b"Invalid Content-Length").await?;
+        return Ok(());
     }
     if method == "POST" && !json_body {
         write_response(&mut stream, 400, "text/plain", b"Expected application/json").await?;
@@ -227,6 +247,10 @@ async fn handle_conn(
         ("GET", "/api/history") => Ok(ControlCommand::History),
         ("GET", "/api/routines") => Ok(ControlCommand::Routines),
         ("GET", "/api/settings") => Ok(ControlCommand::Settings),
+        ("GET", "/api/agents") => Ok(ControlCommand::AgentsList),
+        ("GET", "/api/agents/tasks") => Ok(ControlCommand::AgentTasks),
+        ("GET", "/api/mcp/status") => Ok(ControlCommand::McpStatus),
+        ("GET", "/api/tools") => Ok(ControlCommand::ToolsList { caller: None }),
         ("POST", "/api/control") => parse_body::<ControlCommand>(body).and_then(|cmd| {
             if matches!(cmd, ControlCommand::PluginsReload) {
                 Err("управление плагинами доступно только через локальный сокет".into())
@@ -239,13 +263,38 @@ async fn handle_conn(
         ("GET", "/api/timers") => Ok(ControlCommand::Timers),
         ("GET", "/api/logs") => Ok(ControlCommand::Logs { lines: 100 }),
         ("POST", "/api/reload") => Ok(ControlCommand::Reload),
+        ("POST", "/api/mcp/reload") => Ok(ControlCommand::McpReload),
         ("POST", "/api/say") => {
             parse_body::<SayBody>(body).map(|b| ControlCommand::Say { text: b.text })
         }
         ("POST", "/api/ask") => parse_body::<AskBody>(body).map(|b| ControlCommand::Ask {
             text: b.text,
             speak: b.speak,
+            agent: b.agent,
         }),
+        ("POST", "/api/agents/switch") => parse_body::<AgentSwitchBody>(body)
+            .map(|b| ControlCommand::AgentSwitch { agent: b.agent }),
+        ("POST", "/api/agents/task") => {
+            parse_body::<AgentTaskBody>(body).map(|b| ControlCommand::AgentTaskStart {
+                agent: b.agent,
+                task: b.task,
+            })
+        }
+        ("POST", "/api/agents/pair") => parse_body::<AgentSwitchBody>(body)
+            .map(|b| ControlCommand::AgentPair { agent: b.agent }),
+        ("POST", "/api/agents/notify") => {
+            parse_body::<AgentNotifyBody>(body).map(|b| ControlCommand::AgentNotify {
+                agent: b.agent,
+                text: b.text,
+            })
+        }
+        ("POST", "/api/execute") => {
+            parse_body::<ExecuteBody>(body).map(|b| ControlCommand::Execute {
+                tool: b.tool,
+                args: b.args,
+                confirmed: b.confirmed,
+            })
+        }
         ("POST", "/api/memory/add") => {
             parse_body::<MemAddBody>(body).map(|b| ControlCommand::MemoryAdd {
                 text: b.text,
@@ -276,14 +325,7 @@ async fn handle_conn(
     let resp = match command {
         Ok(cmd) => {
             let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(ControlRequest {
-                    command: cmd,
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
+            if tx.send(ControlRequest::web(cmd, reply_tx)).await.is_err() {
                 ControlResponse::err("демон остановлен")
             } else {
                 reply_rx
@@ -314,6 +356,31 @@ struct AskBody {
     text: String,
     #[serde(default)]
     speak: bool,
+    #[serde(default)]
+    agent: Option<String>,
+}
+#[derive(serde::Deserialize)]
+struct AgentSwitchBody {
+    agent: String,
+}
+#[derive(serde::Deserialize)]
+struct AgentTaskBody {
+    agent: String,
+    task: String,
+}
+#[derive(serde::Deserialize)]
+struct AgentNotifyBody {
+    #[serde(default)]
+    agent: Option<String>,
+    text: String,
+}
+#[derive(serde::Deserialize)]
+struct ExecuteBody {
+    tool: String,
+    #[serde(default)]
+    args: serde_json::Value,
+    #[serde(default)]
+    confirmed: bool,
 }
 #[derive(serde::Deserialize)]
 struct MemAddBody {
@@ -351,6 +418,7 @@ async fn write_response(
         401 => "Unauthorized",
         404 => "Not Found",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let header = format!(

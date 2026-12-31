@@ -214,6 +214,18 @@ impl EmbedNet {
     }
 }
 
+#[cfg(armv7_neon)]
+unsafe extern "C" {
+    fn petrovich_accumulate(
+        dst: *mut f32,
+        src: *const f32,
+        weights: *const f32,
+        count: usize,
+        input: usize,
+        output: usize,
+    );
+}
+
 fn apply_conv(c: &Conv, input: &[f32], h: usize, w: usize, out: &mut [f32], act: bool) {
     let oh = h - c.kh + 1;
     let out_len = oh * w * c.co;
@@ -227,6 +239,25 @@ fn apply_conv(c: &Conv, input: &[f32], h: usize, w: usize, out: &mut [f32], act:
             let x0 = pad.saturating_sub(kx);
             let x1 = (w + pad).saturating_sub(kx).min(w);
             for y in 0..oh {
+                #[cfg(armv7_neon)]
+                if x0 < x1 && c.co % 8 == 0 && c.ci > 1 {
+                    let count = x1 - x0;
+                    let src = &input[((y + ky) * w + (x0 + kx - pad)) * c.ci..][..count * c.ci];
+                    let dst = &mut out[(y * w + x0) * c.co..][..count * c.co];
+                    // SAFETY: непересекающиеся срезы проверены выше, wt содержит
+                    // ci * co весов, ширина кратна восьми каналам NEON.
+                    unsafe {
+                        petrovich_accumulate(
+                            dst.as_mut_ptr(),
+                            src.as_ptr(),
+                            wt.as_ptr(),
+                            count,
+                            c.ci,
+                            c.co,
+                        );
+                    }
+                    continue;
+                }
                 for x in x0..x1 {
                     let src = &input[((y + ky) * w + (x + kx - pad)) * c.ci..][..c.ci];
                     let dst = &mut out[(y * w + x) * c.co..][..c.co];

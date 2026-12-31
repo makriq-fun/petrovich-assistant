@@ -18,6 +18,7 @@ mod check;
 mod control;
 mod dialog;
 mod input;
+mod mcp_bridge;
 mod settings;
 mod state;
 #[cfg(test)]
@@ -31,13 +32,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use petrovich_agents::AgentManager;
 use petrovich_audio::frontend::PlaybackHandle;
 use petrovich_audio::LocalChime;
+use petrovich_control::AuthorizedToolExecutor;
 use petrovich_core::config::{Config, DialogConfig, LoadedConfig};
 use petrovich_core::events::{UiAlert, UiEvent};
 use petrovich_core::history::ConversationHistory;
 use petrovich_core::memory::SharedMemory;
 use petrovich_core::ports::MusicControl;
+use petrovich_mcp::McpClientManager;
 use petrovich_tools::timers::{AlarmFired, TimerFired};
 use petrovich_tools::AlarmManager;
 use tokio::signal::unix::{signal, SignalKind};
@@ -108,6 +112,8 @@ struct App {
     alarms: AlarmManager,
     /// Звук до активации: «Петрович, какая погода?» без паузы после имени.
     pre_roll: VecDeque<Vec<i16>>,
+    /// Чистый буфер `VQE_OMNI` (без ×50 усиления) для полнодуплексной Live-сессии.
+    live_pre_roll: VecDeque<Vec<i16>>,
     pre_roll_samples: usize,
     vad_pre_roll_samples: usize,
     listening_samples_before_speech: usize,
@@ -116,7 +122,6 @@ struct App {
     /// Потоковый RNNoise-шумодав + нейросетевой VAD (при VQE используется только как VAD).
     enhancer: Option<petrovich_audio::rnnoise::SpeechEnhancer>,
     use_rnnoise_vad: bool,
-    progress_at: Option<tokio::time::Instant>,
     volume_requests: mpsc::Sender<i32>,
     music: Option<Arc<dyn MusicControl>>,
     chime: Arc<LocalChime>,
@@ -150,6 +155,28 @@ struct App {
     wake_levels: LevelWindow,
     /// Порог из конфигурации и настроек, без надбавок `wake_guard`.
     wake_base_threshold: f32,
+    /// Менеджер подключаемых агентов Петровича 2.0 (активный + фоновые).
+    agents: AgentManager,
+    /// Единый авторизованный реестр инструментов (встроенные + плагины + MCP).
+    executor: AuthorizedToolExecutor,
+    /// Подключённые внешние MCP-серверы.
+    mcp_clients: McpClientManager,
+    /// Состояние встроенного MCP-сервера.
+    mcp_server_addr: Option<String>,
+    /// Активная полнодуплексная Live-сессия (Gemini Live).
+    live: Option<ActiveLive>,
+}
+
+struct ActiveLive {
+    worker: JoinHandle<()>,
+    mic_tx: mpsc::Sender<Vec<i16>>,
+    events_rx: mpsc::UnboundedReceiver<petrovich_agents::LiveEvent>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    speaker_playing: Arc<std::sync::atomic::AtomicBool>,
+    agent_name: String,
+    started_at: Instant,
+    speaking: bool,
+    first_audio_logged: bool,
 }
 
 async fn sleep_opt(at: Option<tokio::time::Instant>) {
@@ -177,13 +204,12 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
 
     write_pid(&rt.pid)?;
     write_heartbeat(&rt.heartbeat);
-    tracing::info!("petrovichd {} готов", petrovich_core::VERSION);
+    tracing::info!("petrovichd {} готов", petrovich_core::BUILD_VERSION);
 
     loop {
         app.start_next_alert();
         app.sync_detector_state();
         let deadline = app.follow_deadline;
-        let progress = app.progress_at;
         let pending_stop = app.pending_listen_stop.map(|p| p.deadline);
 
         tokio::select! {
@@ -200,12 +226,14 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             }
             Some(req) = rt.ipc_rx.recv() => app.on_control(req).await,
             _ = sleep_opt(pending_stop) => app.on_pending_listen_stop(),
-            _ = sleep_opt(progress) => app.on_progress(),
             _ = sleep_opt(deadline) => app.on_listen_timeout(),
             _ = ticker.tick() => {
                 app.tick();
                 if app.ringing_alarm.as_ref().is_some_and(|alarm| !alarm.is_active()) {
                     app.ringing_alarm = None;
+                    if app.announcement.as_ref().is_none_or(|a| a.alert.is_none()) {
+                        let _ = app.ui.send(UiEvent::Alert(None));
+                    }
                 }
             }
             block = rt.analyzed.recv() => match block {
@@ -222,6 +250,14 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             Some(text) = rt.schedule_notices.recv(), if app.mode == Mode::Idle && app.announcement.is_none() => {
                 app.announce(text, None, AfterAnnouncement::Idle);
             }
+            Some(notif) = rt.agent_notifications.recv(), if app.mode == Mode::Idle && app.announcement.is_none() => {
+                let spoken = if notif.agent_id == "petrovich" {
+                    notif.text
+                } else {
+                    format!("{}: {}", notif.agent_name, notif.text)
+                };
+                app.announce(spoken, None, AfterAnnouncement::Idle);
+            }
             Some(fired) = rt.announce_rx.recv() => {
                 app.pending_alerts.push_back(Alert::Timer(fired));
             }
@@ -233,16 +269,21 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                 }
             } => app.on_announcement_finished(result),
             Some(ev) = rt.task_rx.recv() => app.on_turn(ev),
-            Some(generation) = rt.speech_rx.recv() => app.on_speech_started(generation),
-            Some(update) = rt.volume_results.recv() => {
-                let _ = app.ui.send(UiEvent::Volume(update.percent));
-                if update.changed {
-                    app.volume_tick(update.up);
+            Some(ev) = async {
+                match app.live.as_mut() {
+                    Some(live) => live.events_rx.recv().await,
+                    None => std::future::pending().await,
                 }
+            } => app.on_live_event(ev),
+            Some(generation) = rt.speech_rx.recv() => app.on_speech_started(generation),
+            Some(percent) = rt.volume_results.recv() => {
+                let _ = app.ui.send(UiEvent::Volume(percent));
+                app.play_volume_chime(percent);
             }
         }
     }
 
+    app.stop_live_session();
     app.abort_turn();
     app.stop_announcement();
     app.playback.stop();

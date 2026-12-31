@@ -3,6 +3,7 @@
 //! Крейт намеренно не знает ни про ALSA, ни про HTTP: его можно тестировать
 //! на хосте и переиспользовать в установщике и диагностике.
 
+pub mod agents_config;
 pub mod chat;
 pub mod config;
 pub mod errors;
@@ -24,4 +25,8 @@ pub use keys::{ApiKeys, KeyAttempt};
 
 /// Версия демона и протокола конфигурации.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CONFIG_VERSION: u32 = 1;
+/// Короткий SHA коммита сборки (или `"unknown"` без `.git`).
+pub const GIT_SHA: &str = env!("PETROVICH_GIT_SHA");
+/// Полный идентификатор сборки (`<version>+<sha>`).
+pub const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("PETROVICH_GIT_SHA"));
+pub const CONFIG_VERSION: u32 = config::CONFIG_VERSION;

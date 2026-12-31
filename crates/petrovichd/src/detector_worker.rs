@@ -24,6 +24,7 @@ pub enum DetectStage {
     Listening = 1,
     ListeningFollowUp = 2,
     Thinking = 3,
+    Live = 4,
 }
 
 impl DetectStage {
@@ -32,6 +33,7 @@ impl DetectStage {
             1 => Self::Listening,
             2 => Self::ListeningFollowUp,
             3 => Self::Thinking,
+            4 => Self::Live,
             _ => Self::Idle,
         }
     }
@@ -138,6 +140,9 @@ pub fn spawn(
     thread::Builder::new()
         .name("petrovich-detect".into())
         .spawn(move || {
+            // Прогрев во время Live замещает старое слово тишиной. После
+            // заполнения окна сеть можно остановить до следующего Idle.
+            let mut warm_remaining = 0usize;
             let mut seen_reset = control.reset_epoch.load(Ordering::Acquire);
             while let Some(input) = capture.blocking_recv() {
                 let threshold = f32::from_bits(control.threshold.load(Ordering::Acquire));
@@ -156,6 +161,9 @@ pub fn spawn(
                 }
                 let muted = control.muted.load(Ordering::Acquire);
                 let stage = DetectStage::from_u8(control.stage.load(Ordering::Acquire));
+                if stage != DetectStage::Live {
+                    warm_remaining = 40_000; // 2,5 с: мел-окно и 16 эмбеддингов
+                }
                 let announcement = control.announcement.load(Ordering::Acquire);
                 let barge_in = control.barge_in.load(Ordering::Acquire);
                 let speaker_playing = control.speaker_playing.load(Ordering::Acquire);
@@ -168,7 +176,15 @@ pub fn spawn(
 
                 let mut analyzed = Vec::with_capacity(input.frames.len());
                 for frame in input.frames {
-                    if muted {
+                    if !muted && stage == DetectStage::Live && warm_remaining > 0 {
+                        if let Some(w) = wake.as_mut() {
+                            const SILENCE: [i16; 1280] = [0; 1280];
+                            let n = frame.samples.len().min(warm_remaining).min(SILENCE.len());
+                            w.warm(&SILENCE[..n]);
+                            warm_remaining -= n;
+                        }
+                    }
+                    if muted || stage == DetectStage::Live {
                         analyzed.push(AnalyzedFrame {
                             frame,
                             wake_hit: None,
@@ -194,7 +210,7 @@ pub fn spawn(
                     } else {
                         match stage {
                             DetectStage::Idle => !speaker_playing || echo_cancelled,
-                            DetectStage::Listening => false,
+                            DetectStage::Listening | DetectStage::Live => false,
                             DetectStage::ListeningFollowUp => !speaker_playing || echo_cancelled,
                             DetectStage::Thinking => {
                                 barge_in && (!speaker_playing || echo_cancelled)

@@ -30,7 +30,10 @@ use petrovich_core::config::{Config, DEFAULT_CONFIG};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(version, about = "Независимый голосовой помощник для Яндекс Станций")]
+#[command(
+    version = petrovich_core::BUILD_VERSION,
+    about = "Независимый голосовой помощник для Яндекс Станций"
+)]
 struct Args {
     /// Путь к config.toml
     #[arg(short, long, env = "PETROVICH_CONFIG", default_value = DEFAULT_CONFIG)]

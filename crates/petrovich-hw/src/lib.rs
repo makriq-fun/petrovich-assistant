@@ -95,6 +95,53 @@ pub fn start(
     hardware
 }
 
+// На четырёх цифрах всегда одно числовое значение. Новая подсказка
+// заменяет предыдущую, поэтому за громкостью не всплывает старая погода.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Panel {
+    Clock,
+    Countdown(u64),
+    Volume(i32),
+    Temperature(f32),
+    AlarmTime(u32, u32),
+    Ringing(UiAlert),
+}
+
+#[derive(Default)]
+struct Display {
+    preview: Option<(Panel, tokio::time::Instant)>,
+    timers: HashMap<u64, tokio::time::Instant>,
+    alert: Option<(UiAlert, tokio::time::Instant)>,
+}
+
+impl Display {
+    fn preview(&mut self, panel: Panel, until: tokio::time::Instant) {
+        if self.alert.is_none() {
+            self.preview = Some((panel, until));
+        }
+    }
+
+    fn set_alert(&mut self, alert: Option<UiAlert>, now: tokio::time::Instant) {
+        self.preview = None;
+        if self.alert.map(|a| a.0) != alert {
+            self.alert = alert.map(|a| (a, now));
+        }
+    }
+
+    fn panel(&mut self, now: tokio::time::Instant) -> Panel {
+        if let Some((alert, _)) = self.alert {
+            return Panel::Ringing(alert);
+        }
+        if let Some((value, until)) = self.preview.take() {
+            if now < until {
+                self.preview = Some((value, until));
+                return value;
+            }
+        }
+        next_timer(&mut self.timers, now).map_or(Panel::Clock, Panel::Countdown)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ui(
     profile: &'static HardwareProfile,
@@ -148,20 +195,16 @@ async fn run_ui(
         (None, false) => {}
     }
 
+    let mut live = false;
     let mut state = VoiceState::Idle;
+    let mut agent_color: Option<[u8; 3]> = None;
     let mut muted = false;
-    let mut volume_percent = 0;
-    let mut volume_until = tokio::time::Instant::now();
+    let mut display = Display::default();
     let mut input_level = 0;
     let mut input_level_until = tokio::time::Instant::now();
-    let mut alert = None;
     let mut notice: Option<(UiNotice, tokio::time::Instant)> = None;
-    let mut timers = HashMap::new();
-    let mut weather: Option<(f32, tokio::time::Instant)> = None;
-    let mut playback: Option<(bool, String, u64, u64, tokio::time::Instant)> = None;
+    let mut playback_since = None;
     let hold = Duration::from_secs(indication.hold_s);
-    let mut alarm_time: Option<(u32, u32)> = None;
-    let mut alarm_until = tokio::time::Instant::now();
     let start = tokio::time::Instant::now();
     let mut last = start;
     let mut state_since = start;
@@ -169,17 +212,22 @@ async fn run_ui(
     let mut light_factor = 1.0f32;
     let mut light_next = start;
     let mut shown = [[0.0f32; 3]; 6];
-    let mut interval = tokio::time::interval(Duration::from_millis(20));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_minute: Option<(u32, u32)> = None;
+    let mut last_night_clock = night;
+    let mut sleep_dur = Duration::from_millis(20);
     loop {
         if leds.is_none() && !clock.as_ref().is_some_and(clock::Clock::enabled) {
             return;
         }
         tokio::select! {
-            _ = interval.tick() => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
             ev = ui.recv() => {
                 match ev {
                     None => return,
+                    Some(UiEvent::Live(active)) => {
+                        live = active;
+                        notice = None;
+                    }
                     Some(UiEvent::State(s)) => {
                         if state != s {
                             state = s;
@@ -203,59 +251,45 @@ async fn run_ui(
                         }
                     }
                     Some(UiEvent::Alert(next)) => {
-                        alert = next.map(|alert| (alert, tokio::time::Instant::now()));
-                        if next.is_some() {
-                            notice = None;
-                        }
+                        display.set_alert(next, tokio::time::Instant::now());
+                        notice = None;
                     }
                     Some(UiEvent::Volume(v)) => {
-                        volume_percent = v;
-                        volume_until = tokio::time::Instant::now() + Duration::from_millis(1500);
+                        display.preview(Panel::Volume(v), tokio::time::Instant::now() + Duration::from_millis(1500));
                     }
                     Some(UiEvent::Timer(TimerEvent::Started { id, deadline, .. })) => {
                         if indication.timer {
-                            timers.insert(id, tokio::time::Instant::from_std(deadline));
+                            display.preview = None;
+                            display.timers.insert(id, tokio::time::Instant::from_std(deadline));
                         }
                     }
                     Some(UiEvent::Timer(TimerEvent::Fired { id, .. } | TimerEvent::Cancelled { id })) => {
-                        timers.remove(&id);
+                        display.timers.remove(&id);
                     }
                     Some(UiEvent::Alarm(AlarmEvent::Started { hour, minute, .. })) => {
-                        alarm_time = Some((hour, minute));
-                        alarm_until = tokio::time::Instant::now() + Duration::from_secs(3);
+                        display.preview(Panel::AlarmTime(hour,minute), tokio::time::Instant::now()+Duration::from_secs(3));
                     }
-                    Some(UiEvent::Alarm(AlarmEvent::Fired { .. })) => {
-                        alarm_time = None;
-                    }
+                    Some(UiEvent::Alarm(AlarmEvent::Fired { .. })) => {}
                     Some(UiEvent::Emotion(e)) => {
                         notice = Some((UiNotice::Emotion(e), tokio::time::Instant::now()));
                     }
                     Some(UiEvent::Weather { temp_c, .. }) => {
                         if indication.weather {
-                            weather = Some((temp_c, tokio::time::Instant::now()));
+                            display.preview(Panel::Temperature(temp_c), tokio::time::Instant::now()+hold);
                         }
                     }
-                    Some(UiEvent::Playback {
-                        playing,
-                        title,
-                        position_s,
-                        duration_s,
-                    }) => {
-                        if indication.playback {
-                            playback = Some((
-                                playing,
-                                title,
-                                position_s,
-                                duration_s,
-                                tokio::time::Instant::now(),
-                            ));
+                    Some(UiEvent::Playback { playing, .. }) => {
+                        if playing && indication.playback {
+                            playback_since.get_or_insert_with(tokio::time::Instant::now);
+                        } else {
+                            playback_since = None;
                         }
                     }
-                    Some(UiEvent::PlaybackStopped) => playback = None,
+                    Some(UiEvent::PlaybackStopped) => playback_since = None,
                     Some(UiEvent::Night(active)) => night = active,
                     Some(UiEvent::Muted(m)) => muted = m,
+                    Some(UiEvent::AgentColor(color)) => agent_color = color,
                 }
-                continue;
             }
         }
 
@@ -281,55 +315,53 @@ async fn run_ui(
                 notice = None;
             }
         }
-        if weather.is_some_and(|(_, at)| now.duration_since(at) > hold) {
-            weather = None;
-        }
-        if playback
-            .as_ref()
-            .is_some_and(|(_, _, _, _, at)| now.duration_since(*at) > hold)
-        {
-            playback = None;
-        }
-
-        let notice =
-            notice.filter(|(notice, _)| alert.is_none() && !muted && show_notice(state, *notice));
-        let base = if let Some((alert, at)) = alert {
-            let notice = match alert {
+        let panel = display.panel(now);
+        let alert_t = display
+            .alert
+            .map_or(0.0, |(_, at)| now.duration_since(at).as_secs_f32());
+        let active_notice = notice.filter(|(n, _)| !live && show_notice(state, *n));
+        let active_playback_glow = playback_since.filter(|at| now.duration_since(*at) < hold);
+        let target = if let Panel::Ringing(alert) = panel {
+            let kind = match alert {
                 UiAlert::Timer => UiNotice::Timer,
                 UiAlert::Alarm { .. } => UiNotice::Alarm,
             };
-            leds::notice_colors(notice, now.duration_since(at).as_secs_f32())
+            leds::notice_colors(kind, alert_t)
         } else if muted {
-            leds::mute_colors(t)
+            leds::mute_colors()
+        } else if let Panel::Volume(percent) = panel {
+            leds::volume_colors(percent)
+        } else if let Some((n, at)) = active_notice {
+            leds::notice_colors(n, now.duration_since(at).as_secs_f32())
         } else if state != VoiceState::Idle {
-            leds::state_colors(state, state_t)
-        } else if now < volume_until {
-            leds::volume_colors(volume_percent)
-        } else if let Some((temp, at)) = weather {
-            leds::weather_colors(temp, now.duration_since(at).as_secs_f32())
-        } else if let Some((playing, _, _, _, at)) = &playback {
-            leds::playback_colors(*playing, now.duration_since(*at).as_secs_f32())
-        } else {
-            leds::state_colors(state, state_t)
-        };
-        let mut target = [[0.0f32; 3]; 6];
-        for (i, c) in base.iter().enumerate().take(6) {
-            for ch in 0..3 {
-                target[i][ch] = f32::from(c[ch]);
-            }
-        }
-        if let Some((n, at)) = notice {
-            let overlay = leds::notice_colors(n, now.duration_since(at).as_secs_f32());
-            for (i, c) in overlay.iter().enumerate().take(6) {
-                for ch in 0..3 {
-                    target[i][ch] = (target[i][ch] + f32::from(c[ch])).min(255.0);
+            let mut colors = leds::state_colors_for_agent(state, state_t, agent_color);
+            if state == VoiceState::Listening && now < input_level_until {
+                for channel in colors.iter_mut().flatten() {
+                    *channel = channel.saturating_add(input_level.min(4) * 13);
                 }
             }
-        }
+            colors
+        } else if let Panel::Temperature(temp) = panel {
+            leds::weather_colors(temp, t)
+        } else if let Some(at) = active_playback_glow {
+            leds::playback_colors(now.duration_since(at).as_secs_f32())
+        } else {
+            leds::state_colors(VoiceState::Idle, t)
+        };
         let alpha = 1.0 - (-dt / 0.06).exp();
+        let mut animating = false;
         for i in 0..6 {
             for ch in 0..3 {
-                shown[i][ch] += (target[i][ch] - shown[i][ch]) * alpha;
+                let goal = f32::from(target[i][ch]);
+                let next = shown[i][ch] + (goal - shown[i][ch]) * alpha;
+                if (goal - next).abs() > 0.4 {
+                    animating = true;
+                }
+                shown[i][ch] = if (goal - next).abs() <= 0.4 {
+                    goal
+                } else {
+                    next
+                };
             }
         }
         if let Some(l) = leds.as_mut() {
@@ -342,16 +374,8 @@ async fn run_ui(
                     })
                 .clamp(0.0, 1.0),
             );
-            let out: Vec<[u8; 3]> = shown
-                .iter()
-                .map(|p| {
-                    [
-                        p[0].round().clamp(0.0, 255.0) as u8,
-                        p[1].round().clamp(0.0, 255.0) as u8,
-                        p[2].round().clamp(0.0, 255.0) as u8,
-                    ]
-                })
-                .collect();
+            let out =
+                shown.map(|pixel| pixel.map(|channel| channel.round().clamp(0.0, 255.0) as u8));
             if let Err(e) = l.set(&out) {
                 tracing::warn!("светодиоды: {e:#}");
                 leds = None;
@@ -368,68 +392,74 @@ async fn run_ui(
                     })
                 .clamp(0.0, 1.0),
             );
-            let notice_masks = notice.and_then(|(n, at)| {
-                let masks = clock::notice_masks(n, now.duration_since(at).as_secs_f32());
-                (masks != [0; 4]).then_some(masks)
-            });
-            let r = if let Some((alert, at)) = alert {
-                let elapsed = now.duration_since(at).as_secs_f32();
-                match alert {
-                    UiAlert::Timer => {
-                        c.set_masks(&clock::notice_masks(UiNotice::Timer, elapsed), false)
-                    }
-                    UiAlert::Alarm { hour, minute } => {
-                        let level = (f32::from(c.level()) * (0.25 + 0.75 * pulse(elapsed, 0.8)))
-                            .round() as u8;
-                        c.show_time_level(hour, minute, level)
-                    }
+            let r = match panel {
+                Panel::Ringing(a) => {
+                    last_minute = None;
+                    let (h, m) = match a {
+                        UiAlert::Timer => (0, 0),
+                        UiAlert::Alarm { hour, minute } => (hour, minute),
+                    };
+                    c.show_alert(h, m, leds::alert_intensity(alert_t))
                 }
-            } else if muted {
-                c.set_masks(&clock::MUTED_MASKS, false)
-            } else if let Some(masks) = notice_masks {
-                c.set_masks(&masks, false)
-            } else if state == VoiceState::Listening {
-                let level = if now < input_level_until {
-                    input_level
-                } else {
-                    0
-                };
-                c.set_masks(&clock::listening_masks(level), false)
-            } else if state == VoiceState::Thinking {
-                c.set_masks(&clock::spinner_masks(state_t), false)
-            } else if state == VoiceState::Speaking {
-                c.set_masks(&clock::speaking_masks(state_t), false)
-            } else if now < volume_until {
-                c.show_volume(volume_percent)
-            } else if let Some((hour, minute)) = alarm_time.filter(|_| now < alarm_until) {
-                c.show_time(hour, minute, true)
-            } else if let Some((temp, _)) = weather {
-                c.show_temperature(temp)
-            } else if let Some(remaining) = next_timer(&mut timers, now) {
-                c.show_timer(remaining)
-            } else if let Some((true, _, pos, _, _)) = &playback {
-                c.show_position(*pos)
-            } else {
-                clock_time(c, t)
+                Panel::Volume(v) => {
+                    last_minute = None;
+                    c.show_volume(v)
+                }
+                Panel::Temperature(temp) => {
+                    last_minute = None;
+                    c.show_temperature(temp)
+                }
+                Panel::AlarmTime(h, m) => {
+                    last_minute = None;
+                    c.show_time(h, m, true)
+                }
+                Panel::Countdown(left) => {
+                    last_minute = None;
+                    c.show_timer(left)
+                }
+                Panel::Clock => {
+                    let time = chrono::Local::now();
+                    let hm = (time.hour(), time.minute());
+                    let res = if last_minute != Some(hm)
+                        || last_night_clock != night
+                        || (light_target - light_factor).abs() > 0.005
+                    {
+                        c.show_time(hm.0, hm.1, true)
+                    } else {
+                        Ok(())
+                    };
+                    if res.is_ok() {
+                        last_minute = Some(hm);
+                        last_night_clock = night;
+                    }
+                    res
+                }
             };
             if let Err(e) = r {
                 tracing::warn!("часы: {e:#}");
                 clock = None;
             }
         }
+
+        let need_fast = animating
+            || (light_target - light_factor).abs() > 0.005
+            || state != VoiceState::Idle
+            || active_notice.is_some()
+            || active_playback_glow.is_some()
+            || matches!(panel, Panel::Ringing(_) | Panel::Temperature(_));
+        sleep_dur = if need_fast {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(250)
+        };
     }
 }
 
 fn show_notice(state: VoiceState, notice: UiNotice) -> bool {
-    match state {
-        VoiceState::Idle | VoiceState::Error => true,
-        VoiceState::Listening => notice == UiNotice::Listening,
-        VoiceState::Thinking => matches!(
-            notice,
-            UiNotice::Error | UiNotice::Heard | UiNotice::Emotion(_)
-        ),
-        VoiceState::Speaking => false,
-    }
+    matches!(
+        state,
+        VoiceState::Idle | VoiceState::Thinking | VoiceState::Error
+    ) && matches!(notice, UiNotice::Error | UiNotice::Emotion(_))
 }
 
 fn next_timer(
@@ -439,16 +469,6 @@ fn next_timer(
     timers.retain(|_, deadline| *deadline > now);
     let left = timers.values().min()?.duration_since(now);
     Some(left.as_secs() + u64::from(left.subsec_nanos() > 0))
-}
-
-fn clock_time(c: &mut clock::Clock, t: f32) -> anyhow::Result<()> {
-    let now = chrono::Local::now();
-    let level = (f32::from(c.level()) * (0.3 + 0.7 * pulse(t, 2.0))).round() as u8;
-    c.show_time_level(now.hour(), now.minute(), level)
-}
-
-fn pulse(t: f32, period: f32) -> f32 {
-    0.5 - 0.5 * (2.0 * std::f32::consts::PI * t / period).cos()
 }
 
 #[cfg(test)]
@@ -478,6 +498,24 @@ mod tests {
             assert!(!show_notice(VoiceState::Listening, notice));
             assert!(!show_notice(VoiceState::Speaking, notice));
         }
-        assert!(show_notice(VoiceState::Listening, UiNotice::Listening));
+        assert!(!show_notice(VoiceState::Listening, UiNotice::Listening));
+        assert!(show_notice(VoiceState::Idle, UiNotice::Error));
+    }
+
+    #[test]
+    fn one_preview_then_countdown_then_clock() {
+        let mut d = Display::default();
+        let now = Instant::now();
+        d.timers.insert(1, now + Duration::from_secs(10));
+        d.preview(Panel::Temperature(-5.0), now + Duration::from_secs(6));
+        d.preview(Panel::Volume(32), now + Duration::from_secs(1));
+        assert_eq!(d.panel(now), Panel::Volume(32));
+        assert_eq!(d.panel(now + Duration::from_secs(1)), Panel::Countdown(9));
+        d.set_alert(Some(UiAlert::Timer), now);
+        d.preview(Panel::Volume(50), now + Duration::from_secs(2));
+        assert_eq!(d.panel(now), Panel::Ringing(UiAlert::Timer));
+        d.set_alert(None, now);
+        assert_eq!(d.panel(now), Panel::Countdown(10));
+        assert_eq!(d.panel(now + Duration::from_secs(10)), Panel::Clock);
     }
 }

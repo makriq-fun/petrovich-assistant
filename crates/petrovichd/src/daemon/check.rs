@@ -139,6 +139,49 @@ pub fn check(loaded: &LoadedConfig) -> Result<()> {
         println!("быстрые команды: {}", cfg.commands.model.display());
     }
     println!("отключённые инструменты: {:?}", cfg.tools.disabled);
+    let agents_map = cfg.agents.effective_entries();
+    let agent_summary: Vec<String> = agents_map
+        .iter()
+        .filter(|(_, a)| a.enabled)
+        .map(|(id, a)| format!("{id} ({})", a.kind.as_str()))
+        .collect();
+    println!(
+        "агенты (по умолчанию {}): {}",
+        cfg.agents.default,
+        agent_summary.join(", ")
+    );
+    if cfg.mcp.server.enabled {
+        let addr: std::net::SocketAddr = cfg.mcp.server.bind.trim().parse().map_err(|e| {
+            anyhow::anyhow!(
+                "mcp.server.bind='{}': неверный адрес ({e})",
+                cfg.mcp.server.bind
+            )
+        })?;
+        if !addr.ip().is_loopback() {
+            let env_name = cfg.mcp.server.token_env.trim();
+            if env_name.is_empty() {
+                bail!("mcp.server.bind={addr} слушает внешний интерфейс, но mcp.server.token_env пуст");
+            }
+            if loaded
+                .secrets
+                .get(env_name)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .is_none()
+            {
+                bail!("mcp.server.bind={addr} слушает внешний интерфейс, но секрет {env_name} не задан в secrets.env");
+            }
+        }
+    }
+    println!(
+        "MCP: сервер={}, клиентов={}",
+        if cfg.mcp.server.enabled {
+            cfg.mcp.server.bind.as_str()
+        } else {
+            "выключен"
+        },
+        cfg.mcp.clients.values().filter(|c| c.enabled).count()
+    );
     if cfg.tools.weather.latitude.is_some() && cfg.tools.weather.longitude.is_some() {
         println!("погода: включена");
     }

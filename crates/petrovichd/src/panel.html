@@ -272,8 +272,8 @@
     </form>
   </dialog>
   <nav>
-    <button class="active">Колонка</button><button>Сценарии</button><button>Память</button
-    ><button>Настройки</button>
+    <button class="active">Колонка</button><button>Агенты</button><button>Сценарии</button
+    ><button>Память</button><button>Настройки</button>
   </nav>
   <main>
     <section class="wide hero">
@@ -285,6 +285,9 @@
         <svg id="wave" width="216" height="72" aria-hidden="true"></svg>
       </div>
       <form class="row" onsubmit="ask(event)">
+        <select id="askAgent" aria-label="Агент" style="max-width: 170px">
+          <option value="">Активный</option>
+        </select>
         <input id="question" placeholder="Что сделать?" required /><button class="main">Спросить</button
         ><button type="button" onclick="say()">Озвучить</button>
       </form>
@@ -349,6 +352,30 @@
       <h2>Скорость ответа</h2>
       <div class="charts" id="charts"></div>
       <p>До 32 последних запросов. Высота столбцов в каждой группе зависит от максимальной задержки в ней.</p>
+    </section>
+  </main>
+  <main hidden>
+    <section class="wide">
+      <h2>Подключённые агенты</h2>
+      <p>Переключайте активного собеседника или запускайте фоновые поручения. Кольцо Станции подсвечивается цветом активного агента.</p>
+      <ul id="agentsList"></ul>
+    </section>
+    <section>
+      <h2>Фоновое поручение</h2>
+      <form class="row" onsubmit="startAgentTask(event)">
+        <select id="taskAgent" aria-label="Агент для задачи"></select>
+        <input id="taskText" placeholder="Подбери варианты путешествия на январь" required />
+        <button class="main">Запустить</button>
+      </form>
+      <ul id="agentTasks"></ul>
+    </section>
+    <section>
+      <h2>MCP и инструменты</h2>
+      <p id="mcpSummary">Загрузка статуса MCP…</p>
+      <ul id="mcpClients"></ul>
+      <div class="row">
+        <button onclick="reloadMcp()">Переподключить MCP-клиенты</button>
+      </div>
     </section>
   </main>
   <main hidden>
@@ -469,9 +496,10 @@
     async function ask(e) {
       e.preventDefault();
       const text = el("question").value;
+      const agent = el("askAgent").value || null;
       el("answer").textContent = "Думаю…";
       try {
-        const r = await api("ask", { text, speak: false });
+        const r = await api("ask", { text, speak: false, agent });
         el("answer").textContent = r.answer || "Готово";
         el("question").value = "";
         await statusUpdate();
@@ -517,9 +545,13 @@
         ? "Микрофон выключен"
         : { Idle: "На связи", Listening: "Слушаю", Thinking: "Обрабатываю запрос" }[s.mode];
       el("subtitle").textContent = [
+        "Агент: " + (s.active_agent_name || "Петрович"),
         s.night ? "Ночной режим" : "Обычный режим",
         s.media_playing ? "Играет медиа" : "Воспроизведение остановлено",
-      ].join("  ·  ");
+        s.background_tasks_running ? "Фоновых задач: " + s.background_tasks_running : null,
+      ]
+        .filter(Boolean)
+        .join("  ·  ");
       const { timings, ...rest } = s;
       el("diagnostics").textContent = JSON.stringify(rest, null, 2);
       el("charts").replaceChildren();
@@ -614,9 +646,106 @@
     async function logs() {
       el("log").textContent = (await api("logs")).lines.join("\n");
     }
+    async function agentsView() {
+      const data = await api("agents");
+      const list = data.agents || [];
+      el("agentsList").replaceChildren();
+      const askSel = el("askAgent"),
+        taskSel = el("taskAgent");
+      const prevAsk = askSel.value,
+        prevTask = taskSel.value;
+      askSel.replaceChildren(new Option("Активный (" + data.active + ")", ""));
+      taskSel.replaceChildren();
+      for (const a of list) {
+        askSel.append(new Option(a.name + " (" + a.kind + ")", a.id));
+        taskSel.append(new Option(a.name, a.id));
+        const caps = [
+          a.capabilities.native_voice ? "голос" : "текст",
+          a.capabilities.native_tools ? "инструменты" : null,
+          a.capabilities.own_memory ? "память" : null,
+        ]
+          .filter(Boolean)
+          .join(", ");
+        const label =
+          (a.active ? "● " : "○ ") +
+          a.name +
+          " [" +
+          a.kind +
+          " · " +
+          a.state +
+          "]" +
+          (caps ? " · " + caps : "") +
+          (a.detail ? " — " + a.detail : "");
+        const actions = {};
+        if (!a.active) actions["Выбрать"] = () => switchAgent(a.id);
+        actions["Сопряжение"] = () => pairAgent(a.id);
+        actions["Очистить"] = () => command("agent_clear_history", { agent: a.id });
+        line("agentsList", label, actions);
+      }
+      askSel.value = prevAsk;
+      if (prevTask) taskSel.value = prevTask;
+
+      const tasks = await api("agents/tasks");
+      el("agentTasks").replaceChildren();
+      if (!tasks.length) {
+        line("agentTasks", "Фоновых задач пока нет.");
+      } else {
+        for (const t of tasks.slice().reverse()) {
+          line(
+            "agentTasks",
+            "#" + t.id + " · " + t.agent_name + " [" + t.status + "] · " + t.prompt + (t.result ? " → " + t.result : ""),
+          );
+        }
+      }
+
+      const mcp = await api("mcp/status");
+      el("mcpSummary").textContent = mcp.server.enabled
+        ? "MCP-сервер активен: " + mcp.server.endpoint
+        : "MCP-сервер выключен (включается в [mcp.server]).";
+      el("mcpClients").replaceChildren();
+      const clients = mcp.clients || [];
+      if (!clients.length) {
+        line("mcpClients", "Внешние MCP-серверы не подключены.");
+      } else {
+        for (const c of clients) {
+          line(
+            "mcpClients",
+            c.name +
+              " (" +
+              c.transport +
+              ") · " +
+              (c.connected ? "подключён, инструментов: " + c.tool_count : "ошибка: " + (c.error || "нет связи")),
+          );
+        }
+      }
+    }
+    async function switchAgent(id) {
+      const res = await api("agents/switch", { agent: id });
+      message(res.message || "Переключено");
+      await refresh();
+    }
+    async function pairAgent(id) {
+      const info = await api("agents/pair", { agent: id });
+      alert(JSON.stringify(info, null, 2));
+    }
+    async function startAgentTask(e) {
+      e.preventDefault();
+      const res = await api("agents/task", {
+        agent: el("taskAgent").value,
+        task: el("taskText").value,
+      });
+      el("taskText").value = "";
+      message("Запущена задача #" + res.id + " для " + res.agent_name);
+      await agentsView();
+    }
+    async function reloadMcp() {
+      await api("mcp/reload", {});
+      message("MCP-клиенты обновлены");
+      await agentsView();
+    }
     async function refresh() {
       await statusUpdate();
-      await [events, rules, memory, settings][page]();
+      await [events, agentsView, rules, memory, settings][page]();
     }
     tabs.forEach(
       (btn, i) =>

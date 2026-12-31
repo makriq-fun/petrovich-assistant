@@ -36,6 +36,111 @@ pub async fn speak_text(ctx: &TurnContext, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Воспроизводит готовый моно PCM16 поток от нативного голосового агента
+/// (GPT-Live, Gemini Live, Muse) напрямую в ALSA с учётом ночного режима.
+pub async fn play_pcm_audio(ctx: &TurnContext, pcm: Vec<i16>, sample_rate: u32) -> Result<()> {
+    if pcm.is_empty() || sample_rate == 0 {
+        return Ok(());
+    }
+    let gain = if ctx.night.active() {
+        ctx.night.speech_percent
+    } else {
+        100
+    };
+    const MAX_QUEUE_AHEAD: Duration = Duration::from_millis(1500);
+    let block = (sample_rate as usize / 10).max(1);
+    let mut started = false;
+    for chunk in pcm.chunks(block) {
+        let delay = ctx
+            .playback
+            .queued_duration()
+            .saturating_sub(MAX_QUEUE_AHEAD);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let mut samples = chunk.to_vec();
+        if gain < 100 {
+            for s in &mut samples {
+                *s = (i32::from(*s) * i32::from(gain) / 100) as i16;
+            }
+        }
+        if ctx.playback.play_pcm(samples, sample_rate).is_zero() {
+            bail!("воспроизведение голосового агента: очередь ALSA закрыта");
+        }
+        if !started {
+            started = true;
+            if let Some((generation, tx)) = &ctx.speech_started {
+                let _ = tx.send(*generation);
+            }
+        }
+    }
+    ctx.playback
+        .wait_idle()
+        .await
+        .context("воспроизведение ответа голосового агента")?;
+    Ok(())
+}
+
+/// Потоково воспроизводит PCM16-чанки от нативного голосового агента по мере
+/// поступления, не дожидаясь окончания всего ответа. Возвращает время до
+/// первого воспроизведённого чанка относительно `turn_start`.
+pub async fn play_pcm_stream(
+    ctx: &TurnContext,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<petrovich_agents::AgentAudio>,
+    turn_start: Instant,
+) -> Result<Option<u64>> {
+    let gain = if ctx.night.active() {
+        ctx.night.speech_percent
+    } else {
+        100
+    };
+    const MAX_QUEUE_AHEAD: Duration = Duration::from_millis(1500);
+    let mut first_voice_ms: Option<u64> = None;
+    while let Some(chunk) = rx.recv().await {
+        if ctx.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(first_voice_ms);
+        }
+        if chunk.pcm.is_empty() || chunk.sample_rate == 0 {
+            continue;
+        }
+        let block = (chunk.sample_rate as usize / 10).max(1);
+        for slice in chunk.pcm.chunks(block) {
+            if ctx.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(first_voice_ms);
+            }
+            let delay = ctx
+                .playback
+                .queued_duration()
+                .saturating_sub(MAX_QUEUE_AHEAD);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let mut samples = slice.to_vec();
+            if gain < 100 {
+                for s in &mut samples {
+                    *s = (i32::from(*s) * i32::from(gain) / 100) as i16;
+                }
+            }
+            if ctx.playback.play_pcm(samples, chunk.sample_rate).is_zero() {
+                bail!("потоковое воспроизведение голосового агента: очередь ALSA закрыта");
+            }
+            if first_voice_ms.is_none() {
+                first_voice_ms = Some(turn_start.elapsed().as_millis() as u64);
+                if let Some((generation, tx)) = &ctx.speech_started {
+                    let _ = tx.send(*generation);
+                }
+            }
+        }
+    }
+    if first_voice_ms.is_some() {
+        ctx.playback
+            .wait_idle()
+            .await
+            .context("воспроизведение ответа голосового агента")?;
+    }
+    Ok(first_voice_ms)
+}
+
 pub(super) struct Speech<'a> {
     pub(super) ctx: &'a TurnContext,
     pub(super) turn_start: Instant,

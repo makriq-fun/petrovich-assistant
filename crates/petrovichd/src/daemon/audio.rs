@@ -91,6 +91,12 @@ impl App {
     }
 
     pub(super) fn on_listen_timeout(&mut self) {
+        if self.live.is_some() {
+            tracing::info!("Live-сессия: таймаут тишины, завершаю");
+            self.wake_false(FalseWake::Silence);
+            self.enter_idle(IdleReason::Silent);
+            return;
+        }
         if self.mode != Mode::Listening {
             return;
         }
@@ -106,6 +112,15 @@ impl App {
 
     pub(super) fn activate(&mut self, use_pre_roll: bool) {
         if self.muted {
+            self.wake_guard.abandon();
+            return;
+        }
+        if self
+            .agents
+            .active_agent()
+            .is_some_and(|a| a.capabilities().full_duplex)
+        {
+            self.start_live_session(use_pre_roll);
             return;
         }
         tracing::info!("активация: начинаю слушать");
@@ -174,7 +189,19 @@ impl App {
         audio
     }
 
-    pub(super) fn remember_pre_roll(&mut self, samples: &[i16]) {
+    pub(super) fn remember_pre_roll(&mut self, samples: &[i16], clean_omni: &[i16]) {
+        if !clean_omni.is_empty() {
+            const LIVE_PRE_ROLL_MAX: usize = 4_800; // ~300 мс чистого VQE_OMNI
+            self.live_pre_roll.push_back(clean_omni.to_vec());
+            let mut ltotal: usize = self.live_pre_roll.iter().map(Vec::len).sum();
+            while ltotal > LIVE_PRE_ROLL_MAX {
+                if let Some(front) = self.live_pre_roll.pop_front() {
+                    ltotal = ltotal.saturating_sub(front.len());
+                } else {
+                    break;
+                }
+            }
+        }
         if self.pre_roll_samples == 0 {
             return;
         }
@@ -202,6 +229,10 @@ impl App {
                 continue;
             }
             let frame = item.frame;
+            if self.live.is_some() {
+                self.on_audio_live(frame.samples);
+                continue;
+            }
             let media_playing = self.media_playing();
             self.handle_fast_commands(item.commands, media_playing);
             if self.announcement.is_some() {
@@ -263,6 +294,7 @@ impl App {
     ) {
         if self.playback.is_playing() && !self.echo_cancelled {
             self.pre_roll.clear();
+            self.live_pre_roll.clear();
             self.wake_levels.clear();
             return;
         }
@@ -272,7 +304,7 @@ impl App {
             let bg = self.speech_hp.process(frame.speech_samples());
             self.vad.observe_background(&bg);
         }
-        self.remember_pre_roll(frame.speech_samples());
+        self.remember_pre_roll(frame.speech_samples(), &frame.samples);
         self.wake_levels.push(&frame.samples);
         if let Some(d) = wake_hit {
             let peak = self.wake_levels.sustained_db(self.vad.sample_rate());

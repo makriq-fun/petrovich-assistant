@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use petrovich_control::CallerIdentity;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -35,6 +36,8 @@ pub enum ControlCommand {
     Execute {
         tool: String,
         args: serde_json::Value,
+        #[serde(default)]
+        confirmed: bool,
     },
     Say {
         text: String,
@@ -43,6 +46,42 @@ pub enum ControlCommand {
         text: String,
         #[serde(default = "default_true")]
         speak: bool,
+        #[serde(default)]
+        agent: Option<String>,
+    },
+    AgentsList,
+    AgentSwitch {
+        agent: String,
+    },
+    AgentStatus {
+        agent: String,
+    },
+    AgentTaskStart {
+        agent: String,
+        task: String,
+    },
+    AgentTasks,
+    AgentHistory {
+        #[serde(default)]
+        agent: Option<String>,
+    },
+    AgentClearHistory {
+        #[serde(default)]
+        agent: Option<String>,
+    },
+    AgentPair {
+        agent: String,
+    },
+    AgentNotify {
+        #[serde(default)]
+        agent: Option<String>,
+        text: String,
+    },
+    McpStatus,
+    McpReload,
+    ToolsList {
+        #[serde(default)]
+        caller: Option<String>,
     },
     Reload,
     PluginsReload,
@@ -116,7 +155,38 @@ impl ControlResponse {
 
 pub struct ControlRequest {
     pub command: ControlCommand,
+    pub source: CallerIdentity,
     pub reply: oneshot::Sender<ControlResponse>,
+}
+
+impl ControlRequest {
+    pub fn local(command: ControlCommand, reply: oneshot::Sender<ControlResponse>) -> Self {
+        Self {
+            command,
+            source: CallerIdentity::LocalIpc,
+            reply,
+        }
+    }
+
+    pub fn web(command: ControlCommand, reply: oneshot::Sender<ControlResponse>) -> Self {
+        Self {
+            command,
+            source: CallerIdentity::WebUi,
+            reply,
+        }
+    }
+
+    pub fn mcp(
+        client_id: impl Into<String>,
+        command: ControlCommand,
+        reply: oneshot::Sender<ControlResponse>,
+    ) -> Self {
+        Self {
+            command,
+            source: CallerIdentity::McpClient(client_id.into()),
+            reply,
+        }
+    }
 }
 
 pub struct IpcGuard {
@@ -168,10 +238,7 @@ pub fn start(path: &Path, tx: mpsc::Sender<ControlRequest>) -> Result<IpcGuard> 
                         Ok(command) => {
                             let (reply_tx, reply_rx) = oneshot::channel();
                             if tx
-                                .send(ControlRequest {
-                                    command,
-                                    reply: reply_tx,
-                                })
+                                .send(ControlRequest::local(command, reply_tx))
                                 .await
                                 .is_err()
                             {

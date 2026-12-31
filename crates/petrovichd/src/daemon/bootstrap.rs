@@ -7,15 +7,18 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
+use petrovich_agents::{build_agent_manager, extract_agent_permissions, AgentNotification};
 use petrovich_audio::frontend::AudioEngine;
 use petrovich_audio::spotter::CommandSpotter;
 use petrovich_audio::LocalChime;
+use petrovich_control::{AuthorizedToolExecutor, PermissionEngine};
 use petrovich_core::config::{Config, LoadedConfig, Secrets, ToolsConfig, VadMode};
 use petrovich_core::events::UiEvent;
 use petrovich_core::history::ConversationHistory;
 use petrovich_core::memory::{Memory, SharedMemory};
 use petrovich_core::ports::MusicControl;
 use petrovich_hw::ButtonEvent;
+use petrovich_mcp::{start_http_server, McpClientManager, McpDispatcher, McpServerGuard};
 use petrovich_providers::llm::OpenAiLlm;
 use petrovich_providers::{stt_from_config, tts_from_config};
 use petrovich_tools::plugins::PluginRuntime;
@@ -40,9 +43,8 @@ use crate::wake_guard::{LevelWindow, WakeGuard};
 use crate::youtube::YouTubePlayer;
 
 use super::dialog::TurnEvent;
-use super::settings::{
-    heartbeat_path, load_settings, volume_worker, CpuMeter, Settings, VolumeUpdate,
-};
+use super::mcp_bridge::{DaemonBuiltinRunner, DaemonStationBridge};
+use super::settings::{heartbeat_path, load_settings, volume_worker, CpuMeter, Settings};
 use super::state::{IdleReason, Mode};
 use super::App;
 
@@ -52,15 +54,17 @@ pub(super) struct RuntimeHandles {
     pub(super) buttons: mpsc::UnboundedReceiver<ButtonEvent>,
     pub(super) notices: mpsc::Receiver<String>,
     pub(super) schedule_notices: mpsc::Receiver<String>,
+    pub(super) agent_notifications: mpsc::UnboundedReceiver<AgentNotification>,
     pub(super) announce_rx: mpsc::Receiver<TimerFired>,
     pub(super) alarm_rx: mpsc::Receiver<AlarmFired>,
     pub(super) task_rx: mpsc::Receiver<TurnEvent>,
     pub(super) speech_rx: mpsc::UnboundedReceiver<u64>,
     pub(super) ipc_rx: mpsc::Receiver<ControlRequest>,
-    pub(super) volume_results: mpsc::Receiver<VolumeUpdate>,
+    pub(super) volume_results: mpsc::Receiver<i32>,
     pub(super) pid: PathBuf,
     pub(super) heartbeat: PathBuf,
     _ipc_guard: Option<ipc::IpcGuard>,
+    _mcp_guard: Option<McpServerGuard>,
     #[cfg(feature = "web-ui")]
     _webui_guard: Option<crate::webui::WebUiGuard>,
     #[cfg(feature = "spotify")]
@@ -125,7 +129,6 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         timers,
         alarms.clone(),
         web,
-        chime.clone(),
         ui_tx.clone(),
         memory.clone(),
         schedule_notice_tx.clone(),
@@ -143,9 +146,26 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
     .for_voice(&cfg.tts.model, &cfg.tts.voice);
 
     let routines = crate::routines::Routines::open(cfg.daemon.state_dir.join("routines.json"))?;
-    let notices = routines.spawn(tools.clone().with_volume_chimes(false));
+    let notices = routines.spawn(tools.clone());
     let routine_tool = routines.clone().into_tool(tools.clone());
     tools = tools.with_routines(routine_tool);
+
+    // Петрович 2.0: единая политика разрешений, MCP-клиент и авторизованный шлюз инструментов.
+    let permissions = PermissionEngine::new(
+        cfg.control.clone(),
+        extract_agent_permissions(&cfg.agents),
+        cfg.mcp.server.permission_tier,
+    );
+    let mcp_clients = McpClientManager::new();
+    if !cfg.mcp.clients.is_empty() {
+        let statuses = mcp_clients
+            .sync_from_config(&cfg.mcp.clients, &cfg.network.proxy, &loaded.secrets)
+            .await;
+        let ok_count = statuses.iter().filter(|s| s.connected).count();
+        tracing::info!("MCP-клиенты: подключено {ok_count} из {}", statuses.len());
+    }
+    let executor = AuthorizedToolExecutor::new(tools.clone(), permissions)
+        .with_external(Arc::new(mcp_clients.clone()));
 
     let turn = TurnContext {
         agents: (!cfg.tools.is_disabled("subagent"))
@@ -158,6 +178,7 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         tts,
         tts_cache,
         tools,
+        executor: Some(executor.clone()),
         playback: playback.clone(),
         speech_started: None,
         max_tool_rounds: cfg.dialog.max_tool_rounds,
@@ -202,6 +223,48 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         None
     };
 
+    let builtin_runner = Arc::new(DaemonBuiltinRunner::new(
+        turn.clone(),
+        cfg.llm.system_prompt.clone(),
+    ));
+    let (agent_manager, agent_notifications) = build_agent_manager(
+        &cfg.agents,
+        &cfg.network.proxy,
+        &loaded.secrets,
+        Some(cfg.daemon.state_dir.clone()),
+        Some(builtin_runner),
+    )?;
+    tracing::info!(
+        "активный агент: {} (всего включено: {})",
+        agent_manager.active_id(),
+        agent_manager.list_statuses().await.len()
+    );
+
+    let (mcp_guard, mcp_server_addr) = if cfg.mcp.server.enabled {
+        let bridge = Arc::new(DaemonStationBridge::new(
+            ipc_tx.clone(),
+            cfg.mcp.server.client_id.clone(),
+        ));
+        let dispatcher = McpDispatcher::new(
+            executor.clone(),
+            Some(bridge),
+            cfg.mcp.server.client_id.clone(),
+            cfg.mcp.server.expose_station_controls,
+        );
+        match start_http_server(&cfg.mcp.server, &loaded.secrets, dispatcher).await {
+            Ok(g) => {
+                let addr = format!("http://{}/mcp", g.local_addr());
+                (Some(g), Some(addr))
+            }
+            Err(e) => {
+                tracing::warn!("MCP-сервер не запущен: {e:#}");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     let (task_tx, task_rx) = mpsc::channel(4);
     let (speech_tx, speech_rx) = mpsc::unbounded_channel();
     let (volume_requests, volume_results) = volume_worker(volume);
@@ -237,7 +300,7 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         youtube,
         alarms,
         pre_roll: VecDeque::new(),
-        progress_at: None,
+        live_pre_roll: VecDeque::new(),
         pre_roll_samples: (cfg.audio.sample_rate as u64 * cfg.vad.activation_pre_roll_ms / 1000)
             as usize,
         vad_pre_roll_samples: (cfg.audio.sample_rate as u64 * cfg.vad.pre_roll_ms / 1000) as usize,
@@ -268,9 +331,17 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         wake_guard: WakeGuard::new(&cfg.wakeword, Instant::now()),
         wake_levels: LevelWindow::for_rate(cfg.audio.sample_rate),
         wake_base_threshold: initial_wake_threshold,
+        agents: agent_manager,
+        executor,
+        mcp_clients,
+        mcp_server_addr,
+        live: None,
     };
     app.detect_ctrl.set_muted(app.muted);
     let _ = app.ui.send(UiEvent::Muted(app.muted));
+    let _ = app
+        .ui
+        .send(UiEvent::AgentColor(app.agents.active_color_rgb()));
     app.apply_wake_threshold();
     app.enter_idle(IdleReason::Silent);
 
@@ -279,6 +350,7 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         buttons: hardware.buttons,
         notices,
         schedule_notices,
+        agent_notifications,
         announce_rx,
         alarm_rx,
         task_rx,
@@ -288,6 +360,7 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         pid: cfg.daemon.pid_file.clone(),
         heartbeat,
         _ipc_guard: ipc_guard,
+        _mcp_guard: mcp_guard,
         #[cfg(feature = "web-ui")]
         _webui_guard: webui_guard,
         #[cfg(feature = "spotify")]
@@ -566,7 +639,6 @@ async fn build_tools(
     timers: TimerManager,
     alarms: AlarmManager,
     web: Web,
-    chime: Arc<LocalChime>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     memory: Option<SharedMemory>,
     schedule_notice_tx: mpsc::Sender<String>,
@@ -579,13 +651,11 @@ async fn build_tools(
         timers,
         alarms,
         web,
-        chime,
         ui_tx,
         tools_cfg.clone(),
         cfg.hardware.volume_step,
     )
-    .with_scheduler(scheduler)
-    .with_volume_chimes(cfg.dialog.state_chimes);
+    .with_scheduler(scheduler);
 
     let plugin_runtime = PluginRuntime::from_config(
         cfg.plugins_state_dir(),

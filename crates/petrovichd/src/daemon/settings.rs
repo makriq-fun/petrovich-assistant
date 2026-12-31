@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
+use petrovich_agents::{build_agents, extract_agent_permissions};
+use petrovich_control::PermissionEngine;
 use petrovich_core::config::{Config, VadMode};
 use petrovich_core::events::UiEvent;
 use petrovich_core::ports::VolumeControl;
@@ -15,12 +17,6 @@ use petrovich_tools::plugins::PluginRuntime;
 use tokio::sync::mpsc;
 
 use super::App;
-
-pub(super) struct VolumeUpdate {
-    pub(super) percent: i32,
-    pub(super) changed: bool,
-    pub(super) up: bool,
-}
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub(super) struct Settings {
@@ -98,7 +94,7 @@ impl CpuMeter {
 
 pub(super) fn volume_worker(
     mixer: Arc<dyn VolumeControl>,
-) -> (mpsc::Sender<i32>, mpsc::Receiver<VolumeUpdate>) {
+) -> (mpsc::Sender<i32>, mpsc::Receiver<i32>) {
     let (requests, mut pending) = mpsc::channel(16);
     let (updates, results) = mpsc::channel(16);
     tokio::spawn(async move {
@@ -106,14 +102,9 @@ pub(super) fn volume_worker(
         let _ = tokio::task::spawn_blocking(move || initial_mixer.get()).await;
         while let Some(delta) = pending.recv().await {
             let mixer = mixer.clone();
-            match tokio::task::spawn_blocking(move || mixer.step_with_change(delta)).await {
-                Ok(Ok((status, changed))) => {
-                    let update = VolumeUpdate {
-                        percent: status.percent,
-                        changed,
-                        up: delta > 0,
-                    };
-                    if updates.send(update).await.is_err() {
+            match tokio::task::spawn_blocking(move || mixer.step(delta)).await {
+                Ok(Ok(status)) => {
+                    if updates.send(status.percent).await.is_err() {
                         break;
                     }
                 }
@@ -263,7 +254,34 @@ impl App {
             cfg.vad.activation_boost_db,
             cfg.vad.activation_boost_ms,
         );
-        self.history.set_system_prompt(cfg.llm.system_prompt);
+        self.history
+            .set_system_prompt(cfg.llm.system_prompt.clone());
+        let perms = PermissionEngine::new(
+            cfg.control.clone(),
+            extract_agent_permissions(&cfg.agents),
+            cfg.mcp.server.permission_tier,
+        );
+        self.executor.update_permissions(perms);
+        self.executor.update_tools(self.turn.tools.clone());
+        let builtin_runner = Arc::new(super::mcp_bridge::DaemonBuiltinRunner::new(
+            self.turn.clone(),
+            cfg.llm.system_prompt.clone(),
+        ));
+        match build_agents(
+            &cfg.agents,
+            &cfg.network.proxy,
+            &loaded.secrets,
+            Some(cfg.daemon.state_dir.clone()),
+            Some(builtin_runner),
+        ) {
+            Ok(next_agents) => {
+                self.agents.replace_agents(&cfg.agents, next_agents);
+                let _ = self
+                    .ui
+                    .send(UiEvent::AgentColor(self.agents.active_color_rgb()));
+            }
+            Err(e) => tracing::warn!("перезагрузка агентов: {e:#}"),
+        }
         if let Some(memory) = &self.memory {
             if let Ok(mut guard) = memory.write() {
                 guard.update_limits(

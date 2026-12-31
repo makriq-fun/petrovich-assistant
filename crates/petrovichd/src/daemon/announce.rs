@@ -28,6 +28,10 @@ impl App {
         alert: Option<UiAlert>,
     ) {
         self.stop_announcement();
+        if self.live.is_some() {
+            self.stop_live_session();
+            self.playback.stop();
+        }
         if self.task.is_some() {
             self.abort_turn();
             self.playback.stop();
@@ -37,13 +41,14 @@ impl App {
         if alert.is_some() {
             let _ = self.ui.send(UiEvent::Alert(alert));
         }
+        let percent = if alert.is_some() && self.turn.night.active() {
+            self.turn.night.alarm_percent
+        } else {
+            100
+        };
+        let chime = self.chime.for_current_generation();
         if let Some(sound) = sound {
-            let percent = if sound == ChimeSound::Alarm {
-                self.turn.night.alarm_percent
-            } else {
-                100
-            };
-            if let Err(e) = self.chime.play_scaled(sound, percent) {
+            if let Err(e) = chime.play_scaled(sound, percent) {
                 tracing::warn!("сигнал объявления: {e}");
             }
         }
@@ -51,30 +56,37 @@ impl App {
         let mut ctx = self.turn.clone();
         ctx.playback = self.playback.for_current_generation();
         ctx.speech_started = Some((self.generation, self.speech_tx.clone()));
-        let timeout = if alert.is_some() {
-            Duration::from_secs(10)
-        } else {
-            Duration::from_millis(self.dialog.response_timeout_ms)
-        };
+        let timeout = Duration::from_millis(self.dialog.response_timeout_ms);
         let task = tokio::spawn(async move {
-            tokio::time::timeout(timeout, async {
-                let play = async {
+            if alert.is_some() {
+                // Повторами будильника владеет AlarmManager (repeat_s, max_ring_s).
+                // Таймер одноразовый, повторяем локально в отменяемой задаче.
+                ctx.playback.wait_idle().await?;
+                if matches!(alert, Some(UiAlert::Timer)) {
                     if let Some(text) = text {
-                        if sound.is_some() {
-                            ctx.playback.wait_idle().await?;
+                        match tokio::time::timeout(Duration::from_secs(5), speak_text(&ctx, &text))
+                            .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => tracing::warn!("таймер: метка не озвучена, продолжаю сигнал"),
                         }
-                        speak_text(&ctx, &text).await
-                    } else {
-                        ctx.playback.wait_idle().await
                     }
-                };
-                if alert.is_some() {
-                    let (result, ()) =
-                        tokio::join!(play, tokio::time::sleep(Duration::from_secs(1)));
-                    result
-                } else {
-                    play.await
+                    for _ in 1..10 {
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        chime.play_scaled(ChimeSound::Timer, percent)?;
+                        ctx.playback.wait_idle().await?;
+                    }
                 }
+                return Ok(());
+            }
+            tokio::time::timeout(timeout, async {
+                if sound.is_some() || text.is_none() {
+                    ctx.playback.wait_idle().await?;
+                }
+                if let Some(text) = text {
+                    speak_text(&ctx, &text).await?;
+                }
+                Ok(())
             })
             .await
             .context("превышено время объявления")?
@@ -99,7 +111,16 @@ impl App {
         {
             return;
         }
-        self.pending_alerts.push_back(Alert::Alarm(alarm));
+        // У таймера уже прозвучал первый сигнал. Будильник не должен
+        // ждать окончания всех его повторов, особенно при малом max_ring_s.
+        if self
+            .announcement
+            .as_ref()
+            .is_some_and(|a| a.alert == Some(UiAlert::Timer))
+        {
+            self.stop_announcement();
+        }
+        self.pending_alerts.push_front(Alert::Alarm(alarm));
     }
 
     pub(super) fn start_next_alert(&mut self) {
@@ -114,7 +135,11 @@ impl App {
             let (text, sound, alert) = match alert {
                 Alert::Timer(timer) => {
                     tracing::info!("сработал таймер {}", timer.id);
-                    let text = (!timer.label.is_empty() && timer.label != "таймер")
+                    let native = self
+                        .agents
+                        .active_agent()
+                        .is_some_and(|a| a.capabilities().native_voice);
+                    let text = (!native && !timer.label.is_empty() && timer.label != "таймер")
                         .then(|| format!("Таймер «{}» сработал.", timer.label));
                     (text, ChimeSound::Timer, UiAlert::Timer)
                 }
@@ -143,7 +168,14 @@ impl App {
         let Some(announcement) = self.announcement.take() else {
             return;
         };
-        if announcement.alert.is_some() {
+        // Между повторами будильника время и цвет остаются стабильными.
+        if announcement.alert.is_some()
+            && !(matches!(announcement.alert, Some(UiAlert::Alarm { .. }))
+                && self
+                    .ringing_alarm
+                    .as_ref()
+                    .is_some_and(AlarmFired::is_active))
+        {
             let _ = self.ui.send(UiEvent::Alert(None));
         }
         if let Err(e) = result
@@ -195,6 +227,7 @@ impl App {
     pub(super) fn dismiss_ringing_alarm(&mut self) {
         if let Some(alarm) = self.ringing_alarm.take().filter(AlarmFired::is_active) {
             alarm.silence();
+            let _ = self.ui.send(UiEvent::Alert(None));
             let id = alarm.id;
             self.pending_alerts
                 .retain(|a| !matches!(a, Alert::Alarm(a) if a.id == id));

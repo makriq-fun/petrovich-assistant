@@ -23,8 +23,11 @@ futures-util = { workspace = true }
 chrono = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 petrovich-audio = { workspace = true }
+petrovich-agents = { workspace = true }
+petrovich-control = { workspace = true }
 petrovich-core = { workspace = true }
 petrovich-hw = { workspace = true }
+petrovich-mcp = { workspace = true }
 petrovich-providers = { workspace = true }
 petrovich-tools = { workspace = true }
 libc = { workspace = true }

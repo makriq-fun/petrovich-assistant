@@ -108,7 +108,7 @@ prompt_chars = 3000
 
 [alarms]
 max_ring_s = 300
-repeat_s = 10
+repeat_s = 3
 snooze_min = 5
 
 # Внешние плагины (docs/plugins.md). Перечисляйте только доверенные.
@@ -284,3 +284,121 @@ weather = true
 playback = true
 timer = true
 hold_s = 6
+
+# --- Петрович 2.0: подключаемые агенты, MCP и политика разрешений ---
+# По умолчанию работает встроенный агент "petrovich" — существующие
+# конфигурации полностью совместимы без дополнительных секций.
+#
+# [agents]
+# default = "petrovich"
+# voice_routing = true
+# proactive_notifications = true
+# max_background_tasks = 8
+#
+# [agents.petrovich]
+# type = "builtin"
+# name = "Петрович"
+# aliases = ["петрович", "станция"]
+# color = "#36C98D"
+#
+# [agents.muse]
+# type = "muse_gadget"
+# enabled = false
+# name = "Муся"
+# aliases = ["муся", "muse"]
+# color = "#628BFF"
+# voice = "native"
+# session_token_env = "MUSE_DEVICE_TOKEN"
+# device_id = "petrovich-mini2"
+# device_model_id = "petrovich-station-mini2"
+# ble_pairing = false
+# [agents.muse.permissions]
+# tier = "station_control"
+#
+# [agents.dot]
+# type = "chatgpt_dot"
+# enabled = false
+# name = "Дот"
+# aliases = ["дот", "dot"]
+# color = "#FFFFFF"
+# account_id = ""
+# dot_id = "owner~my_dot"
+# session_token_env = "CHATGPT_SESSION_TOKEN"
+# local_command_fallback = true
+# [agents.dot.permissions]
+# tier = "user"
+#
+# [agents.gpt]
+# type = "openai_live"
+# enabled = false
+# # auth: "api_key", "codex" или "chatgpt_web"
+# auth = "api_key"
+# name = "Джарвис"
+# aliases = ["джарвис", "gpt"]
+# color = "#A078FF"
+# model = "gpt-realtime"
+# voice = "alloy"
+# api_key_env = "OPENAI_REALTIME_API_KEY"
+# # Для auth = "codex":
+# # codex_auth_path = "/data/petrovich/codex-auth.json"
+# # Для auth = "chatgpt_web":
+# # session_token_env = "CHATGPT_SESSION_TOKEN"
+# local_command_fallback = true
+# [agents.gpt.permissions]
+# tier = "station_control"
+#
+# [agents.gemini]
+# type = "gemini_live"
+# enabled = false
+# # Gemini Live работает строго по API-ключу Google AI Studio.
+# auth = "api_key"
+# name = "Джемини"
+# aliases = ["джемини", "gemini"]
+# color = "#FFB340"
+# model = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+# voice = "Aoede"
+# api_key_env = "GEMINI_API_KEY"
+# [agents.gemini.permissions]
+# tier = "station_control"
+#
+# [agents.hermes]
+# type = "hermes"
+# enabled = false
+# name = "Hermes"
+# aliases = ["гермес", "hermes"]
+# color = "#38BDF8"
+# base_url = "http://192.168.1.50:8000/v1"
+# model = "hermes"
+# api_key_env = "HERMES_API_KEY"
+#
+# [agents.openclaw]
+# type = "openclaw"
+# enabled = false
+# name = "OpenClaw"
+# aliases = ["опенкло", "openclaw"]
+# color = "#F97316"
+# # Поддерживаются HTTP OpenAI-compatible и/или WebSocket Gateway:
+# base_url = "http://192.168.1.60:18789"
+# # ws_url = "ws://192.168.1.60:18789/ws"
+# # transport = "http"
+# remote_agent_id = "default"
+# session_token_env = "OPENCLAW_GATEWAY_TOKEN"
+#
+# [mcp.server]
+# enabled = false
+# bind = "127.0.0.1:8081"
+# token_env = "PETROVICH_MCP_TOKEN"
+# permission_tier = "station_control"
+# expose_station_controls = true
+#
+# [mcp.clients.home_tools]
+# enabled = false
+# transport = "http"
+# url = "http://192.168.1.10:3000/mcp"
+# allow_lan_http = true
+# token_env = "MCP_HOME_TOKEN"
+#
+# [control]
+# remote_tier = "station_control"
+# ipc_tier = "admin"
+# require_confirmation = ["run_code"]

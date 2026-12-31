@@ -2,7 +2,6 @@
 
 use petrovich_audio::spotter::Command;
 use petrovich_core::events::UiNotice;
-use petrovich_core::ports::ChimeSound;
 use petrovich_hw::ButtonEvent;
 
 use super::state::{stop_target, IdleReason, StopTarget};
@@ -13,28 +12,6 @@ impl App {
         if let Err(e) = self.volume_requests.try_send(delta) {
             tracing::warn!("очередь регулировки громкости: {e}");
         }
-    }
-
-    /// Короткое подтверждение изменения громкости. Звук не ставится поверх
-    /// ответа или объявления: иначе тик доиграл бы уже после речи и сбивал
-    /// с толку. Тик звучит на каждом реальном шаге, включая кнопки и
-    /// быстрые голосовые команды.
-    pub(super) fn volume_tick(&mut self, up: bool) {
-        if !self.dialog.state_chimes {
-            return;
-        }
-        if self.announcement.is_some() {
-            return;
-        }
-        if self.mode == Mode::Thinking && self.playback.is_playing() {
-            return;
-        }
-        let sound = if up {
-            ChimeSound::VolumeUp
-        } else {
-            ChimeSound::VolumeDown
-        };
-        let _ = self.play_chime(sound);
     }
 
     pub(super) fn on_command(&mut self, command: Command) {
@@ -116,7 +93,7 @@ impl App {
         if self.mode == Mode::Idle && self.playback.is_playing() {
             tracing::info!("глобальная пауза: остаточная озвучка");
             self.playback.stop();
-            self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
+            let _ = self.ui.send(UiEvent::Notice(UiNotice::Stopped));
             return;
         }
         match stop_target(self.mode, youtube_playing || music_playing) {
@@ -153,12 +130,12 @@ impl App {
                     if self.mode == Mode::Listening {
                         self.enter_idle(IdleReason::Stopped);
                     } else {
-                        self.feedback(ChimeSound::Stopped, UiNotice::Stopped);
+                        let _ = self.ui.send(UiEvent::Notice(UiNotice::Stopped));
                     }
                 } else if self.mode == Mode::Listening {
                     self.enter_idle(IdleReason::Error);
                 } else {
-                    self.feedback(ChimeSound::Error, UiNotice::Error);
+                    self.error_feedback();
                 }
             }
             StopTarget::None => self.dismiss_ringing_alarm(),
