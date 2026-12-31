@@ -5,7 +5,7 @@
 //!   с характеристиками RX (write) и TX (read, notify);
 //! - включает LE-рекламу с именем `MuseGadgetXXXXXX` и флагом `0xFFFF: [0x00]`;
 //! - передаёт входящие пакеты в [`SetupController`] и отправляет чанкированные ответы;
-//! - при выходе восстанавливает исходные `Alias` и `Pairable` адаптера.
+//! - имя задаётся только для BLE-рекламы, без изменения системного Alias и Pairable.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -78,10 +78,10 @@ impl GattAppObject {
         // Service
         let service_path = ObjectPath::try_from(SERVICE_PATH)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let rx_path = ObjectPath::try_from(RX_PATH)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let tx_path = ObjectPath::try_from(TX_PATH)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let rx_path =
+            ObjectPath::try_from(RX_PATH).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let tx_path =
+            ObjectPath::try_from(TX_PATH).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
 
         let mut svc_props: PropsMap = HashMap::new();
         svc_props.insert("UUID".into(), owned_str(SERVICE_UUID));
@@ -311,23 +311,9 @@ pub async fn run_ble_pairing_server(
     let adapter_path = find_le_adapter(&conn).await?;
     tracing::info!("Muse BLE: используем адаптер {adapter_path} ({ble_name})");
 
-    // Сохраняем текущие настройки адаптера, чтобы восстановить при выходе.
-    let saved_alias: Option<String> = get_adapter_prop(&conn, &adapter_path, "Alias").await.ok();
-    let saved_pairable: Option<bool> = get_adapter_prop(&conn, &adapter_path, "Pairable").await.ok();
-
     set_adapter_prop(&conn, &adapter_path, "Powered", Value::from(true))
         .await
         .context("не удалось включить Bluetooth-адаптер")?;
-    set_adapter_prop(
-        &conn,
-        &adapter_path,
-        "Alias",
-        Value::from(ble_name.as_str()),
-    )
-    .await
-    .context("не удалось задать Alias адаптера")?;
-    let _ = set_adapter_prop(&conn, &adapter_path, "Pairable", Value::from(false)).await;
-
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BleEvent>();
     let tx_shared = Arc::new(Mutex::new(TxShared::default()));
 
@@ -402,7 +388,7 @@ pub async fn run_ble_pairing_server(
         )
         .await
     {
-        cleanup_bluez(&conn, &adapter_path, saved_alias, saved_pairable).await;
+        cleanup_bluez(&conn, &adapter_path).await;
         dev_watch.abort();
         return Err(anyhow::anyhow!("RegisterApplication: {e}"));
     }
@@ -418,7 +404,7 @@ pub async fn run_ble_pairing_server(
         )
         .await
     {
-        cleanup_bluez(&conn, &adapter_path, saved_alias, saved_pairable).await;
+        cleanup_bluez(&conn, &adapter_path).await;
         dev_watch.abort();
         return Err(anyhow::anyhow!("RegisterAdvertisement: {e}"));
     }
@@ -552,11 +538,16 @@ pub async fn run_ble_pairing_server(
     }
 
     dev_watch.abort();
-    cleanup_bluez(&conn, &adapter_path, saved_alias, saved_pairable).await;
+    cleanup_bluez(&conn, &adapter_path).await;
     Ok(outcome)
 }
 
-async fn send_chunked(conn: &Connection, shared: &Arc<Mutex<TxShared>>, payload: &[u8], mtu: usize) {
+async fn send_chunked(
+    conn: &Connection,
+    shared: &Arc<Mutex<TxShared>>,
+    payload: &[u8],
+    mtu: usize,
+) {
     let packets = match encode_chunks(payload, mtu) {
         Ok(p) => p,
         Err(e) => {
@@ -627,24 +618,6 @@ async fn find_le_adapter(conn: &Connection) -> Result<String> {
     })
 }
 
-async fn get_adapter_prop<T>(conn: &Connection, adapter: &str, name: &str) -> Result<T>
-where
-    T: TryFrom<OwnedValue>,
-    T::Error: std::fmt::Display,
-{
-    let reply = conn
-        .call_method(
-            Some(BLUEZ_SERVICE),
-            adapter,
-            Some(DBUS_PROP_IFACE),
-            "Get",
-            &(ADAPTER_IFACE, name),
-        )
-        .await?;
-    let v: OwnedValue = reply.body().deserialize()?;
-    T::try_from(v).map_err(|e| anyhow::anyhow!("{e}"))
-}
-
 async fn set_adapter_prop(
     conn: &Connection,
     adapter: &str,
@@ -662,12 +635,7 @@ async fn set_adapter_prop(
     Ok(())
 }
 
-async fn cleanup_bluez(
-    conn: &Connection,
-    adapter_path: &str,
-    saved_alias: Option<String>,
-    saved_pairable: Option<bool>,
-) {
+async fn cleanup_bluez(conn: &Connection, adapter_path: &str) {
     if let Ok(p) = ObjectPath::try_from(ADV_PATH) {
         let _ = conn
             .call_method(
@@ -689,12 +657,6 @@ async fn cleanup_bluez(
                 &(p,),
             )
             .await;
-    }
-    if let Some(alias) = saved_alias {
-        let _ = set_adapter_prop(conn, adapter_path, "Alias", Value::from(alias.as_str())).await;
-    }
-    if let Some(pairable) = saved_pairable {
-        let _ = set_adapter_prop(conn, adapter_path, "Pairable", Value::from(pairable)).await;
     }
     let os = conn.object_server();
     let _ = os.remove::<AdvertisementObject, _>(ADV_PATH).await;

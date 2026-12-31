@@ -21,7 +21,7 @@ mod tests {
         ControlConfig, McpClientConfig, McpClientTransport, McpServerConfig, PermissionTier,
         ToolsConfig,
     };
-    use petrovich_core::ports::{Chime, ChimeSound, VolumeControl, VolumeStatus};
+    use petrovich_core::ports::{VolumeControl, VolumeStatus};
     use petrovich_core::Secrets;
     use petrovich_tools::{AlarmManager, TimerManager, ToolContext, Web};
     use serde_json::{json, Value};
@@ -45,13 +45,6 @@ mod tests {
         }
         fn step(&self, delta: i32) -> petrovich_core::Result<VolumeStatus> {
             self.set_percent(45 + delta)
-        }
-    }
-
-    struct DummyChime;
-    impl Chime for DummyChime {
-        fn play(&self, _name: ChimeSound) -> petrovich_core::Result<()> {
-            Ok(())
         }
     }
 
@@ -102,7 +95,6 @@ mod tests {
             TimerManager::new(ui_tx.clone(), ann_tx),
             AlarmManager::new(ui_tx.clone(), al_tx),
             Web::new(5_000, 65_536, false).unwrap(),
-            Arc::new(DummyChime),
             ui_tx,
             ToolsConfig::default(),
             5,

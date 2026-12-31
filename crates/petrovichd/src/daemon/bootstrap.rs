@@ -44,9 +44,7 @@ use crate::youtube::YouTubePlayer;
 
 use super::dialog::TurnEvent;
 use super::mcp_bridge::{DaemonBuiltinRunner, DaemonStationBridge};
-use super::settings::{
-    heartbeat_path, load_settings, volume_worker, CpuMeter, Settings, VolumeUpdate,
-};
+use super::settings::{heartbeat_path, load_settings, volume_worker, CpuMeter, Settings};
 use super::state::{IdleReason, Mode};
 use super::App;
 
@@ -62,7 +60,7 @@ pub(super) struct RuntimeHandles {
     pub(super) task_rx: mpsc::Receiver<TurnEvent>,
     pub(super) speech_rx: mpsc::UnboundedReceiver<u64>,
     pub(super) ipc_rx: mpsc::Receiver<ControlRequest>,
-    pub(super) volume_results: mpsc::Receiver<VolumeUpdate>,
+    pub(super) volume_results: mpsc::Receiver<i32>,
     pub(super) pid: PathBuf,
     pub(super) heartbeat: PathBuf,
     _ipc_guard: Option<ipc::IpcGuard>,
@@ -131,7 +129,6 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         timers,
         alarms.clone(),
         web,
-        chime.clone(),
         ui_tx.clone(),
         memory.clone(),
         schedule_notice_tx.clone(),
@@ -149,7 +146,7 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
     .for_voice(&cfg.tts.model, &cfg.tts.voice);
 
     let routines = crate::routines::Routines::open(cfg.daemon.state_dir.join("routines.json"))?;
-    let notices = routines.spawn(tools.clone().with_volume_chimes(false));
+    let notices = routines.spawn(tools.clone());
     let routine_tool = routines.clone().into_tool(tools.clone());
     tools = tools.with_routines(routine_tool);
 
@@ -303,7 +300,7 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         youtube,
         alarms,
         pre_roll: VecDeque::new(),
-        progress_at: None,
+        live_pre_roll: VecDeque::new(),
         pre_roll_samples: (cfg.audio.sample_rate as u64 * cfg.vad.activation_pre_roll_ms / 1000)
             as usize,
         vad_pre_roll_samples: (cfg.audio.sample_rate as u64 * cfg.vad.pre_roll_ms / 1000) as usize,
@@ -338,6 +335,7 @@ pub(super) async fn bootstrap(loaded: LoadedConfig) -> Result<(App, RuntimeHandl
         executor,
         mcp_clients,
         mcp_server_addr,
+        live: None,
     };
     app.detect_ctrl.set_muted(app.muted);
     let _ = app.ui.send(UiEvent::Muted(app.muted));
@@ -641,7 +639,6 @@ async fn build_tools(
     timers: TimerManager,
     alarms: AlarmManager,
     web: Web,
-    chime: Arc<LocalChime>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     memory: Option<SharedMemory>,
     schedule_notice_tx: mpsc::Sender<String>,
@@ -654,13 +651,11 @@ async fn build_tools(
         timers,
         alarms,
         web,
-        chime,
         ui_tx,
         tools_cfg.clone(),
         cfg.hardware.volume_step,
     )
-    .with_scheduler(scheduler)
-    .with_volume_chimes(cfg.dialog.state_chimes);
+    .with_scheduler(scheduler);
 
     let plugin_runtime = PluginRuntime::from_config(
         cfg.plugins_state_dir(),

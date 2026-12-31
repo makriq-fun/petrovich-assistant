@@ -241,40 +241,51 @@ impl YouTubePlayer {
     async fn start_with(
         &self,
         client: &reqwest::Client,
-        query: &str,
+        video_id: &str,
+        title: &str,
+        author: &str,
         profile: ClientProfile,
         visitor: Option<&str>,
-    ) -> Result<(String, String, String, u64, Media)> {
-        let (video_id, mut title, mut author) = match extract_video_id(query) {
-            Some(id) => (id, String::new(), String::new()),
-            None => search(client, query).await?,
+    ) -> Result<(String, String, u64, Media)> {
+        let info = video_info(client, video_id, profile, visitor).await?;
+        let mut title = if title.is_empty() {
+            info.title
+        } else {
+            title.to_owned()
         };
-        let (duration_ms, stream) = match video_info(client, &video_id, profile, visitor).await {
-            Ok(info) => {
-                if title.is_empty() {
-                    title = info.title;
-                    author = info.author;
-                }
-                (info.duration_ms, info.stream)
-            }
-            Err(e) => return Err(e),
+        let author = if author.is_empty() {
+            info.author
+        } else {
+            author.to_owned()
         };
         if title.is_empty() {
-            title = video_id.clone();
+            title = video_id.to_owned();
         }
-        let media = match stream {
+        let media = match info.stream {
             Stream::Hls(master) => Media::Hls(audio_segments(client, &master).await?),
             Stream::Dash(dash) => Media::Dash(dash),
         };
-        Ok((video_id, title, author, duration_ms, media))
+        Ok((title, author, info.duration_ms, media))
     }
 
-    /// Разрешает ролик: сначала visionOS с `visitorData` (он даёт HLS и
-    /// длинным роликам), потом IOS, затем то же через TLS 1.2, если
-    /// TLS 1.3 режут.
+    /// Разрешает ролик: ищет один раз, затем перебирает клиентов (сначала
+    /// visionOS с `visitorData`, потом IOS, затем через TLS 1.2).
+    /// Предпочитает HLS; DASH сохраняется как резерв, если HLS ни один клиент не дал.
     async fn start(&self, query: &str) -> Result<Resolved> {
         let primary = self.client.clone();
         let fallback = self.tls12.clone();
+        let (video_id, search_title, search_author) = match extract_video_id(query) {
+            Some(id) => (id, String::new(), String::new()),
+            None => match search(&primary, query).await {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::debug!(
+                        "youtube: поиск через primary не удался ({e:#}), пробую TLS 1.2"
+                    );
+                    search(&fallback, query).await?
+                }
+            },
+        };
         let visitor = self.visitor_data(&primary).await;
         let attempts = [
             (primary.clone(), ClientProfile::VisionOs, visitor.clone()),
@@ -283,14 +294,22 @@ impl YouTubePlayer {
             (fallback, ClientProfile::Ios, None),
         ];
         let mut last: Option<anyhow::Error> = None;
+        let mut dash_fallback: Option<Resolved> = None;
         for (client, profile, visitor) in attempts {
             match self
-                .start_with(&client, query, profile, visitor.as_deref())
+                .start_with(
+                    &client,
+                    &video_id,
+                    &search_title,
+                    &search_author,
+                    profile,
+                    visitor.as_deref(),
+                )
                 .await
             {
-                Ok((video_id, title, author, duration_ms, media)) => {
-                    return Ok(Resolved {
-                        video_id,
+                Ok((title, author, duration_ms, media)) => {
+                    let resolved = Resolved {
+                        video_id: video_id.clone(),
                         title,
                         author,
                         duration_ms,
@@ -298,13 +317,25 @@ impl YouTubePlayer {
                         client,
                         profile,
                         visitor,
-                    });
+                    };
+                    if matches!(resolved.media, Media::Hls(_)) {
+                        return Ok(resolved);
+                    }
+                    tracing::debug!(
+                        "youtube: {profile:?} вернул DASH, ищу HLS среди оставшихся клиентов"
+                    );
+                    if dash_fallback.is_none() {
+                        dash_fallback = Some(resolved);
+                    }
                 }
                 Err(e) => {
                     tracing::debug!("youtube: {profile:?} не сработал: {e:#}");
                     last = Some(e);
                 }
             }
+        }
+        if let Some(resolved) = dash_fallback {
+            return Ok(resolved);
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("YouTube: не удалось разрешить ролик")))
     }

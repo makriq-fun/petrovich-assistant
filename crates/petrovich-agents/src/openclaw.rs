@@ -11,15 +11,17 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use petrovich_control::UntrustedGuard;
 use petrovich_core::config::{AgentConfig, AgentTransport, AgentType};
 use petrovich_core::Secrets;
+use petrovich_tools::ControlAction;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::types::{
-    build_http_client, Agent, AgentCapabilities, AgentConnectionState, AgentMessage, AgentResponse,
+    build_http_client, connect_ws_with_headers, effective_proxy, execute_guarded_tool,
+    parse_tool_args, Agent, AgentCapabilities, AgentConnectionState, AgentMessage, AgentResponse,
     AgentRuntimeStatus, AgentTurnContext,
 };
 
@@ -30,6 +32,7 @@ pub struct OpenClawAgent {
     id: String,
     cfg: AgentConfig,
     base_url: String,
+    proxy: String,
     token: Option<String>,
     http: reqwest::Client,
     session_key: String,
@@ -58,6 +61,7 @@ impl OpenClawAgent {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             });
+        let proxy = effective_proxy(&cfg.proxy, default_proxy);
         let http = build_http_client(&cfg.proxy, default_proxy, cfg.timeout_ms)?;
         let id = id.into();
         let session_key = format!("petrovich:{id}");
@@ -65,6 +69,7 @@ impl OpenClawAgent {
             id,
             cfg,
             base_url,
+            proxy,
             token,
             http,
             session_key,
@@ -94,19 +99,14 @@ impl OpenClawAgent {
 
     async fn send_over_ws(&self, ctx: &AgentTurnContext, text: &str) -> Result<String> {
         let ws_url = self.cfg.ws_url.trim();
-        let mut req = ws_url
-            .into_client_request()
-            .with_context(|| format!("OpenClaw WS URL: {ws_url}"))?;
+        let mut headers = Vec::new();
         if let Some(tok) = &self.token {
-            req.headers_mut()
-                .insert("Authorization", format!("Bearer {tok}").parse()?);
+            headers.push(("Authorization".to_owned(), format!("Bearer {tok}")));
         }
         let connect_timeout = Duration::from_millis(self.cfg.timeout_ms.min(15_000));
-        let (mut ws, _) =
-            tokio::time::timeout(connect_timeout, tokio_tungstenite::connect_async(req))
-                .await
-                .context("тайм-аут подключения к OpenClaw Gateway WS")?
-                .context("подключение к OpenClaw Gateway WS")?;
+        let mut ws = connect_ws_with_headers(ws_url, &self.proxy, connect_timeout, &headers)
+            .await
+            .context("подключение к OpenClaw Gateway WS")?;
 
         let req_id = uuid::Uuid::new_v4().to_string();
         let payload = json!({
@@ -183,7 +183,11 @@ impl OpenClawAgent {
         Ok(answer.trim().to_owned())
     }
 
-    async fn send_over_http(&self, ctx: &AgentTurnContext, text: &str) -> Result<String> {
+    async fn send_over_http(
+        &self,
+        ctx: &AgentTurnContext,
+        text: &str,
+    ) -> Result<(String, Option<ControlAction>)> {
         let mut messages: Vec<Value> = Vec::new();
         if let Some(sys) = &self.cfg.system_prompt {
             if !sys.trim().is_empty() {
@@ -207,6 +211,8 @@ impl OpenClawAgent {
 
         let url = self.chat_url();
         let mut final_text = String::new();
+        let mut control: Option<ControlAction> = None;
+        let mut guard = UntrustedGuard::new();
 
         for _ in 0..MAX_TOOL_ROUNDS {
             if ctx.is_cancelled() {
@@ -258,14 +264,12 @@ impl OpenClawAgent {
                         .pointer("/function/name")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let args = call
-                        .pointer("/function/arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}");
-                    let output = match ctx.executor.execute(&ctx.caller, name, args, false).await {
-                        Ok(res) => res.content,
-                        Err(e) => format!("Ошибка инструмента {name}: {e:#}"),
-                    };
+                    let args = parse_tool_args(call.pointer("/function/arguments"));
+                    let (output, ctrl, _) =
+                        execute_guarded_tool(ctx, &mut guard, name, &args).await;
+                    if control.is_none() {
+                        control = ctrl;
+                    }
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": call_id,
@@ -283,7 +287,7 @@ impl OpenClawAgent {
                 .to_owned();
             break;
         }
-        Ok(final_text)
+        Ok((final_text, control))
     }
 }
 
@@ -313,6 +317,7 @@ impl Agent for OpenClawAgent {
         AgentCapabilities {
             text_dialog: true,
             native_voice: false,
+            full_duplex: false,
             own_memory: true,
             background_tasks: true,
             proactive_notifications: true,
@@ -346,21 +351,24 @@ impl Agent for OpenClawAgent {
         let use_ws = !self.cfg.ws_url.trim().is_empty()
             && (self.cfg.transport == AgentTransport::Websocket
                 || self.cfg.base_url.trim().is_empty());
-        let reply = if use_ws {
-            self.send_over_ws(ctx, text).await?
+        let (reply, control) = if use_ws {
+            (self.send_over_ws(ctx, text).await?, None)
         } else {
             self.send_over_http(ctx, text).await?
         };
-        let mut h = self.history.write().await;
-        h.push(AgentMessage::now("user", text));
-        h.push(AgentMessage::now("assistant", &reply));
-        let limit = self.cfg.history_turns.max(1) * 2;
-        if h.len() > limit {
-            let drain = h.len() - limit;
-            h.drain(..drain);
+        if !reply.is_empty() {
+            let mut h = self.history.write().await;
+            h.push(AgentMessage::now("user", text));
+            h.push(AgentMessage::now("assistant", &reply));
+            let limit = self.cfg.history_turns.max(1) * 2;
+            if h.len() > limit {
+                let drain = h.len() - limit;
+                h.drain(..drain);
+            }
         }
         Ok(AgentResponse {
             text: reply,
+            control,
             keep_listening: true,
             ..AgentResponse::default()
         })
@@ -383,7 +391,7 @@ mod tests {
 
     use petrovich_control::{AuthorizedToolExecutor, CallerIdentity, PermissionEngine};
     use petrovich_core::config::{ControlConfig, PermissionTier, ToolsConfig};
-    use petrovich_core::ports::{Chime, ChimeSound, VolumeControl, VolumeStatus};
+    use petrovich_core::ports::{VolumeControl, VolumeStatus};
     use petrovich_tools::{AlarmManager, TimerManager, ToolContext, Web};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
@@ -408,12 +416,6 @@ mod tests {
             self.set_percent(50 + delta)
         }
     }
-    struct DummyChime;
-    impl Chime for DummyChime {
-        fn play(&self, _name: ChimeSound) -> petrovich_core::Result<()> {
-            Ok(())
-        }
-    }
 
     fn make_executor() -> AuthorizedToolExecutor {
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
@@ -425,7 +427,6 @@ mod tests {
             TimerManager::new(ui_tx.clone(), a_tx),
             AlarmManager::new(ui_tx.clone(), al_tx),
             Web::new(5_000, 65_536, false).unwrap(),
-            Arc::new(DummyChime),
             ui_tx,
             ToolsConfig::default(),
             5,
@@ -487,6 +488,7 @@ mod tests {
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             notifications: notify_tx,
             speak: false,
+            audio_tx: None,
         };
         let resp = agent.send_text(&ctx, "Привет").await.unwrap();
         assert_eq!(resp.text, "Привет от OpenClaw!");

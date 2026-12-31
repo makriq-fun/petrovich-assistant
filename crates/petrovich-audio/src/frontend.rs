@@ -564,10 +564,12 @@ impl AudioFrontend {
         while self.pending_frames >= chunk {
             let mic_len = chunk * mic_ch;
             let spk_len = chunk * spk_ch;
-            let mics: Vec<f32> = self.pending_mics.drain(..mic_len).collect();
-            let spk: Vec<f32> = self.pending_spk.drain(..spk_len).collect();
+            // VQE использует входные срезы только в течение вызова.
+            let result = vqe.process(&self.pending_mics[..mic_len], &self.pending_spk[..spk_len]);
+            self.pending_mics.drain(..mic_len);
+            self.pending_spk.drain(..spk_len);
             self.pending_frames -= chunk;
-            if let Err(e) = vqe.process(&mics, &spk) {
+            if let Err(e) = result {
                 tracing::warn!("VQE: {e:#}; переключаюсь на собственный DSP");
                 self.vqe = None;
                 self.pending_mics.clear();

@@ -265,10 +265,9 @@ impl McpDispatcher {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let confirmed = params
-            .get("_confirmed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        // Признак подтверждения от самого клиента никогда не принимаем:
+        // подтверждение может исходить только от владельца Станции.
+        let confirmed = false;
 
         if name.starts_with("station_") && self.expose_station_controls {
             if let Some(station) = &self.station {
@@ -433,11 +432,14 @@ impl McpDispatcher {
                 )
             }
         };
-        if let PermissionDecision::Deny(reason) =
-            self.executor
-                .check_permission(&self.caller, permission_tool, false)
+        match self
+            .executor
+            .check_permission(&self.caller, permission_tool, false)
         {
-            return JsonRpcResponse::err(id, ERR_INTERNAL, reason);
+            PermissionDecision::Allow => {}
+            PermissionDecision::Deny(reason) | PermissionDecision::RequireConfirmation(reason) => {
+                return JsonRpcResponse::err(id, ERR_INTERNAL, reason);
+            }
         }
 
         let val = match uri {
@@ -527,6 +529,17 @@ async fn serve(listener: TcpListener, token: Option<String>, dispatcher: Arc<Mcp
             }
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let _ = write_http(
+                    &mut stream,
+                    503,
+                    "application/json; charset=utf-8",
+                    None,
+                    br#"{"error":"service_unavailable"}"#,
+                )
+                .await;
+            });
             continue;
         };
         let token = token.clone();
@@ -594,15 +607,21 @@ async fn handle_http_conn(
     let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
 
     let mut content_length = 0usize;
+    let mut bad_content_length = false;
     let mut auth = None::<String>;
     let mut session_id = None::<String>;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_length = n,
+                    Err(_) => bad_content_length = true,
+                }
             } else if k.eq_ignore_ascii_case("authorization") {
-                if let Some(tok) = v.trim().strip_prefix("Bearer ") {
-                    auth = Some(tok.trim().to_owned());
+                if let Some((scheme, tok)) = v.trim().split_once(' ') {
+                    if scheme.eq_ignore_ascii_case("bearer") && !tok.trim().is_empty() {
+                        auth = Some(tok.trim().to_owned());
+                    }
                 }
             } else if k.eq_ignore_ascii_case("x-token") {
                 auth = Some(v.trim().to_owned());
@@ -610,6 +629,17 @@ async fn handle_http_conn(
                 session_id = Some(v.trim().to_owned());
             }
         }
+    }
+    if bad_content_length {
+        write_http(
+            &mut stream,
+            400,
+            "text/plain",
+            None,
+            b"Invalid Content-Length",
+        )
+        .await?;
+        return Ok(());
     }
     if content_length > MAX_HTTP_BYTES {
         write_http(&mut stream, 413, "text/plain", None, b"Payload Too Large").await?;
@@ -764,6 +794,7 @@ async fn write_http(
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let mut header = format!(
@@ -780,4 +811,164 @@ async fn write_http(
     }
     stream.shutdown().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use petrovich_control::PermissionEngine;
+    use petrovich_core::config::{
+        ControlConfig, PermissionRuleConfig, PermissionTier, ToolsConfig,
+    };
+    use petrovich_core::ports::{VolumeControl, VolumeStatus};
+    use petrovich_tools::{AlarmManager, TimerManager, ToolContext, Web};
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    struct DummyVol;
+    impl VolumeControl for DummyVol {
+        fn get(&self) -> petrovich_core::Result<VolumeStatus> {
+            Ok(VolumeStatus {
+                percent: 40,
+                muted: false,
+            })
+        }
+        fn set_percent(&self, percent: i32) -> petrovich_core::Result<VolumeStatus> {
+            Ok(VolumeStatus {
+                percent,
+                muted: false,
+            })
+        }
+        fn step(&self, delta: i32) -> petrovich_core::Result<VolumeStatus> {
+            self.set_percent(40 + delta)
+        }
+    }
+
+    struct DummyBridge;
+    #[async_trait]
+    impl StationBridge for DummyBridge {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({"ok": true}))
+        }
+        async fn say(&self, _text: String) -> Result<String> {
+            Ok("ok".into())
+        }
+        async fn ask(&self, _agent: Option<String>, _text: String, _speak: bool) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn agents_list(&self) -> Result<Value> {
+            Ok(json!([]))
+        }
+        async fn agent_switch(&self, _id: String) -> Result<String> {
+            Ok("ok".into())
+        }
+        async fn agent_start_task(&self, _agent: String, _task: String) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn notify(&self, _agent: Option<String>, _text: String) -> Result<String> {
+            Ok("ok".into())
+        }
+        async fn timers_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn memory_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn history_json(&self, _agent: Option<String>) -> Result<Value> {
+            Ok(json!([]))
+        }
+    }
+
+    fn test_dispatcher() -> McpDispatcher {
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (a_tx, _a_rx) = mpsc::channel(4);
+        let (al_tx, _al_rx) = mpsc::channel(4);
+        let tools = ToolContext::new(
+            Arc::new(DummyVol),
+            None,
+            TimerManager::new(ui_tx.clone(), a_tx),
+            AlarmManager::new(ui_tx.clone(), al_tx),
+            Web::new(5_000, 65_536, false).unwrap(),
+            ui_tx,
+            ToolsConfig::default(),
+            5,
+        );
+        let perms = {
+            let mut control = ControlConfig::default();
+            control.clients.insert(
+                "ext".into(),
+                PermissionRuleConfig {
+                    tier: PermissionTier::StationControl,
+                    require_confirmation: vec!["volume".into(), "station_status".into()],
+                    ..Default::default()
+                },
+            );
+            PermissionEngine::new(control, BTreeMap::new(), PermissionTier::User)
+        };
+        let executor = AuthorizedToolExecutor::new(tools, perms);
+        McpDispatcher::new(executor, Some(Arc::new(DummyBridge)), "ext", true)
+    }
+
+    #[tokio::test]
+    async fn ignores_client_confirmed_flag_and_blocks_resource_requiring_confirmation() {
+        let dispatcher = test_dispatcher();
+        let call_resp = dispatcher
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "volume",
+                    "arguments": {"action": "set", "value": 80},
+                    "_confirmed": true,
+                })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(call_resp.result.unwrap()["isError"], true);
+
+        let res_resp = dispatcher
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(2)),
+                method: "resources/read".into(),
+                params: Some(json!({ "uri": "station://status" })),
+            })
+            .await
+            .unwrap();
+        assert!(res_resp.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn accepts_case_insensitive_bearer_and_rejects_bad_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dispatcher = Arc::new(test_dispatcher());
+        let task = tokio::spawn(serve(listener, Some("secret-token-123".into()), dispatcher));
+
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: bearer secret-token-123\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        s2.write_all(
+            b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: nope\r\nAuthorization: Bearer secret-token-123\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out2 = String::new();
+        s2.read_to_string(&mut out2).await.unwrap();
+        assert!(out2.starts_with("HTTP/1.1 400"), "{out2}");
+
+        task.abort();
+    }
 }

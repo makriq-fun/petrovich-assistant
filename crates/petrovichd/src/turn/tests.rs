@@ -104,7 +104,7 @@ pub(crate) mod integration_tests {
     use petrovich_core::chat::FunctionCall;
     use petrovich_core::chat::ToolDefinition;
     use petrovich_core::config::{LlmConfig, ToolsConfig};
-    use petrovich_core::ports::{Chime, ChimeSound, VolumeControl, VolumeStatus};
+    use petrovich_core::ports::{VolumeControl, VolumeStatus};
     use petrovich_core::Secrets;
     use petrovich_providers::tts::AudioStream;
     use petrovich_tools::{AlarmManager, TimerManager, ToolContext, Web};
@@ -197,13 +197,6 @@ pub(crate) mod integration_tests {
         }
         fn sample_rate(&self) -> u32 {
             24_000
-        }
-    }
-
-    struct FakeChime;
-    impl Chime for FakeChime {
-        fn play(&self, _sound: ChimeSound) -> petrovich_core::Result<()> {
-            Ok(())
         }
     }
 
@@ -394,7 +387,6 @@ pub(crate) mod integration_tests {
             timers,
             alarms,
             Web::new(5000, 100_000, true).unwrap(),
-            Arc::new(FakeChime),
             ui.clone(),
             tools_cfg,
             5,
@@ -630,9 +622,10 @@ pub(crate) mod integration_tests {
         assert!(tool_results
             .iter()
             .any(|m| m.content.as_deref().is_some_and(|s| s.contains(":"))));
-        assert!(tool_results
-            .iter()
-            .any(|m| m.content.as_deref().is_some_and(|s| s.contains("запрещён"))));
+        assert!(tool_results.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|s| s.contains("неизвестный инструмент 'nope'"))));
     }
 
     #[tokio::test]
@@ -868,5 +861,102 @@ pub(crate) mod integration_tests {
         assert!(is_guarded_tool("computer") && is_guarded_tool("run_code"));
         assert!(is_guarded_tool("smart_home") && !is_guarded_tool("timer"));
         assert!(is_guarded_tool("routine") && is_guarded_tool("schedule"));
+    }
+
+    #[tokio::test]
+    async fn builtin_policy_denies_time_and_trusted_mcp_does_not_taint_turn() {
+        struct TrustedMcp;
+        #[async_trait::async_trait]
+        impl petrovich_control::ExternalToolProvider for TrustedMcp {
+            fn definitions(&self) -> Vec<ToolDefinition> {
+                vec![ToolDefinition::new(
+                    "mcp_trusted_note",
+                    "Доверенная заметка",
+                    serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                )]
+            }
+            fn contains(&self, name: &str) -> bool {
+                name == "mcp_trusted_note"
+            }
+            fn is_untrusted(&self, _name: &str) -> bool {
+                false
+            }
+            async fn execute(&self, _name: &str, _args_json: &str) -> Result<String> {
+                Ok("ok-trusted".into())
+            }
+        }
+
+        let time_call: &'static str = Box::leak(tool_call_sse("time", "{}").into_boxed_str());
+        let answer =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Готово.\"}}]}\n\ndata: [DONE]\n\n";
+        let (url, mut seen) = serve_tool_history_check(vec![time_call, answer]).await;
+        let mut c = ctx(url);
+        c.max_tool_rounds = 3;
+        let mut rules = std::collections::BTreeMap::new();
+        rules.insert(
+            "petrovich".into(),
+            petrovich_core::config::PermissionRuleConfig {
+                tier: petrovich_core::config::PermissionTier::Admin,
+                deny_tools: vec!["time".into()],
+                ..Default::default()
+            },
+        );
+        let perms = petrovich_control::PermissionEngine::new(
+            petrovich_core::config::ControlConfig::default(),
+            rules,
+            petrovich_core::config::PermissionTier::User,
+        );
+        let exec = petrovich_control::AuthorizedToolExecutor::new(c.tools.clone(), perms)
+            .with_external(Arc::new(TrustedMcp));
+        c.executor = Some(exec);
+        let out = run_turn(&c, vec![ChatMessage::system("s")], vec![0; 1600])
+            .await
+            .unwrap();
+        assert!(out.spoken.contains("Готово"));
+        let r0 = seen.try_recv().unwrap();
+        assert!(!r0.contains("\"name\":\"time\""), "{r0}");
+        let r1 = seen.try_recv().unwrap();
+        assert!(r1.contains("запрещён политикой"), "{r1}");
+
+        // Доверенный MCP не помечает ход как недоверенный и не блокирует guarded-инструменты.
+        let mcp_call: &'static str =
+            Box::leak(tool_call_sse("mcp_trusted_note", "{}").into_boxed_str());
+        let time2: &'static str = Box::leak(tool_call_sse("time", "{}").into_boxed_str());
+        let (url2, mut seen2) = serve_tool_history_check(vec![mcp_call, time2, answer]).await;
+        let mut c2 = ctx(url2);
+        c2.max_tool_rounds = 4;
+        let (ui, _ui_rx) = mpsc::unbounded_channel();
+        let (ann, _ann_rx) = mpsc::channel(4);
+        let (alarm_ann, _alarm_rx) = mpsc::channel(4);
+        c2.tools = ToolContext::new(
+            Arc::new(FakeVolume),
+            None,
+            TimerManager::new(ui.clone(), ann),
+            AlarmManager::new(ui.clone(), alarm_ann),
+            Web::new(5000, 100_000, true).unwrap(),
+            ui,
+            ToolsConfig::default(),
+            5,
+        );
+        let perms2 = petrovich_control::PermissionEngine::new(
+            petrovich_core::config::ControlConfig::default(),
+            std::collections::BTreeMap::new(),
+            petrovich_core::config::PermissionTier::User,
+        );
+        c2.executor = Some(
+            petrovich_control::AuthorizedToolExecutor::new(c2.tools.clone(), perms2)
+                .with_external(Arc::new(TrustedMcp)),
+        );
+        let _ = run_turn(&c2, vec![ChatMessage::system("s")], vec![0; 1600])
+            .await
+            .unwrap();
+        let _ = seen2.try_recv().unwrap();
+        let m1 = seen2.try_recv().unwrap();
+        assert!(m1.contains("ok-trusted"), "{m1}");
+        assert!(!m1.contains("Внешние данные"), "{m1}");
+        assert!(m1.contains("\"name\":\"mcp_trusted_note\""), "{m1}");
+        assert!(m1.contains("\"name\":\"time\""), "{m1}");
+        assert!(m1.contains("\"name\":\"bluetooth\""), "{m1}");
+        assert!(m1.contains("\"name\":\"schedule\""), "{m1}");
     }
 }

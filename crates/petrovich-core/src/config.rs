@@ -485,7 +485,7 @@ fn default_alarm_ring_s() -> u64 {
     300
 }
 fn default_alarm_repeat_s() -> u64 {
-    10
+    3
 }
 fn default_snooze_min() -> u64 {
     5

@@ -25,4 +25,8 @@ pub use keys::{ApiKeys, KeyAttempt};
 
 /// Версия демона и протокола конфигурации.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CONFIG_VERSION: u32 = 1;
+/// Короткий SHA коммита сборки (или `"unknown"` без `.git`).
+pub const GIT_SHA: &str = env!("PETROVICH_GIT_SHA");
+/// Полный идентификатор сборки (`<version>+<sha>`).
+pub const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("PETROVICH_GIT_SHA"));
+pub const CONFIG_VERSION: u32 = config::CONFIG_VERSION;

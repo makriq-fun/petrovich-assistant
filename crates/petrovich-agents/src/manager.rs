@@ -130,6 +130,14 @@ impl AgentManager {
         agent.config().color.as_deref().and_then(parse_hex_color)
     }
 
+    pub fn len(&self) -> usize {
+        self.agents.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<dyn Agent>> {
         self.agents
             .read()
@@ -183,23 +191,22 @@ impl AgentManager {
         Ok(agent)
     }
 
-    /// Анализирует распознанную фразу: переключение или прямое обращение к другому агенту.
-    ///
-    /// Примеры:
-    /// - «Переключись на Мусю» / «Позови Дота» / «Включи Джарвиса» → `VoiceRoute::SwitchOnly`
-    /// - «Муся, подбери мне варианты путешествия» → `VoiceRoute::Addressed`
-    /// - «Спроси у Дота, какие сегодня встречи» → `VoiceRoute::Addressed`
-    pub fn route_voice_text(&self, text: &str) -> VoiceRoute {
+    /// Явная команда переключения активного агента («переключись на Петровича» и т.п.).
+    /// Используется в том числе во время полнодуплексной Live-сессии без ложных срабатываний.
+    pub fn explicit_switch(&self, text: &str) -> Option<(String, String)> {
         if !self.voice_routing.load(Ordering::Relaxed) {
-            return VoiceRoute::Active;
+            return None;
         }
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return VoiceRoute::Active;
+        let mut lower = text.trim().to_lowercase();
+        if lower.is_empty() {
+            return None;
         }
-        let lower = trimmed.to_lowercase();
-
-        // 1. Явные команды переключения активного агента.
+        // Снимаем возможное обращение к текущему агенту в начале («Джемини, переключись на Петровича»).
+        if let Some((agent, remainder)) = self.match_leading_agent(&lower) {
+            if !remainder.is_empty() && agent.id() == self.active_id() {
+                lower = remainder.to_lowercase();
+            }
+        }
         let switch_prefixes = [
             "переключись на ",
             "переключи на ",
@@ -215,12 +222,33 @@ impl AgentManager {
                     .trim()
                     .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
                 if let Some(agent) = self.resolve_inflected(candidate) {
-                    return VoiceRoute::SwitchOnly {
-                        agent_id: agent.id().to_owned(),
-                        agent_name: agent.display_name().to_owned(),
-                    };
+                    return Some((agent.id().to_owned(), agent.display_name().to_owned()));
                 }
             }
+        }
+        None
+    }
+
+    /// Анализирует распознанную фразу: переключение или прямое обращение к другому агенту.
+    ///
+    /// Примеры:
+    /// - «Переключись на Мусю» / «Позови Дота» / «Включи Джарвиса» → `VoiceRoute::SwitchOnly`
+    /// - «Муся, подбери мне варианты путешествия» → `VoiceRoute::Addressed`
+    /// - «Спроси у Дота, какие сегодня встречи» → `VoiceRoute::Addressed`
+    pub fn route_voice_text(&self, text: &str) -> VoiceRoute {
+        if !self.voice_routing.load(Ordering::Relaxed) {
+            return VoiceRoute::Active;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return VoiceRoute::Active;
+        }
+        // 1. Явные команды переключения активного агента.
+        if let Some((agent_id, agent_name)) = self.explicit_switch(trimmed) {
+            return VoiceRoute::SwitchOnly {
+                agent_id,
+                agent_name,
+            };
         }
 
         // 2. Косвенное обращение: «спроси у Муси ...» / «передай Доту ...».
@@ -387,6 +415,7 @@ impl AgentManager {
             cancelled: Arc::new(AtomicBool::new(false)),
             notifications: notify_tx.clone(),
             speak: false,
+            audio_tx: None,
         };
 
         tokio::spawn(async move {

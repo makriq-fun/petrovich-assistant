@@ -306,9 +306,8 @@ impl AgentsConfig {
     /// встроенного агента `petrovich`, если пользователь не задал другой `builtin`.
     pub fn effective_entries(&self) -> BTreeMap<String, AgentConfig> {
         let mut map = self.entries.clone();
-        let has_default = map.contains_key(&self.default);
         let has_builtin = map.values().any(|a| a.kind == AgentType::Builtin);
-        if !has_default && self.default == "petrovich" && !has_builtin {
+        if !has_builtin && !map.contains_key("petrovich") {
             map.insert(
                 "petrovich".into(),
                 AgentConfig {

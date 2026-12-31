@@ -205,7 +205,9 @@ impl MuseIdentity {
         let parts: Vec<&str> = mac.split(':').collect();
         parts.len() == 6
             && parts.iter().all(|p| {
-                p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                p.len() == 2
+                    && p.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
     }
 
@@ -460,7 +462,7 @@ impl PairingSession {
             "pairing_auth": AUTH_COMMUNITY,
             "pairing_auth_epoch": 0,
             "pairing_policy": POLICY_APP,
-            "build_sha": "",
+            "build_sha": petrovich_core::GIT_SHA,
             "network_ready": network_ready,
         })
     }
@@ -471,7 +473,10 @@ impl PairingSession {
     }
 
     pub fn confirmed(&mut self) -> bool {
-        matches!(self.state(), PairingState::Ready | PairingState::Provisioning)
+        matches!(
+            self.state(),
+            PairingState::Ready | PairingState::Provisioning
+        )
     }
 
     pub fn reset(&mut self) {
@@ -524,7 +529,8 @@ impl PairingSession {
             .get("mobile_nonce")
             .and_then(Value::as_str)
             .ok_or(ERROR_INVALID_HELLO)?;
-        let mobile_pub = b64url_decode(mobile_pub_b64, MAX_B64_CHARS).map_err(|_| ERROR_INVALID_HELLO)?;
+        let mobile_pub =
+            b64url_decode(mobile_pub_b64, MAX_B64_CHARS).map_err(|_| ERROR_INVALID_HELLO)?;
         let mobile_nonce =
             b64url_decode(mobile_nonce_b64, MAX_B64_CHARS).map_err(|_| ERROR_INVALID_HELLO)?;
         if mobile_pub.len() != P256_POINT_BYTES
@@ -628,13 +634,10 @@ impl PairingSession {
                 self.reset();
                 ERROR_DECRYPT
             })?;
-        let tag_b64 = envelope
-            .get("tag")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                self.reset();
-                ERROR_DECRYPT
-            })?;
+        let tag_b64 = envelope.get("tag").and_then(Value::as_str).ok_or_else(|| {
+            self.reset();
+            ERROR_DECRYPT
+        })?;
         let ciphertext = b64url_decode(ct_b64, MAX_CIPHERTEXT_B64_CHARS).map_err(|_| {
             self.reset();
             ERROR_DECRYPT
@@ -679,7 +682,10 @@ impl PairingSession {
     pub fn handle_client_finished(&mut self, cmd: &Value) -> u64 {
         let exact = cmd
             .as_object()
-            .map(|o| o.len() == 1 && o.get("action").and_then(Value::as_str) == Some("pairing_client_finished"))
+            .map(|o| {
+                o.len() == 1
+                    && o.get("action").and_then(Value::as_str) == Some("pairing_client_finished")
+            })
             .unwrap_or(false);
         let ok = exact
             && !self.expire()
@@ -786,7 +792,9 @@ pub fn parse_provision_v2(cmd: &Value) -> Result<ProvisionCredentials, &'static 
     let api_url = text("api_url");
     let api_url_v2 = text("api_url_v2");
     let noise_host = text("noise_host");
-    if !api_host_allowed(api_url) || !api_host_allowed(api_url_v2) || !noise_host_allowed(noise_host)
+    if !api_host_allowed(api_url)
+        || !api_host_allowed(api_url_v2)
+        || !noise_host_allowed(noise_host)
     {
         return Err("error_invalid_host");
     }
@@ -1013,12 +1021,7 @@ impl SetupController {
 mod tests {
     use super::*;
 
-    fn mobile_encrypt(
-        tx_key: &[u8; 32],
-        session_id_b64: &str,
-        counter: u64,
-        plain: &str,
-    ) -> Value {
+    fn mobile_encrypt(tx_key: &[u8; 32], session_id_b64: &str, counter: u64, plain: &str) -> Value {
         let cipher = Aes256Gcm::new_from_slice(tx_key).unwrap();
         let nonce = record_nonce(TO_DEVICE, counter);
         let aad = record_aad(session_id_b64, TO_DEVICE, counter);
@@ -1044,7 +1047,11 @@ mod tests {
     fn mobile_decrypt(rx_key: &[u8; 32], env: &Value) -> Value {
         let sid = env["session_id"].as_str().unwrap();
         let counter: u64 = env["counter"].as_str().unwrap().parse().unwrap();
-        let ct = b64url_decode(env["ciphertext"].as_str().unwrap(), MAX_CIPHERTEXT_B64_CHARS).unwrap();
+        let ct = b64url_decode(
+            env["ciphertext"].as_str().unwrap(),
+            MAX_CIPHERTEXT_B64_CHARS,
+        )
+        .unwrap();
         let tag = b64url_decode(env["tag"].as_str().unwrap(), MAX_B64_CHARS).unwrap();
         let mut combined = ct;
         combined.extend_from_slice(&tag);
@@ -1066,7 +1073,10 @@ mod tests {
     #[test]
     fn chunk_roundtrip_and_unchunked() {
         let mut asm = ChunkAssembler::default();
-        assert_eq!(asm.feed(br#"{"action":"get_device_info"}"#).unwrap(), br#"{"action":"get_device_info"}"#);
+        assert_eq!(
+            asm.feed(br#"{"action":"get_device_info"}"#).unwrap(),
+            br#"{"action":"get_device_info"}"#
+        );
 
         let payload = vec![b'a'; 500];
         let packets = encode_chunks(&payload, 23).unwrap();
@@ -1124,9 +1134,12 @@ mod tests {
         let ready: Value = serde_json::from_slice(ready_bytes).unwrap();
         assert_eq!(ready["type"], "pairing_ready");
 
-        let device_pub_bytes = b64url_decode(ready["device_pub"].as_str().unwrap(), MAX_B64_CHARS).unwrap();
-        let device_nonce = b64url_decode(ready["device_nonce"].as_str().unwrap(), MAX_B64_CHARS).unwrap();
-        let transcript_hash = b64url_decode(ready["transcript_hash"].as_str().unwrap(), MAX_B64_CHARS).unwrap();
+        let device_pub_bytes =
+            b64url_decode(ready["device_pub"].as_str().unwrap(), MAX_B64_CHARS).unwrap();
+        let device_nonce =
+            b64url_decode(ready["device_nonce"].as_str().unwrap(), MAX_B64_CHARS).unwrap();
+        let transcript_hash =
+            b64url_decode(ready["transcript_hash"].as_str().unwrap(), MAX_B64_CHARS).unwrap();
         let session_id_b64 = ready["session_id"].as_str().unwrap().to_owned();
 
         let device_pub = PublicKey::from_sec1_bytes(&device_pub_bytes).unwrap();
@@ -1140,7 +1153,12 @@ mod tests {
         assert_eq!(b64url_encode(&sid), session_id_b64);
 
         // 3. encrypted pairing_client_finished
-        let fin_env = mobile_encrypt(&m_tx, &session_id_b64, 0, r#"{"action":"pairing_client_finished"}"#);
+        let fin_env = mobile_encrypt(
+            &m_tx,
+            &session_id_b64,
+            0,
+            r#"{"action":"pairing_client_finished"}"#,
+        );
         let actions = ctrl.on_write(fin_env.to_string().as_bytes());
         let BleAction::Send(conf_bytes) = &actions[0] else {
             panic!("expected pairing_confirmed");
@@ -1178,7 +1196,9 @@ mod tests {
 
     #[test]
     fn sdk_token_prefix_detected() {
-        assert!(is_sdk_token("mgst_Rg_cTkPlmJ0Ngb_S6PsyBGJoeqVRGL05O5oDdWinkXs"));
+        assert!(is_sdk_token(
+            "mgst_Rg_cTkPlmJ0Ngb_S6PsyBGJoeqVRGL05O5oDdWinkXs"
+        ));
         assert!(!is_sdk_token("dev_tok_123"));
         assert!(!is_sdk_token(""));
     }

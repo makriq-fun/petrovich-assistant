@@ -83,6 +83,14 @@ impl Scheduler {
         }
     }
 
+    /// Общая очередь задач, отдельный канал озвучки для голосовой сессии.
+    pub fn with_announcer(&self, tx: mpsc::Sender<String>) -> Self {
+        Self {
+            announce: Some(tx),
+            ..self.clone()
+        }
+    }
+
     pub fn start<'a>(
         &'a self,
         tools: ToolContext,

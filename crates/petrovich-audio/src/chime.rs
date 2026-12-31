@@ -1,14 +1,12 @@
-//! Служебные звуки генерируются локально: не нужны opus-файлы прошивки и
-//! лишние зависимости. Тоны мягкие: колокольная атака, экспоненциальный
-//! спад и длинный release, чтобы сигналы не резали слух.
+//! Четыре локальных сигнала. В памяти хранится по одной форме волны
+//! на событие, амплитуда выбирается перед отправкой в ALSA.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::frontend::PlaybackHandle;
 use petrovich_core::errors::Result;
-use petrovich_core::events::Emotion;
-use petrovich_core::ports::{Chime, ChimeSound, VolumeControl};
+use petrovich_core::ports::{ChimeSound, VolumeControl};
 
 const RATE: u32 = 24_000;
 
@@ -38,8 +36,25 @@ impl LocalChime {
         self.play_scaled(sound, 100)
     }
 
+    pub fn play_volume(&self, percent: i32) -> Result<Duration> {
+        let samples = apply_gain(volume_samples(percent), self.gain());
+        let duration = self.playback.play_chime(samples, RATE);
+        if duration.is_zero() {
+            return Err(petrovich_core::Error::Hardware(
+                "очередь звуков ALSA закрыта".into(),
+            ));
+        }
+        Ok(duration)
+    }
+
     pub fn play_scaled(&self, sound: ChimeSound, percent: u8) -> Result<Duration> {
-        let mut samples = apply_gain(samples(sound), self.gain());
+        // Оповещения используют весь допустимый диапазон без изменения
+        // системной громкости музыки и речи.
+        let gain = match sound {
+            ChimeSound::Alarm | ChimeSound::Timer => 2.5,
+            _ => self.gain(),
+        };
+        let mut samples = apply_gain(samples(sound), gain);
         if percent < 100 {
             for s in &mut samples {
                 *s = (i32::from(*s) * i32::from(percent) / 100) as i16;
@@ -52,12 +67,6 @@ impl LocalChime {
             ));
         }
         Ok(duration)
-    }
-}
-
-impl Chime for LocalChime {
-    fn play(&self, sound: ChimeSound) -> Result<()> {
-        self.play_timed(sound).map(|_| ())
     }
 }
 
@@ -95,160 +104,108 @@ fn apply_gain(mut samples: Vec<i16>, gain: f32) -> Vec<i16> {
     samples
 }
 
-/// Одна нота: частота, длительность, амплитуда и скорость затухания.
-/// `hz == 0.0` — пауза.
-type Note = (f32, u32, f32, f32);
-
-/// Последовательность нот для звука.
-pub fn samples(sound: ChimeSound) -> Vec<i16> {
-    let seq: &[Note] = match sound {
-        // Короткое подтверждение активации, поверх которого можно говорить.
-        ChimeSound::Listening => &[(587.33, 60, 0.30, 1.4), (783.99, 95, 0.32, 1.7)],
-        // Мягкий нисходящий ответный сигнал: помощник перестал слушать.
-        ChimeSound::ListeningEnd => &[(659.25, 70, 0.28, 1.5), (440.0, 115, 0.30, 1.8)],
-        ChimeSound::Thinking => &[(493.88, 80, 0.22, 1.5), (587.33, 90, 0.18, 1.5)],
-        ChimeSound::Heard => &[(659.25, 110, 0.30, 1.5)],
-        ChimeSound::Done => &[(523.25, 100, 0.30, 1.4), (659.25, 160, 0.32, 1.7)],
-        ChimeSound::Stopped => &[(392.0, 180, 0.35, 2.0)],
-        // Громкость: один очень короткий тик, а не мелодия. Выше — вверх,
-        // ниже — вниз; так шаг слышно на любом уровне и не путается с
-        // сигналами активации/ответа.
-        ChimeSound::VolumeUp => &[(783.99, 46, 0.34, 1.6)],
-        ChimeSound::VolumeDown => &[(523.25, 46, 0.34, 1.6)],
-        // Очистка: восходящее арпеджио E-G-C, без верхней октавы.
-        ChimeSound::Cleared => &[
-            (329.63, 110, 0.48, 2.4),
-            (392.0, 110, 0.48, 2.4),
-            (523.25, 280, 0.46, 2.6),
-        ],
-        // Ошибка: низкие ноты с малым секундным трением. Не «пищит»,
-        // но на слух сразу отличается от рабочего сигнала.
-        ChimeSound::Error => &[(466.16, 86, 0.39, 1.5), (311.13, 144, 0.43, 1.8)],
-        ChimeSound::Timer => &[
-            (440.0, 170, 0.50, 1.9),
-            (554.37, 170, 0.50, 1.9),
-            (659.25, 220, 0.48, 2.0),
-            (0.0, 150, 0.0, 0.0),
-            (440.0, 170, 0.48, 1.9),
-            (554.37, 170, 0.48, 1.9),
-            (659.25, 340, 0.46, 2.2),
-        ],
-        ChimeSound::Alarm => &[
-            (392.0, 200, 0.60, 1.7),
-            (0.0, 90, 0.0, 0.0),
-            (392.0, 200, 0.60, 1.7),
-            (523.25, 320, 0.55, 1.9),
-            (0.0, 250, 0.0, 0.0),
-            (392.0, 200, 0.60, 1.7),
-            (0.0, 90, 0.0, 0.0),
-            (392.0, 200, 0.60, 1.7),
-            (523.25, 420, 0.52, 2.0),
-        ],
-        ChimeSound::Emotion(e) => emotion_notes(e),
-    };
-    let mut out = Vec::new();
-    for &(hz, ms, amp, decay) in seq {
-        if hz <= 0.0 {
-            out.extend(std::iter::repeat_n(0, samples_for(ms)));
-        } else {
-            out.extend(tone(hz, ms, amp, decay));
+/// Мягкий удар по резонатору. Близкие частоты дают естественное
+/// биение, верхние частичные тона затухают быстрее основного.
+/// Поворот фазового вектора избавляет от sin/exp на каждом отсчёте.
+fn strike(out: &mut [f32], at_ms: usize, hz: f32, decay_ms: f32, amplitude: f32) {
+    let rate = RATE as f32;
+    let start = at_ms * RATE as usize / 1000;
+    let slice = &mut out[start..];
+    let len = slice.len();
+    for (ratio, weight, sustain) in [
+        (1.0, 0.76, 1.0),
+        (1.006, 0.24, 0.82),
+        (2.015, 0.23, 0.48),
+        (3.87, 0.085, 0.26),
+        (5.36, 0.035, 0.12),
+    ] {
+        let (sin, cos) = (std::f32::consts::TAU * hz * ratio / rate).sin_cos();
+        let damp = (-1000.0 / (rate * decay_ms * sustain)).exp();
+        let (sin, cos) = (sin * damp, cos * damp);
+        let (mut x, mut y) = (weight * amplitude, 0.0);
+        for (i, dst) in slice.iter_mut().enumerate() {
+            let attack = (i as f32 / (rate * 0.009)).min(1.0);
+            let tail = ((len - 1 - i) as f32 / (rate * 0.040)).min(1.0);
+            let ramp = attack.min(tail);
+            *dst += y * ramp * ramp * (3.0 - 2.0 * ramp);
+            (x, y) = (x * cos - y * sin, x * sin + y * cos);
         }
     }
-    out
 }
 
-/// Библиотека коротких эмоциональных фраз. Все звуки синтезируются локально,
-/// поэтому не требуют сторонних лицензий и файлов на колонке.
-fn emotion_notes(emotion: Emotion) -> &'static [Note] {
-    match emotion {
-        Emotion::Happy => &[
-            (392.0, 120, 0.50, 2.2),
-            (523.25, 120, 0.50, 2.2),
-            (659.25, 120, 0.48, 2.2),
-            (783.99, 280, 0.45, 2.5),
-        ],
-        Emotion::Sad => &[
-            (349.23, 220, 0.40, 2.0),
-            (293.66, 260, 0.38, 2.1),
-            (246.94, 400, 0.36, 2.3),
-        ],
-        Emotion::Surprised => &[(523.25, 90, 0.55, 3.0), (659.25, 220, 0.50, 2.6)],
-        Emotion::Angry => &[
-            (196.0, 160, 0.55, 2.6),
-            (185.0, 160, 0.55, 2.6),
-            (164.81, 300, 0.50, 2.2),
-        ],
-        Emotion::Calm => &[(261.63, 280, 0.38, 1.8), (329.63, 480, 0.36, 1.6)],
-        Emotion::Greeting => &[
-            (392.0, 120, 0.48, 2.2),
-            (523.25, 120, 0.48, 2.2),
-            (659.25, 120, 0.46, 2.2),
-            (523.25, 220, 0.44, 2.4),
-        ],
-        Emotion::Neutral => &[(329.63, 150, 0.38, 2.6)],
+fn render(ms: usize, peak: f32, hits: &[(usize, f32, f32, f32)]) -> Vec<i16> {
+    let mut mix = vec![0.0f32; ms * RATE as usize / 1000];
+    for &(at, hz, decay, gain) in hits {
+        strike(&mut mix, at, hz, decay, gain);
     }
+    let max = mix.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+    let scale = peak * f32::from(i16::MAX) / max.max(f32::EPSILON);
+    mix.into_iter()
+        .map(|v| (v * scale).round() as i16)
+        .collect()
 }
 
-fn samples_for(ms: u32) -> usize {
-    (u64::from(RATE) * u64::from(ms) / 1000) as usize
+/// Короткий мягкий отклик изменения громкости в том же тембре резонатора.
+/// Высота плавно растёт от 0% (~330 Гц) к 100% (~880 Гц), поэтому уровень
+/// ощущается на слух даже без взгляда на экран.
+pub fn volume_samples(percent: i32) -> Vec<i16> {
+    let pct = percent.clamp(0, 100) as f32 / 100.0;
+    let hz = 330.0 * (880.0f32 / 330.0).powf(pct);
+    render(85, 0.30, &[(0, hz, 28.0, 1.0)])
 }
 
-/// Тёплый тон с мягкой атакой и длинным release. Основная частота
-/// доминирует, вторая гармоника добавляет тело, третья почти убрана:
-/// именно верхние гармоники делали прежние сигналы писклявыми. Субоктава
-/// даёт низкую «деревянную» опору, чтобы звук был слышен и на слабом
-/// динамике колонки.
-pub fn tone(hz: f32, ms: u32, amp: f32, decay: f32) -> Vec<i16> {
-    let n = samples_for(ms);
-    if n == 0 {
-        return Vec::new();
+pub fn samples(sound: ChimeSound) -> Vec<i16> {
+    // Короткое раскрытие при вызове и более низкий, приглушённый отклик при ошибке.
+    static WAKE: LazyLock<Vec<i16>> = LazyLock::new(|| {
+        render(
+            215,
+            0.39,
+            &[(0, 568.0, 54.0, 0.78), (34, 852.0, 58.0, 0.55)],
+        )
+    });
+    static ERROR: LazyLock<Vec<i16>> = LazyLock::new(|| {
+        render(
+            360,
+            0.36,
+            &[(0, 466.0, 73.0, 0.72), (99, 348.0, 88.0, 0.90)],
+        )
+    });
+    // Два ясных удара у таймера. У будильника более плотный двойной пульс.
+    static TIMER: LazyLock<Vec<i16>> = LazyLock::new(|| {
+        render(
+            1390,
+            0.68,
+            &[
+                (0, 782.0, 230.0, 1.0),
+                (382, 782.0, 310.0, 0.95),
+                (396, 1173.0, 235.0, 0.30),
+            ],
+        )
+    });
+    static ALARM: LazyLock<Vec<i16>> = LazyLock::new(|| {
+        render(
+            2190,
+            0.68,
+            &[
+                (0, 618.0, 220.0, 0.88),
+                (220, 927.0, 265.0, 0.90),
+                (960, 618.0, 285.0, 1.0),
+                (1180, 927.0, 350.0, 1.0),
+                (1194, 618.0, 330.0, 0.54),
+            ],
+        )
+    });
+    match sound {
+        ChimeSound::Listening => WAKE.clone(),
+        ChimeSound::Error => ERROR.clone(),
+        ChimeSound::Timer => TIMER.clone(),
+        ChimeSound::Alarm => ALARM.clone(),
     }
-    let attack = samples_for(8).min(n / 3).max(1);
-    let release = samples_for(55).min(n / 2).max(1);
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let up = smoothstep(i as f32 / attack as f32);
-        let down = if i + release >= n {
-            smoothstep((n - 1 - i) as f32 / release as f32)
-        } else {
-            1.0
-        };
-        let env = up * down * (-decay * i as f32 / n as f32).exp();
-        let phase = 2.0 * std::f32::consts::PI * hz * i as f32 / RATE as f32;
-        let wave = phase.sin()
-            + 0.12 * (0.5 * phase).sin()
-            + 0.22 * (2.0 * phase).sin()
-            + 0.05 * (3.0 * phase).sin();
-        let v = wave * 0.80 * env * amp;
-        out.push((v * 32767.0).clamp(-32768.0, 32767.0) as i16);
-    }
-    // Гарантируем нулевые края: щелчков не будет даже при округлении.
-    if let Some(first) = out.first_mut() {
-        *first = 0;
-    }
-    if let Some(last) = out.last_mut() {
-        *last = 0;
-    }
-    out
-}
-
-fn smoothstep(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tones_have_expected_length_and_edges() {
-        let t = tone(440.0, 100, 0.5, 2.0);
-        assert_eq!(t.len(), 2400);
-        assert_eq!(t[0], 0);
-        assert_eq!(*t.last().unwrap(), 0);
-        assert!(t.iter().map(|v| v.unsigned_abs()).max().unwrap() > 8_000);
-    }
 
     #[test]
     fn low_master_compensates_chime_but_not_above_ceiling() {
@@ -264,33 +221,29 @@ mod tests {
     }
 
     #[test]
-    fn activation_and_heard_fit_vad_min_speech() {
-        // Сигнал активации не должен приниматься за начало команды.
-        assert!(samples(ChimeSound::Listening).len() < RATE as usize * 300 / 1000);
-        assert!(samples(ChimeSound::Heard).len() < RATE as usize * 200 / 1000);
+    fn activation_is_short_and_alerts_are_sustained() {
+        assert!(samples(ChimeSound::Listening).len() < RATE as usize / 4);
+        for sound in [ChimeSound::Timer, ChimeSound::Alarm] {
+            let pcm = apply_gain(samples(sound), 2.5);
+            assert!(pcm.len() > RATE as usize);
+            let peak = pcm.iter().map(|v| v.unsigned_abs()).max().unwrap();
+            assert!((30_000..=30_150).contains(&peak));
+            assert!(
+                pcm.chunks(RATE as usize / 10)
+                    .filter(|chunk| chunk.iter().any(|v| v.unsigned_abs() > 4000))
+                    .count()
+                    >= 7
+            );
+        }
     }
 
     #[test]
     fn all_chimes_are_audible_bounded_and_distinct() {
         let sounds = [
             ChimeSound::Listening,
-            ChimeSound::ListeningEnd,
-            ChimeSound::Heard,
-            ChimeSound::Done,
-            ChimeSound::Stopped,
-            ChimeSound::VolumeUp,
-            ChimeSound::VolumeDown,
-            ChimeSound::Cleared,
             ChimeSound::Timer,
             ChimeSound::Alarm,
             ChimeSound::Error,
-            ChimeSound::Emotion(Emotion::Happy),
-            ChimeSound::Emotion(Emotion::Sad),
-            ChimeSound::Emotion(Emotion::Surprised),
-            ChimeSound::Emotion(Emotion::Angry),
-            ChimeSound::Emotion(Emotion::Calm),
-            ChimeSound::Emotion(Emotion::Greeting),
-            ChimeSound::Emotion(Emotion::Neutral),
         ];
         for (i, s) in sounds.iter().enumerate() {
             let v = samples(*s);
@@ -307,5 +260,22 @@ mod tests {
                 assert_ne!(v, samples(*other), "{s:?} и {other:?} звучат одинаково");
             }
         }
+    }
+
+    #[test]
+    fn volume_tick_is_short_bounded_and_pitch_varies() {
+        let low = volume_samples(10);
+        let mid = volume_samples(50);
+        let high = volume_samples(90);
+        for v in [&low, &mid, &high] {
+            assert!(!v.is_empty());
+            assert!(v.len() < RATE as usize / 8);
+            assert_eq!(v[0], 0);
+            assert_eq!(*v.last().unwrap(), 0);
+            let peak = v.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            assert!((4_000..=16_000).contains(&peak), "пик {peak}");
+        }
+        assert_ne!(low, mid);
+        assert_ne!(mid, high);
     }
 }

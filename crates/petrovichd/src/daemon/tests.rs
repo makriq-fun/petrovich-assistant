@@ -81,8 +81,9 @@ fn test_app() -> App {
         #[cfg(feature = "youtube")]
         youtube: None,
         alarms,
+        live: None,
+        live_pre_roll: VecDeque::new(),
         pre_roll: VecDeque::new(),
-        progress_at: None,
         pre_roll_samples: 6_400,
         vad_pre_roll_samples: 3_200,
         listening_samples_before_speech: 0,
@@ -247,17 +248,25 @@ async fn wake_audio_is_kept_only_for_continuous_command_and_dropped_after_pause(
 }
 
 #[tokio::test]
-async fn progress_stops_on_speech_or_cancellation() {
-    let mut app = test_app();
-    app.enter_processing();
-    app.progress_at = Some(tokio::time::Instant::now());
-    app.on_speech_started(app.generation.wrapping_add(1));
-    assert!(app.progress_at.is_some());
-    app.on_speech_started(app.generation);
-    assert!(app.progress_at.is_none());
-    app.progress_at = Some(tokio::time::Instant::now());
-    app.abort_turn();
-    assert!(app.progress_at.is_none());
+async fn only_explicit_activation_chimes() {
+    for reason in [
+        ListenReason::VoiceWake,
+        ListenReason::Button,
+        ListenReason::Retry,
+        ListenReason::WakeOnly,
+        ListenReason::FollowUp,
+        ListenReason::BargeIn {
+            preserve_utterance: true,
+        },
+    ] {
+        let mut app = test_app();
+        app.dialog.state_chimes = false;
+        app.enter_listening(reason);
+        assert_eq!(
+            app.playback.is_playing(),
+            matches!(reason, ListenReason::VoiceWake | ListenReason::Button)
+        );
+    }
 }
 
 fn voice_wake(app: &mut App) {
@@ -386,23 +395,16 @@ async fn multiple_timers_play_in_order_and_keep_working_with_muted_mic() {
 }
 
 #[tokio::test]
-async fn follow_up_plays_activation_chime_and_guards_vad_from_self_trigger() {
+async fn silent_follow_up_guards_vad_from_reply_echo() {
     let mut app = test_app();
     let before = tokio::time::Instant::now();
     app.command_ignore_until = before;
     app.listen_after_answer();
     assert_eq!(app.mode, Mode::Listening);
     assert!(app.follow_up);
-    // Звук активации играет, как при обычном входе в Listening.
-    assert!(
-        app.command_ignore_until > before,
-        "после ответа должен звучать сигнал активации"
-    );
-    // На время самого сигнала + реверберации VAD не должен срабатывать.
-    assert!(
-        app.vad_ignore_until >= before + Duration::from_millis(280),
-        "защита VAD должна перекрывать сигнал активации и эхо"
-    );
+    assert_eq!(app.command_ignore_until, before);
+    assert!(!app.playback.is_playing());
+    assert!(app.vad_ignore_until >= before + Duration::from_millis(280));
     let loud_tone: Vec<i16> = (0..1600)
         .map(|i| {
             ((2.0 * std::f32::consts::PI * 587.0 * i as f32 / 16_000.0).sin() * 12000.0) as i16
@@ -421,10 +423,7 @@ async fn follow_up_plays_activation_chime_and_guards_vad_from_self_trigger() {
         echo_cancelled: true,
         uses_vqe: false,
     });
-    assert!(
-        !app.vad.in_speech(),
-        "сигнал активации не должен запускать VAD"
-    );
+    assert!(!app.vad.in_speech(), "эхо ответа не должно запускать VAD");
 }
 
 #[tokio::test]
@@ -621,38 +620,19 @@ async fn long_press_invokes_assistant_while_short_press_does_not() {
 }
 
 #[tokio::test]
-async fn listening_end_chime_plays_on_voice_wake_and_follow_up_timeouts() {
-    // Тайм-аут после голосовой активации: сигнал есть, ложная активация учтена.
+async fn listen_timeout_is_silent_and_still_counts_false_wakes() {
     let mut app = test_app();
     app.dialog.wake_chime = false;
     app.wake_guard.begin();
     app.activate(false);
-    let before = tokio::time::Instant::now();
-    app.command_ignore_until = before;
     app.on_listen_timeout();
     assert_eq!(app.mode, Mode::Idle);
     assert_eq!(app.wake_guard.stats().false_wakes, 1);
-    assert!(
-        app.command_ignore_until > before,
-        "после голосовой активации должен звучать сигнал конца прослушивания"
-    );
-
-    // Тайм-аут окна follow-up после ответа: сигнал конца прослушивания тоже звучит.
-    let mut follow = test_app();
-    follow.dialog.wake_chime = false;
-    follow.enter_listening(ListenReason::FollowUp);
-    let before = tokio::time::Instant::now();
-    follow.command_ignore_until = before;
-    follow.on_listen_timeout();
-    assert_eq!(follow.mode, Mode::Idle);
-    assert!(
-        follow.command_ignore_until > before,
-        "после follow-up должен звучать сигнал конца прослушивания"
-    );
+    assert!(!app.playback.is_playing());
 }
 
 #[tokio::test]
-async fn listening_end_chime_plays_on_quiet_deactivation_and_end_dialog() {
+async fn quiet_deactivation_and_end_dialog_are_silent() {
     for (setup_follow_up, no_request, control) in [
         (false, Some(NoRequest::NotAddressed), None),
         (false, Some(NoRequest::Unclear), None),
@@ -681,33 +661,30 @@ async fn listening_end_chime_plays_on_quiet_deactivation_and_end_dialog() {
             switched_agent: None,
         });
         assert_eq!(app.mode, Mode::Idle);
-        assert!(
-            app.command_ignore_until > before,
-            "при разактивации ({no_request:?}, {control:?}) должен звучать сигнал"
-        );
+        assert_eq!(app.command_ignore_until, before);
+        assert!(!app.playback.is_playing());
     }
 }
 
 #[tokio::test]
-async fn listening_end_chime_respects_state_chimes_night_and_remote() {
-    // Отключённые state_chimes: тишина.
+async fn wake_and_error_settings_are_independent() {
     let mut silent = test_app();
     silent.dialog.state_chimes = false;
+    silent.error_feedback();
+    assert!(!silent.playback.is_playing());
+    silent.dialog.state_chimes = true;
     silent.dialog.wake_chime = false;
-    silent.enter_listening(ListenReason::FollowUp);
-    let before = silent.command_ignore_until;
-    silent.on_listen_timeout();
-    assert_eq!(silent.command_ignore_until, before);
+    assert!(silent.wake_feedback().is_none());
+    silent.error_feedback();
+    assert!(silent.playback.is_playing());
 
-    // Ночной режим: тишина.
     let mut night = test_app();
     night.turn.night.enabled = true;
     night.turn.night.start_hour = 0;
     night.turn.night.end_hour = 24;
-    night.enter_listening(ListenReason::FollowUp);
-    let before = night.command_ignore_until;
-    night.on_listen_timeout();
-    assert_eq!(night.command_ignore_until, before);
+    assert!(night.wake_feedback().is_none());
+    night.error_feedback();
+    assert!(!night.playback.is_playing());
 
     // Удалённый текстовый запрос (petrovichctl ask): без сигнала.
     let mut remote = test_app();
@@ -760,4 +737,246 @@ async fn control_agents_list_tools_and_permissions() {
     .await;
     let allowed = rx.await.unwrap();
     assert!(allowed.ok, "{:?}", allowed.message);
+}
+
+fn gemini_app() -> App {
+    use petrovich_core::config::{AgentConfig, AgentType, AgentsConfig};
+    let mut app = test_app();
+    let mut cfg = AgentsConfig {
+        default: "gemini".into(),
+        ..Default::default()
+    };
+    cfg.entries.insert(
+        "gemini".into(),
+        AgentConfig {
+            kind: AgentType::GeminiLive,
+            ..Default::default()
+        },
+    );
+    app.agents = petrovich_agents::build_agent_manager(&cfg, "", &Default::default(), None, None)
+        .unwrap()
+        .0;
+    app
+}
+
+#[tokio::test]
+async fn alerts_take_over_live_even_with_both_chime_settings_disabled() {
+    use petrovich_core::ports::ChimeSound;
+    for (alert, sound) in [
+        (UiAlert::Timer, ChimeSound::Timer),
+        (
+            UiAlert::Alarm {
+                hour: 7,
+                minute: 30,
+            },
+            ChimeSound::Alarm,
+        ),
+    ] {
+        let mut app = gemini_app();
+        app.dialog.wake_chime = false;
+        app.dialog.state_chimes = false;
+        let (ui, mut events) = mpsc::unbounded_channel();
+        app.ui = ui;
+        app.activate(false);
+        assert!(app.live.is_some());
+        assert!(!app.playback.is_playing());
+        app.on_live_event(petrovich_agents::LiveEvent::Audio(
+            petrovich_agents::AgentAudio {
+                pcm: vec![1; 24000 * 5],
+                sample_rate: 24000,
+            },
+        ));
+        let cancel = app.live.as_ref().unwrap().cancel.clone();
+        app.start_announcement(None, Some(sound), AfterAnnouncement::Idle, Some(alert));
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(app.live.is_none());
+        let duration = app.playback.queued_duration();
+        assert!((Duration::from_secs(1)..Duration::from_secs(3)).contains(&duration));
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let UiEvent::Alert(a) = event {
+                seen.push(a);
+            }
+        }
+        assert_eq!(seen, [Some(alert)]);
+        app.on_button(ButtonEvent::ActionShort);
+        assert!(!app.playback.is_playing());
+        assert!(matches!(events.try_recv(), Ok(UiEvent::Alert(None))));
+    }
+}
+
+#[tokio::test]
+async fn duplex_owns_audio_and_confirms_wake_until_closed() {
+    use petrovich_agents::{AgentAudio, LiveEvent};
+    let mut app = gemini_app();
+    let (ui, mut events) = mpsc::unbounded_channel();
+    app.ui = ui;
+    app.wake_guard.begin();
+    app.activate(true);
+    assert!(app.playback.is_playing());
+    assert!(matches!(events.try_recv(), Ok(UiEvent::Live(true))));
+    let (first_tx, mut first_rx) = mpsc::channel(1);
+    app.live.as_mut().unwrap().mic_tx = first_tx;
+    app.echo_cancelled = true;
+    app.dialog.barge_in = false;
+    app.on_audio_live(vec![15; 320]);
+    assert!(
+        first_rx.try_recv().is_ok(),
+        "начало вопроса во время сигнала"
+    );
+    app.playback.stop();
+    app.on_live_event(LiveEvent::UserTranscript("привет".into()));
+    assert_eq!(app.wake_guard.stats().confirmed, 1);
+    app.on_live_event(LiveEvent::Audio(AgentAudio {
+        pcm: vec![5; 24000],
+        sample_rate: 24000,
+    }));
+    app.on_live_event(LiveEvent::TurnComplete {
+        text: "ответ".into(),
+    });
+    assert!(app.live.as_ref().unwrap().speaking);
+    // Воспроизведение ещё идёт. Без AEC микрофон не должен отправить эхо,
+    // с AEC передаём речь, если разрешено перебивание.
+    let (mic, mut input) = mpsc::channel(4);
+    app.live.as_mut().unwrap().mic_tx = mic;
+    app.echo_cancelled = false;
+    app.on_audio_live(vec![1; 320]);
+    app.echo_cancelled = true;
+    app.dialog.barge_in = false;
+    app.on_audio_live(vec![2; 320]);
+    assert!(input.try_recv().is_err());
+    app.dialog.barge_in = true;
+    app.on_audio_live(vec![3; 320]);
+    assert_eq!(input.try_recv().unwrap(), vec![3; 320]);
+    app.follow_deadline = None;
+    app.on_live_event(LiveEvent::InputActivity);
+    assert!(app.follow_deadline.is_some());
+    assert!(
+        app.playback.is_playing(),
+        "частичная расшифровка не прерывает речь"
+    );
+    app.on_live_event(LiveEvent::Interrupted);
+    assert!(!app.playback.is_playing());
+    assert!(!app.live.as_ref().unwrap().speaking);
+    app.on_button(ButtonEvent::ActionShort);
+    assert!(app.live.is_none());
+    assert!(!app.playback.is_playing());
+    assert_eq!(app.mode, Mode::Idle);
+}
+
+#[tokio::test]
+async fn timer_repeats_until_stopped_and_never_resumes() {
+    let mut app = test_app();
+    app.pending_alerts.push_back(Alert::Timer(TimerFired {
+        id: 1,
+        label: String::new(),
+    }));
+    app.start_next_alert();
+    let first = app.playback.queued_duration();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(app.playback.queued_duration() > first);
+    app.global_stop();
+    assert!(app.announcement.is_none());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!app.playback.is_playing());
+}
+
+#[tokio::test]
+async fn unknown_agent_history_and_clear_fail_without_touching_builtin() {
+    let mut app = test_app();
+    app.history.push_turn(vec![
+        ChatMessage::user("привет"),
+        ChatMessage::assistant("здарова"),
+    ]);
+
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    app.on_control(ControlRequest::local(
+        ControlCommand::AgentHistory {
+            agent: Some("nonexistent".into()),
+        },
+        reply,
+    ))
+    .await;
+    assert!(!rx.await.unwrap().ok);
+
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    app.on_control(ControlRequest::local(
+        ControlCommand::AgentClearHistory {
+            agent: Some("nonexistent".into()),
+        },
+        reply,
+    ))
+    .await;
+    assert!(!rx.await.unwrap().ok);
+    assert_eq!(app.history.snapshot().len(), 2);
+}
+
+#[tokio::test]
+async fn execute_reset_dialog_clears_builtin_history_before_reply() {
+    let mut app = test_app();
+    let (ui, _ui_rx) = mpsc::unbounded_channel();
+    let (ann, _ann_rx) = mpsc::channel(4);
+    let (alarm_ann, _alarm_rx) = mpsc::channel(4);
+    let tools = petrovich_tools::ToolContext::new(
+        Arc::new(crate::turn::integration_tests::FakeVolume),
+        None,
+        petrovich_tools::TimerManager::new(ui.clone(), ann),
+        AlarmManager::new(ui.clone(), alarm_ann),
+        petrovich_tools::Web::new(5000, 100_000, true).unwrap(),
+        ui,
+        petrovich_core::config::ToolsConfig::default(),
+        5,
+    );
+    app.turn.tools = tools.clone();
+    app.executor.update_tools(tools);
+    app.history.push_turn(vec![
+        ChatMessage::user("вопрос"),
+        ChatMessage::assistant("ответ"),
+    ]);
+    assert_eq!(app.history.snapshot().len(), 2);
+
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    app.on_control(ControlRequest::local(
+        ControlCommand::Execute {
+            tool: "reset_dialog".into(),
+            args: serde_json::json!({}),
+            confirmed: false,
+        },
+        reply,
+    ))
+    .await;
+    let resp = rx.await.unwrap();
+    assert!(resp.ok, "{resp:?}");
+    assert!(app.history.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn volume_tick_plays_when_idle_and_skips_during_playback_or_night() {
+    let mut app = test_app();
+    app.play_volume_chime(50);
+    assert!(app.playback.is_playing());
+    app.play_volume_chime(60); // не накладывается поверх активного вывода
+    app.playback.stop();
+
+    app.turn.night.enabled = true;
+    app.turn.night.start_hour = 0;
+    app.turn.night.end_hour = 24;
+    app.play_volume_chime(70);
+    assert!(!app.playback.is_playing());
+}
+
+#[tokio::test]
+async fn live_user_transcript_switches_agent_and_closes_live() {
+    let mut app = gemini_app();
+    app.dialog.wake_chime = false;
+    app.activate(false);
+    assert!(app.live.is_some());
+    assert_eq!(app.agents.active_id(), "gemini");
+
+    app.on_live_event(petrovich_agents::LiveEvent::UserTranscript(
+        "переключись на Петровича".into(),
+    ));
+    assert!(app.live.is_none());
+    assert_eq!(app.agents.active_id(), "petrovich");
+    assert!(app.announcement.is_some());
 }

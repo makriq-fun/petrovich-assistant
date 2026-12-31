@@ -11,7 +11,7 @@ pub enum VoiceState {
     Error,
 }
 
-/// Эмоция ассистента: влияет на кольцо, часы и короткий звук.
+/// Эмоция ассистента: меняет только подсветку кольца.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Emotion {
@@ -97,6 +97,8 @@ pub enum UiAlert {
 #[derive(Clone, Debug)]
 pub enum UiEvent {
     Night(bool),
+    /// В дуплексе состояние голоса показывает только кольцо.
+    Live(bool),
     State(VoiceState),
     /// Кратковременное событие индикации.
     Notice(UiNotice),

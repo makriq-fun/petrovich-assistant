@@ -72,6 +72,7 @@ impl Agent for BuiltinAgent {
         AgentCapabilities {
             text_dialog: true,
             native_voice: false,
+            full_duplex: false,
             own_memory: true,
             background_tasks: true,
             proactive_notifications: true,

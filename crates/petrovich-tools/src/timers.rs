@@ -870,8 +870,15 @@ mod tests {
             Some(UiEvent::Alarm(AlarmEvent::Fired { .. }))
         ));
         assert_eq!(m.count().await, 1, "будильник звонит до отключения");
+        let repeated = tokio::time::timeout(Duration::from_secs(5), ann_rx.recv())
+            .await
+            .expect("будильник должен повторно подать сигнал")
+            .unwrap();
+        assert_eq!(repeated.id, id);
+        assert!(repeated.is_active());
         assert!(m.dismiss(id).await);
         assert!(!fired.is_active());
+        assert!(!repeated.is_active());
         assert_eq!(m.count().await, 0);
     }
 

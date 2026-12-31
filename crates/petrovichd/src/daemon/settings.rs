@@ -18,12 +18,6 @@ use tokio::sync::mpsc;
 
 use super::App;
 
-pub(super) struct VolumeUpdate {
-    pub(super) percent: i32,
-    pub(super) changed: bool,
-    pub(super) up: bool,
-}
-
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub(super) struct Settings {
     pub(super) llm: String,
@@ -100,7 +94,7 @@ impl CpuMeter {
 
 pub(super) fn volume_worker(
     mixer: Arc<dyn VolumeControl>,
-) -> (mpsc::Sender<i32>, mpsc::Receiver<VolumeUpdate>) {
+) -> (mpsc::Sender<i32>, mpsc::Receiver<i32>) {
     let (requests, mut pending) = mpsc::channel(16);
     let (updates, results) = mpsc::channel(16);
     tokio::spawn(async move {
@@ -108,14 +102,9 @@ pub(super) fn volume_worker(
         let _ = tokio::task::spawn_blocking(move || initial_mixer.get()).await;
         while let Some(delta) = pending.recv().await {
             let mixer = mixer.clone();
-            match tokio::task::spawn_blocking(move || mixer.step_with_change(delta)).await {
-                Ok(Ok((status, changed))) => {
-                    let update = VolumeUpdate {
-                        percent: status.percent,
-                        changed,
-                        up: delta > 0,
-                    };
-                    if updates.send(update).await.is_err() {
+            match tokio::task::spawn_blocking(move || mixer.step(delta)).await {
+                Ok(Ok(status)) => {
+                    if updates.send(status.percent).await.is_err() {
                         break;
                     }
                 }

@@ -15,15 +15,18 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use petrovich_control::{AuthorizedToolExecutor, CallerIdentity};
+use petrovich_control::{frame_untrusted, AuthorizedToolExecutor, CallerIdentity};
 use petrovich_core::config::{AgentConfig, AgentType};
 use petrovich_core::Secrets;
+use petrovich_tools::ControlAction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{Notify, RwLock};
 use url::Url;
 
-use crate::muse_ble::{is_sdk_token, MuseIdentity, PairingSession, ProvisionCredentials, SERVICE_UUID};
+use crate::muse_ble::{
+    is_sdk_token, MuseIdentity, PairingSession, ProvisionCredentials, SERVICE_UUID,
+};
 use crate::muse_bluez::{run_ble_pairing_server, BlePairingHandle, BlePairingOutcome};
 use crate::types::{
     build_http_client, Agent, AgentCapabilities, AgentConnectionState, AgentMessage, AgentResponse,
@@ -394,6 +397,17 @@ impl MuseGadgetAgent {
         command_name: &str,
         args: &Value,
     ) -> Value {
+        self.dispatch_gadget_command_inner(executor, command_name, args)
+            .await
+            .0
+    }
+
+    async fn dispatch_gadget_command_inner(
+        &self,
+        executor: &AuthorizedToolExecutor,
+        command_name: &str,
+        args: &Value,
+    ) -> (Value, bool, Option<ControlAction>) {
         let tool = command_name
             .strip_prefix("station.")
             .unwrap_or(command_name);
@@ -402,19 +416,39 @@ impl MuseGadgetAgent {
             .execute(&caller, tool, &args.to_string(), false)
             .await
         {
-            Ok(out) => json!({
-                "ok": true,
-                "output": out.content,
-            }),
-            Err(e) => json!({
-                "ok": false,
-                "error": format!("{e:#}"),
-            }),
+            Ok(out) => {
+                let output = if out.untrusted {
+                    frame_untrusted(out.content)
+                } else {
+                    out.content
+                };
+                (
+                    json!({
+                        "ok": true,
+                        "output": output,
+                        "untrusted": out.untrusted,
+                    }),
+                    out.untrusted,
+                    out.control,
+                )
+            }
+            Err(e) => (
+                json!({
+                    "ok": false,
+                    "error": format!("{e:#}"),
+                }),
+                false,
+                None,
+            ),
         }
     }
 
     /// Обнаружение VM Муси (`GET /fetch_vms`), при необходимости пробуждение (`POST /vm/wake`).
     pub async fn fetch_or_wake_vm(&self) -> Result<MuseVmLease> {
+        self.fetch_or_wake_vm_inner(false).await
+    }
+
+    async fn fetch_or_wake_vm_inner(&self, retried: bool) -> Result<MuseVmLease> {
         let api_base = self.effective_api_base().await;
         let token = self.device_token().await?;
         let url = format!("{api_base}{MUSE_FETCH_VMS_PATH}");
@@ -426,9 +460,9 @@ impl MuseGadgetAgent {
             .send()
             .await
             .context("Muse /fetch_vms")?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !retried {
             self.refresh_device_token().await?;
-            return Box::pin(self.fetch_or_wake_vm()).await;
+            return Box::pin(self.fetch_or_wake_vm_inner(true)).await;
         }
         if !resp.status().is_success() {
             bail!("Muse /fetch_vms: HTTP {}", resp.status().as_u16());
@@ -530,7 +564,11 @@ impl MuseGadgetAgent {
     }
 
     /// Потоковый чат с Мусей (`/chat/stream`) с поддержкой исполнения команд Станции.
-    async fn chat_stream(&self, ctx: &AgentTurnContext, text: &str) -> Result<String> {
+    async fn chat_stream(
+        &self,
+        ctx: &AgentTurnContext,
+        text: &str,
+    ) -> Result<(String, Option<ControlAction>)> {
         let token = self.device_token().await?;
         let link_base = self.resolve_link_base().await?;
         let url = format!("{link_base}{MUSE_CHAT_STREAM_PATH}");
@@ -567,6 +605,7 @@ impl MuseGadgetAgent {
             .to_ascii_lowercase();
         let raw = resp.text().await.context("чтение ответа Muse")?;
 
+        let mut control: Option<ControlAction> = None;
         if content_type.contains("text/event-stream")
             || raw.contains("\ndata:")
             || raw.starts_with("data:")
@@ -584,9 +623,12 @@ impl MuseGadgetAgent {
                     if ev.get("type").and_then(Value::as_str) == Some("command.invoke") {
                         if let Some(cmd) = ev.get("command").and_then(Value::as_str) {
                             let args = ev.get("args").cloned().unwrap_or_else(|| json!({}));
-                            let res = self
-                                .dispatch_gadget_command(&ctx.executor, cmd, &args)
+                            let (res, _, ctrl) = self
+                                .dispatch_gadget_command_inner(&ctx.executor, cmd, &args)
                                 .await;
+                            if control.is_none() {
+                                control = ctrl;
+                            }
                             tracing::info!("Muse вызвала команду '{cmd}': {res}");
                         }
                     } else if let Some(delta) = ev
@@ -600,7 +642,7 @@ impl MuseGadgetAgent {
                 }
             }
             if !answer.trim().is_empty() {
-                return Ok(answer.trim().to_owned());
+                return Ok((answer.trim().to_owned(), control));
             }
         }
 
@@ -613,23 +655,26 @@ impl MuseGadgetAgent {
                     .pointer("/command_invoke/args")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let out = self
-                    .dispatch_gadget_command(&ctx.executor, cmd, &args)
+                let (out, _, ctrl) = self
+                    .dispatch_gadget_command_inner(&ctx.executor, cmd, &args)
                     .await;
+                if control.is_none() {
+                    control = ctrl;
+                }
                 if let Some(s) = out.get("output").and_then(Value::as_str) {
-                    return Ok(s.to_owned());
+                    return Ok((s.to_owned(), control));
                 }
             }
             for key in ["reply", "text", "content", "message"] {
                 if let Some(s) = val.get(key).and_then(Value::as_str) {
                     if !s.trim().is_empty() {
-                        return Ok(s.trim().to_owned());
+                        return Ok((s.trim().to_owned(), control));
                     }
                 }
             }
         }
 
-        Ok(raw.trim().to_owned())
+        Ok((raw.trim().to_owned(), control))
     }
 }
 
@@ -690,6 +735,7 @@ impl Agent for MuseGadgetAgent {
         AgentCapabilities {
             text_dialog: true,
             native_voice: false,
+            full_duplex: false,
             own_memory: true,
             background_tasks: true,
             proactive_notifications: true,
@@ -746,17 +792,20 @@ impl Agent for MuseGadgetAgent {
     }
 
     async fn send_text(&self, ctx: &AgentTurnContext, text: &str) -> Result<AgentResponse> {
-        let answer = self.chat_stream(ctx, text).await?;
-        let mut h = self.history.write().await;
-        h.push(AgentMessage::now("user", text));
-        h.push(AgentMessage::now("assistant", &answer));
-        let limit = self.cfg.history_turns.max(1) * 2;
-        if h.len() > limit {
-            let drain = h.len() - limit;
-            h.drain(..drain);
+        let (answer, control) = self.chat_stream(ctx, text).await?;
+        if !answer.is_empty() {
+            let mut h = self.history.write().await;
+            h.push(AgentMessage::now("user", text));
+            h.push(AgentMessage::now("assistant", &answer));
+            let limit = self.cfg.history_turns.max(1) * 2;
+            if h.len() > limit {
+                let drain = h.len() - limit;
+                h.drain(..drain);
+            }
         }
         Ok(AgentResponse {
             text: answer,
+            control,
             keep_listening: true,
             ..AgentResponse::default()
         })
@@ -820,7 +869,7 @@ mod tests {
 
     use petrovich_control::{AuthorizedToolExecutor, PermissionEngine};
     use petrovich_core::config::{ControlConfig, PermissionTier, ToolsConfig};
-    use petrovich_core::ports::{Chime, ChimeSound, VolumeControl, VolumeStatus};
+    use petrovich_core::ports::{VolumeControl, VolumeStatus};
     use petrovich_tools::{AlarmManager, TimerManager, ToolContext, Web};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -846,12 +895,6 @@ mod tests {
             self.set_percent(50 + delta)
         }
     }
-    struct DummyChime;
-    impl Chime for DummyChime {
-        fn play(&self, _name: ChimeSound) -> petrovich_core::Result<()> {
-            Ok(())
-        }
-    }
 
     fn make_executor() -> AuthorizedToolExecutor {
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
@@ -863,7 +906,6 @@ mod tests {
             TimerManager::new(ui_tx.clone(), a_tx),
             AlarmManager::new(ui_tx.clone(), al_tx),
             Web::new(5_000, 65_536, false).unwrap(),
-            Arc::new(DummyChime),
             ui_tx,
             ToolsConfig::default(),
             5,
@@ -963,6 +1005,7 @@ mod tests {
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             notifications: notify_tx,
             speak: true,
+            audio_tx: None,
         };
         let resp = muse.send_text(&ctx, "Подбери путешествие").await.unwrap();
         assert!(resp.text.contains("три варианта"), "{}", resp.text);

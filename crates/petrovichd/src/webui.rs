@@ -90,7 +90,17 @@ async fn serve(listener: TcpListener, token: Option<String>, tx: mpsc::Sender<Co
             }
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
-            tracing::debug!("Web UI: слишком много соединений, закрываю новое");
+            tracing::debug!("Web UI: слишком много соединений, отвечаю 503");
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let _ = write_response(
+                    &mut stream,
+                    503,
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"message":"too_many_connections"}"#,
+                )
+                .await;
+            });
             continue;
         };
         let tx = tx.clone();
@@ -162,6 +172,7 @@ async fn handle_conn(
 
     let mut json_body = false;
     let mut content_length = 0usize;
+    let mut bad_content_length = false;
     let mut auth_header = None::<String>;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -172,15 +183,24 @@ async fn handle_conn(
                     .next()
                     .is_some_and(|s| s.eq_ignore_ascii_case("application/json"));
             } else if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_length = n,
+                    Err(_) => bad_content_length = true,
+                }
             } else if k.eq_ignore_ascii_case("authorization") {
-                if let Some(tok) = v.trim().strip_prefix("Bearer ") {
-                    auth_header = Some(tok.trim().to_owned());
+                if let Some((scheme, tok)) = v.trim().split_once(' ') {
+                    if scheme.eq_ignore_ascii_case("bearer") && !tok.trim().is_empty() {
+                        auth_header = Some(tok.trim().to_owned());
+                    }
                 }
             } else if k.eq_ignore_ascii_case("x-token") {
                 auth_header = Some(v.trim().to_owned());
             }
         }
+    }
+    if bad_content_length {
+        write_response(&mut stream, 400, "text/plain", b"Invalid Content-Length").await?;
+        return Ok(());
     }
     if method == "POST" && !json_body {
         write_response(&mut stream, 400, "text/plain", b"Expected application/json").await?;
@@ -398,6 +418,7 @@ async fn write_response(
         401 => "Unauthorized",
         404 => "Not Found",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let header = format!(

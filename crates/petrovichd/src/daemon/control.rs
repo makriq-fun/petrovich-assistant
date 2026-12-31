@@ -1,13 +1,40 @@
 //! Команды управления из локального сокета (`petrovichctl`) и веб-панели.
 
+use std::io::{Read, Seek, SeekFrom};
+
 use petrovich_agents::BackgroundTaskStatus;
 use petrovich_control::CallerIdentity;
+use petrovich_core::config::AgentType;
 use petrovich_core::events::UiEvent;
+use petrovich_tools::ControlAction;
 
 use crate::ipc::{ControlCommand, ControlRequest, ControlResponse};
 
 use super::dialog::RequestInput;
+use super::state::IdleReason;
 use super::*;
+
+pub(super) fn read_tail_lines(
+    path: &Path,
+    take: usize,
+    max_bytes: u64,
+) -> std::io::Result<Vec<String>> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    // Если начали читать не с начала файла, первая строка может быть обрезана.
+    if start > 0 {
+        let _ = lines.next();
+    }
+    let all: Vec<String> = lines.map(str::to_owned).collect();
+    let keep = all.len().saturating_sub(take);
+    Ok(all.into_iter().skip(keep).collect())
+}
 
 impl App {
     pub(super) async fn on_control(&mut self, req: ControlRequest) {
@@ -22,7 +49,7 @@ impl App {
                 let timers = self.turn.tools.timer_manager().count().await;
                 let alarms = self.alarms.count().await;
                 let active_agent = self.agents.active_agent();
-                let agents_count = self.agents.list_statuses().await.len();
+                let agents_count = self.agents.len();
                 let bg_running = self
                     .agents
                     .list_tasks()
@@ -31,6 +58,8 @@ impl App {
                     .count();
                 ControlResponse::ok_data(serde_json::json!({
                     "version": petrovich_core::VERSION,
+                    "git_sha": petrovich_core::GIT_SHA,
+                    "build": petrovich_core::BUILD_VERSION,
                     "mode": format!("{:?}", self.mode),
                     "active_agent": self.agents.active_id(),
                     "active_agent_name": active_agent.as_ref().map(|a| a.display_name()).unwrap_or("Петрович"),
@@ -63,7 +92,14 @@ impl App {
             }
             ControlCommand::Say { text } => {
                 let text = text.trim().to_owned();
-                if text.is_empty() {
+                if self.live.is_some()
+                    || self
+                        .announcement
+                        .as_ref()
+                        .is_some_and(|a| a.alert.is_some())
+                {
+                    ControlResponse::err("Станция занята")
+                } else if text.is_empty() {
                     ControlResponse::err("пустой текст для озвучки")
                 } else {
                     self.announce(text, None, AfterAnnouncement::Idle);
@@ -94,6 +130,9 @@ impl App {
             }
             ControlCommand::AgentSwitch { agent } => match self.agents.switch_active(&agent) {
                 Ok(switched) => {
+                    if self.live.is_some() {
+                        self.enter_idle(IdleReason::Silent);
+                    }
                     let _ = self
                         .ui
                         .send(UiEvent::AgentColor(self.agents.active_color_rgb()));
@@ -132,54 +171,69 @@ impl App {
                 ControlResponse::ok_data(serde_json::json!(self.agents.list_tasks()))
             }
             ControlCommand::AgentHistory { agent } => {
-                let use_builtin = agent
-                    .as_deref()
-                    .and_then(|q| self.agents.resolve(q))
-                    .map(|a| a.kind() == petrovich_core::config::AgentType::Builtin)
-                    .unwrap_or_else(|| self.agents.active_is_builtin());
-                if use_builtin {
-                    self.history.expire_if_idle();
-                    let messages: Vec<_> = self
-                        .history
-                        .snapshot()
-                        .into_iter()
-                        .filter(|m| {
-                            matches!(
-                                m.role,
-                                petrovich_core::chat::Role::User
-                                    | petrovich_core::chat::Role::Assistant
-                            ) && m.content.is_some()
-                        })
-                        .map(|m| serde_json::json!({"role": m.role, "text": m.content}))
-                        .collect();
-                    ControlResponse::ok_data(serde_json::json!(messages))
-                } else {
-                    match self.agents.agent_history(agent.as_deref()).await {
+                let target = match agent.as_deref() {
+                    Some(q) => self
+                        .agents
+                        .resolve(q)
+                        .ok_or_else(|| format!("агент '{q}' не найден")),
+                    None => self
+                        .agents
+                        .active_agent()
+                        .ok_or_else(|| "активный агент не настроен".to_owned()),
+                };
+                match target {
+                    Err(msg) => ControlResponse::err(msg),
+                    Ok(found) if found.kind() == AgentType::Builtin => {
+                        self.history.expire_if_idle();
+                        let messages: Vec<_> = self
+                            .history
+                            .snapshot()
+                            .into_iter()
+                            .filter(|m| {
+                                matches!(
+                                    m.role,
+                                    petrovich_core::chat::Role::User
+                                        | petrovich_core::chat::Role::Assistant
+                                ) && m.content.is_some()
+                            })
+                            .map(|m| serde_json::json!({"role": m.role, "text": m.content}))
+                            .collect();
+                        ControlResponse::ok_data(serde_json::json!(messages))
+                    }
+                    Ok(found) => match self.agents.agent_history(Some(found.id())).await {
                         Ok(msgs) => ControlResponse::ok_data(serde_json::json!(msgs)),
                         Err(e) => ControlResponse::err(format!("{e:#}")),
-                    }
+                    },
                 }
             }
             ControlCommand::AgentClearHistory { agent } => {
-                let is_builtin = agent
-                    .as_deref()
-                    .and_then(|q| self.agents.resolve(q))
-                    .map(|a| a.kind() == petrovich_core::config::AgentType::Builtin)
-                    .unwrap_or_else(|| self.agents.active_is_builtin());
-                if is_builtin {
-                    if self.task.is_some() {
-                        ControlResponse::err("дождитесь конца ответа")
-                    } else {
-                        self.history.reset();
-                        self.last_answer.clear();
-                        self.turn.recent.clear();
-                        ControlResponse::ok_msg("История очищена")
+                let target = match agent.as_deref() {
+                    Some(q) => self
+                        .agents
+                        .resolve(q)
+                        .ok_or_else(|| format!("агент '{q}' не найден")),
+                    None => self
+                        .agents
+                        .active_agent()
+                        .ok_or_else(|| "активный агент не настроен".to_owned()),
+                };
+                match target {
+                    Err(msg) => ControlResponse::err(msg),
+                    Ok(found) if found.kind() == AgentType::Builtin => {
+                        if self.task.is_some() {
+                            ControlResponse::err("дождитесь конца ответа")
+                        } else {
+                            self.history.reset();
+                            self.last_answer.clear();
+                            self.turn.recent.clear();
+                            let _ = self.agents.clear_agent_history(Some(found.id())).await;
+                            ControlResponse::ok_msg("История очищена")
+                        }
                     }
-                } else {
-                    match self.agents.clear_agent_history(agent.as_deref()).await {
+                    Ok(found) => match self.agents.clear_agent_history(Some(found.id())).await {
                         Ok(msg) => ControlResponse::ok_msg(msg),
                         Err(e) => ControlResponse::err(format!("{e:#}")),
-                    }
+                    },
                 }
             }
             ControlCommand::AgentPair { agent } => match self.agents.resolve(&agent) {
@@ -323,6 +377,7 @@ impl App {
                     self.history.reset();
                     self.last_answer.clear();
                     self.turn.recent.clear();
+                    let _ = self.agents.clear_agent_history(Some("petrovich")).await;
                     ControlResponse::ok_msg("История очищена")
                 }
             }
@@ -340,25 +395,60 @@ impl App {
                 args,
                 confirmed,
             } => {
-                let tools_with_chime = self
-                    .turn
-                    .tools
-                    .clone()
-                    .with_volume_chimes(self.dialog.state_chimes && !self.turn.night.active());
-                let executor = self.executor.clone();
-                executor.update_tools(tools_with_chime);
+                let executor = self.executor.scoped_tools(self.turn.tools.clone());
                 let caller = req.source.clone();
-                tokio::spawn(async move {
-                    let resp = match executor
+                if matches!(tool.as_str(), "reset_dialog" | "stop") {
+                    match executor
                         .execute(&caller, &tool, &args.to_string(), confirmed)
                         .await
                     {
-                        Ok(r) => ControlResponse::ok_msg(r.content),
+                        Ok(r) => {
+                            if let Some(ctrl) = r.control {
+                                match ctrl {
+                                    ControlAction::ResetDialog => {
+                                        self.history.reset();
+                                        self.last_answer.clear();
+                                        self.turn.recent.clear();
+                                        let active_id = self.agents.active_id();
+                                        let _ =
+                                            self.agents.clear_agent_history(Some(&active_id)).await;
+                                        if !self.agents.active_is_builtin() {
+                                            let _ = self
+                                                .agents
+                                                .clear_agent_history(Some("petrovich"))
+                                                .await;
+                                        }
+                                    }
+                                    ControlAction::StopSpeaking => {
+                                        self.abort_turn();
+                                        self.playback.stop();
+                                        self.dismiss_ringing_alarm();
+                                        self.enter_idle(IdleReason::Stopped);
+                                    }
+                                    ControlAction::EndDialog => {
+                                        self.playback.stop();
+                                        self.enter_idle(IdleReason::Silent);
+                                    }
+                                    ControlAction::RepeatLast => {}
+                                }
+                            }
+                            ControlResponse::ok_msg(r.content)
+                        }
                         Err(e) => ControlResponse::err(format!("{e:#}")),
-                    };
-                    let _ = req.reply.send(resp);
-                });
-                return;
+                    }
+                } else {
+                    tokio::spawn(async move {
+                        let resp = match executor
+                            .execute(&caller, &tool, &args.to_string(), confirmed)
+                            .await
+                        {
+                            Ok(r) => ControlResponse::ok_msg(r.content),
+                            Err(e) => ControlResponse::err(format!("{e:#}")),
+                        };
+                        let _ = req.reply.send(resp);
+                    });
+                    return;
+                }
             }
             ControlCommand::PluginsReload => {
                 match Config::load(&self.config_path)
@@ -380,7 +470,19 @@ impl App {
                 }
             }
             ControlCommand::Reload => match self.reload_config() {
-                Ok(msg) => ControlResponse::ok_msg(msg),
+                Ok(msg) => {
+                    if let Ok(loaded) = Config::load(&self.config_path) {
+                        let _ = self
+                            .mcp_clients
+                            .sync_from_config(
+                                &loaded.config.mcp.clients,
+                                &loaded.config.network.proxy,
+                                &loaded.secrets,
+                            )
+                            .await;
+                    }
+                    ControlResponse::ok_msg(msg)
+                }
                 Err(e) => ControlResponse::err(format!("{e:#}")),
             },
             ControlCommand::EditFact { old, text, pinned } => match &self.memory {
@@ -492,16 +594,12 @@ impl App {
                     .parent()
                     .unwrap_or(Path::new("/data/petrovich"))
                     .join("log/petrovichd.log");
-                match std::fs::read_to_string(&log_path) {
-                    Ok(content) => {
-                        let all: Vec<&str> = content.lines().collect();
-                        let take = lines.clamp(1, 500);
-                        let start = all.len().saturating_sub(take);
-                        ControlResponse::ok_data(serde_json::json!({
-                            "path": log_path.display().to_string(),
-                            "lines": &all[start..],
-                        }))
-                    }
+                let take = lines.clamp(1, 500);
+                match read_tail_lines(&log_path, take, 64 * 1024) {
+                    Ok(tail) => ControlResponse::ok_data(serde_json::json!({
+                        "path": log_path.display().to_string(),
+                        "lines": tail,
+                    })),
                     Err(e) => ControlResponse::err(format!("{}: {e}", log_path.display())),
                 }
             }

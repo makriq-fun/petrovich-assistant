@@ -83,7 +83,15 @@ impl StationBridge for DaemonStationBridge {
 
     async fn agent_switch(&self, id: String) -> Result<String> {
         let resp = self.call(ControlCommand::AgentSwitch { agent: id }).await?;
-        Ok(resp.message.unwrap_or_else(|| "переключено".into()))
+        let msg = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or(resp.message)
+            .unwrap_or_else(|| "переключено".into());
+        Ok(msg)
     }
 
     async fn agent_start_task(&self, agent: String, task: String) -> Result<Value> {
@@ -121,11 +129,11 @@ impl StationBridge for DaemonStationBridge {
     }
 
     async fn history_json(&self, agent: Option<String>) -> Result<Value> {
-        let cmd = match agent {
-            Some(a) => ControlCommand::AgentHistory { agent: Some(a) },
-            None => ControlCommand::History,
-        };
-        Ok(self.call(cmd).await?.data.unwrap_or_else(|| json!([])))
+        Ok(self
+            .call(ControlCommand::AgentHistory { agent })
+            .await?
+            .data
+            .unwrap_or_else(|| json!([])))
     }
 }
 

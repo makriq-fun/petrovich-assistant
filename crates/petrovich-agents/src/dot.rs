@@ -231,7 +231,11 @@ impl DotAgent {
     }
 
     /// Отправляет нативное сообщение личному Dot и дожидается ответа.
-    async fn send_native_message(&self, text: &str) -> Result<String> {
+    async fn send_native_message(
+        &self,
+        text: &str,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String> {
         let token = self.bearer_token()?;
         let root = dot_messages_root(&self.base_url, &self.cfg.account_id, &self.cfg.dot_id)?;
         let owner = self
@@ -293,7 +297,9 @@ impl DotAgent {
             .or_else(|| parsed.get("task_id"))
             .and_then(Value::as_str)
         {
-            return self.poll_dot_reply(&root, poll_id, headers).await;
+            return self
+                .poll_dot_reply(&root, poll_id, headers, cancelled)
+                .await;
         }
 
         Ok("Поручение передано Dot.".into())
@@ -304,11 +310,18 @@ impl DotAgent {
         root: &str,
         poll_id: &str,
         headers: reqwest::header::HeaderMap,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<String> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.cfg.timeout_ms);
         let url = format!("{root}/messages/{poll_id}");
         while tokio::time::Instant::now() < deadline {
+            if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                bail!("ожидание ответа от Dot отменено");
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
+            if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                bail!("ожидание ответа от Dot отменено");
+            }
             let resp = self.http.get(&url).headers(headers.clone()).send().await?;
             if !resp.status().is_success() {
                 continue;
@@ -404,6 +417,7 @@ impl Agent for DotAgent {
             // Голосовые звонки через /voice/calls доступны при SDP/WebRTC-сессии,
             // а обычный разговор гарантированно работает через STT/TTS без потерь.
             native_voice: false,
+            full_duplex: false,
             own_memory: true,
             background_tasks: true,
             proactive_notifications: true,
@@ -451,7 +465,7 @@ impl Agent for DotAgent {
                 return Ok(local);
             }
         }
-        let reply = self.send_native_message(text).await?;
+        let reply = self.send_native_message(text, Some(&ctx.cancelled)).await?;
         self.record_turn(text, &reply).await;
         Ok(AgentResponse {
             text: reply,
@@ -465,8 +479,12 @@ impl Agent for DotAgent {
     }
 
     async fn clear_history(&self) -> Result<()> {
+        let _ = self.stop_voice_call().await;
         self.history.write().await.clear();
-        self.session.write().await.conversation_id = None;
+        let mut s = self.session.write().await;
+        s.conversation_id = None;
+        s.last_message_id = None;
+        s.last_error = None;
         Ok(())
     }
 
@@ -580,7 +598,7 @@ mod tests {
         dot.stop_voice_call().await.unwrap();
 
         let reply = dot
-            .send_native_message("Какие сегодня встречи?")
+            .send_native_message("Какие сегодня встречи?", None)
             .await
             .unwrap();
         assert!(reply.contains("две встречи"), "{reply}");

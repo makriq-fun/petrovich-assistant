@@ -1249,6 +1249,25 @@ impl MusicControl for Spotify {
 /// После успешного старта сессию сторожит [`spawn_supervisor`]: обрыв сети
 /// завершает задачу Connect, и без перезапуска все команды возвращают
 /// `channel closed` до перезапуска демона.
+fn is_permanent_auth_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    [
+        "travel restriction",
+        "badcredentials",
+        "bad credentials",
+        "permission denied",
+        "accountdisabled",
+        "account disabled",
+        "invalid credentials",
+        "premium required",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+const PERMANENT_AUTH_RETRY_INTERVAL: Duration = Duration::from_secs(1800);
+const MAX_TRANSIENT_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+
 pub async fn start_resilient(
     cfg: SpotifyConfig,
     secrets: Secrets,
@@ -1259,6 +1278,8 @@ pub async fn start_resilient(
     let slot = DeferredMusic::new(
         "Spotify: подключение ещё не готово, прокси не отвечает. Повторите через полминуты.",
     );
+    let mut initial_permanent_logged = false;
+    let mut initial_delay = Duration::from_secs(5);
     match tokio::time::timeout(
         Duration::from_secs(10),
         Spotify::start(
@@ -1286,6 +1307,14 @@ pub async fn start_resilient(
             return Some(slot);
         }
         Ok(Ok(None)) => return None,
+        Ok(Err(e)) if is_permanent_auth_error(&e) => {
+            initial_permanent_logged = true;
+            initial_delay = PERMANENT_AUTH_RETRY_INTERVAL;
+            tracing::warn!(
+                "Spotify отклонил авторизацию ({e:#}); повторная проверка через {} с",
+                initial_delay.as_secs()
+            );
+        }
         Ok(Err(e)) => tracing::warn!("Spotify недоступен: {e:#}; повторяю в фоне"),
         Err(_) => {
             tracing::warn!("Spotify: тайм-аут стартового подключения (10 с); повторяю в фоне")
@@ -1294,7 +1323,8 @@ pub async fn start_resilient(
     let retry = slot.clone();
     let name = cfg.device_name.clone();
     tokio::spawn(async move {
-        let mut delay = Duration::from_secs(5);
+        let mut delay = initial_delay;
+        let mut permanent_logged = initial_permanent_logged;
         loop {
             tokio::time::sleep(delay).await;
             match Spotify::start(
@@ -1324,11 +1354,28 @@ pub async fn start_resilient(
                     tracing::warn!("Spotify: учётные данные пропали, повтор остановлен");
                     return;
                 }
+                Err(e) if is_permanent_auth_error(&e) => {
+                    delay = PERMANENT_AUTH_RETRY_INTERVAL;
+                    if !permanent_logged {
+                        permanent_logged = true;
+                        tracing::warn!(
+                            "Spotify отклонил авторизацию ({e:#}); повторная проверка через {} с",
+                            delay.as_secs()
+                        );
+                    } else {
+                        tracing::debug!(
+                            "Spotify всё ещё отклоняет авторизацию: {e:#}; следующая проверка через {} с",
+                            delay.as_secs()
+                        );
+                    }
+                }
                 Err(e) => {
-                    delay = (delay * 2).min(Duration::from_secs(60));
+                    permanent_logged = false;
+                    let sleep_for = (delay * 2).min(MAX_TRANSIENT_RETRY_INTERVAL);
+                    delay = sleep_for;
                     tracing::warn!(
                         "Spotify: повтор не удался: {e:#}; следующий через {} с",
-                        delay.as_secs()
+                        sleep_for.as_secs()
                     );
                 }
             }
@@ -1365,6 +1412,7 @@ fn spawn_supervisor(
             }
             tracing::warn!("Spotify: сессия Connect умерла, переподключаюсь");
             let mut delay = Duration::from_secs(5);
+            let mut permanent_logged = false;
             loop {
                 match Spotify::start(
                     &cfg,
@@ -1385,13 +1433,32 @@ fn spawn_supervisor(
                         tracing::warn!("Spotify: учётные данные пропали, сторож остановлен");
                         return;
                     }
+                    Err(e) if is_permanent_auth_error(&e) => {
+                        let sleep_for = PERMANENT_AUTH_RETRY_INTERVAL;
+                        delay = Duration::from_secs(5);
+                        if !permanent_logged {
+                            permanent_logged = true;
+                            tracing::warn!(
+                                "Spotify отклонил авторизацию при переподключении ({e:#}); повторная проверка через {} с",
+                                sleep_for.as_secs()
+                            );
+                        } else {
+                            tracing::debug!(
+                                "Spotify всё ещё отклоняет авторизацию: {e:#}; следующая проверка через {} с",
+                                sleep_for.as_secs()
+                            );
+                        }
+                        tokio::time::sleep(sleep_for).await;
+                    }
                     Err(e) => {
+                        permanent_logged = false;
+                        let sleep_for = delay;
                         tracing::warn!(
                             "Spotify: переподключение не удалось: {e:#}; следующий через {} с",
-                            delay.as_secs()
+                            sleep_for.as_secs()
                         );
-                        tokio::time::sleep(delay).await;
-                        delay = (delay * 2).min(Duration::from_secs(60));
+                        tokio::time::sleep(sleep_for).await;
+                        delay = (delay * 2).min(MAX_TRANSIENT_RETRY_INTERVAL);
                     }
                 }
             }

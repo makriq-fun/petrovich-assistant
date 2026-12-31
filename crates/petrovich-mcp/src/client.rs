@@ -309,7 +309,7 @@ impl McpClientManager {
             builder = builder.header(k, v);
         }
 
-        let resp = builder
+        let mut resp = builder
             .json(req)
             .send()
             .await
@@ -330,9 +330,12 @@ impl McpClientManager {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let bytes = resp.bytes().await.context("чтение ответа MCP")?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            bail!("ответ MCP превышает {MAX_RESPONSE_BYTES} байт");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("чтение ответа MCP")? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                bail!("ответ MCP превышает {MAX_RESPONSE_BYTES} байт");
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let body = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
@@ -359,6 +362,9 @@ impl McpClientManager {
             if let Some(sid) = guard.as_deref() {
                 builder = builder.header("Mcp-Session-Id", sid);
             }
+        }
+        for (k, v) in &entry.cfg.headers {
+            builder = builder.header(k, v);
         }
         let _ = builder.json(req).send().await?;
         Ok(())
@@ -409,11 +415,9 @@ impl McpClientManager {
         let mut responses = Vec::with_capacity(expected);
         let read_fut = async {
             while responses.len() < expected {
-                let mut line = String::new();
-                let n = reader.read_line(&mut line).await?;
-                if n == 0 {
+                let Some(line) = read_bounded_line(&mut reader, MAX_RESPONSE_BYTES).await? else {
                     break;
-                }
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -489,6 +493,36 @@ fn extract_result(resp: JsonRpcResponse) -> Result<Value> {
     }
     resp.result
         .ok_or_else(|| anyhow!("пустой результат JSON-RPC от MCP-сервера"))
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > max_bytes {
+                bail!("строка stdio MCP превышает {max_bytes} байт");
+            }
+            buf.extend_from_slice(&chunk[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("строка stdio MCP превышает {max_bytes} байт");
+        }
+        buf.extend_from_slice(chunk);
+        let consumed = chunk.len();
+        reader.consume(consumed);
+    }
 }
 
 fn parse_sse_jsonrpc(body: &str) -> Result<JsonRpcResponse> {

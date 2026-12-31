@@ -18,7 +18,7 @@ use petrovich_tools::bluetooth::{Bluetooth, BluetoothAction};
 use petrovich_tools::smart_home::SmartHome;
 
 #[derive(Parser, Debug)]
-#[command(version, about = "Диагностика petrovichd")]
+#[command(version = petrovich_core::BUILD_VERSION, about = "Диагностика petrovichd")]
 struct Cli {
     #[arg(short, long, env = "PETROVICH_CONFIG", default_value = DEFAULT_CONFIG)]
     config: PathBuf,
@@ -1234,6 +1234,24 @@ fn doctor(loaded: &petrovich_core::LoadedConfig) -> Result<()> {
     }
 }
 
+fn read_tail_lines(path: &Path, take: usize, max_bytes: u64) -> std::io::Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if start > 0 {
+        let _ = lines.next();
+    }
+    let all: Vec<String> = lines.map(str::to_owned).collect();
+    let skip = all.len().saturating_sub(take);
+    Ok(all.into_iter().skip(skip).collect())
+}
+
 fn logs(loaded: &petrovich_core::LoadedConfig, lines: usize) -> Result<()> {
     let candidates = [
         loaded.config.daemon.state_dir.join("../log/petrovichd.log"),
@@ -1241,10 +1259,8 @@ fn logs(loaded: &petrovich_core::LoadedConfig, lines: usize) -> Result<()> {
         PathBuf::from("/tmp/petrovichd.log"),
     ];
     for p in candidates {
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            let v: Vec<&str> = text.lines().collect();
-            let start = v.len().saturating_sub(lines);
-            for l in &v[start..] {
+        if let Ok(tail) = read_tail_lines(&p, lines.clamp(1, 2000), 64 * 1024) {
+            for l in tail {
                 println!("{l}");
             }
             return Ok(());

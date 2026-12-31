@@ -112,6 +112,8 @@ struct App {
     alarms: AlarmManager,
     /// Звук до активации: «Петрович, какая погода?» без паузы после имени.
     pre_roll: VecDeque<Vec<i16>>,
+    /// Чистый буфер `VQE_OMNI` (без ×50 усиления) для полнодуплексной Live-сессии.
+    live_pre_roll: VecDeque<Vec<i16>>,
     pre_roll_samples: usize,
     vad_pre_roll_samples: usize,
     listening_samples_before_speech: usize,
@@ -120,7 +122,6 @@ struct App {
     /// Потоковый RNNoise-шумодав + нейросетевой VAD (при VQE используется только как VAD).
     enhancer: Option<petrovich_audio::rnnoise::SpeechEnhancer>,
     use_rnnoise_vad: bool,
-    progress_at: Option<tokio::time::Instant>,
     volume_requests: mpsc::Sender<i32>,
     music: Option<Arc<dyn MusicControl>>,
     chime: Arc<LocalChime>,
@@ -162,6 +163,20 @@ struct App {
     mcp_clients: McpClientManager,
     /// Состояние встроенного MCP-сервера.
     mcp_server_addr: Option<String>,
+    /// Активная полнодуплексная Live-сессия (Gemini Live).
+    live: Option<ActiveLive>,
+}
+
+struct ActiveLive {
+    worker: JoinHandle<()>,
+    mic_tx: mpsc::Sender<Vec<i16>>,
+    events_rx: mpsc::UnboundedReceiver<petrovich_agents::LiveEvent>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    speaker_playing: Arc<std::sync::atomic::AtomicBool>,
+    agent_name: String,
+    started_at: Instant,
+    speaking: bool,
+    first_audio_logged: bool,
 }
 
 async fn sleep_opt(at: Option<tokio::time::Instant>) {
@@ -189,13 +204,12 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
 
     write_pid(&rt.pid)?;
     write_heartbeat(&rt.heartbeat);
-    tracing::info!("petrovichd {} готов", petrovich_core::VERSION);
+    tracing::info!("petrovichd {} готов", petrovich_core::BUILD_VERSION);
 
     loop {
         app.start_next_alert();
         app.sync_detector_state();
         let deadline = app.follow_deadline;
-        let progress = app.progress_at;
         let pending_stop = app.pending_listen_stop.map(|p| p.deadline);
 
         tokio::select! {
@@ -212,12 +226,14 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
             }
             Some(req) = rt.ipc_rx.recv() => app.on_control(req).await,
             _ = sleep_opt(pending_stop) => app.on_pending_listen_stop(),
-            _ = sleep_opt(progress) => app.on_progress(),
             _ = sleep_opt(deadline) => app.on_listen_timeout(),
             _ = ticker.tick() => {
                 app.tick();
                 if app.ringing_alarm.as_ref().is_some_and(|alarm| !alarm.is_active()) {
                     app.ringing_alarm = None;
+                    if app.announcement.as_ref().is_none_or(|a| a.alert.is_none()) {
+                        let _ = app.ui.send(UiEvent::Alert(None));
+                    }
                 }
             }
             block = rt.analyzed.recv() => match block {
@@ -253,16 +269,21 @@ pub async fn run(loaded: LoadedConfig) -> Result<()> {
                 }
             } => app.on_announcement_finished(result),
             Some(ev) = rt.task_rx.recv() => app.on_turn(ev),
-            Some(generation) = rt.speech_rx.recv() => app.on_speech_started(generation),
-            Some(update) = rt.volume_results.recv() => {
-                let _ = app.ui.send(UiEvent::Volume(update.percent));
-                if update.changed {
-                    app.volume_tick(update.up);
+            Some(ev) = async {
+                match app.live.as_mut() {
+                    Some(live) => live.events_rx.recv().await,
+                    None => std::future::pending().await,
                 }
+            } => app.on_live_event(ev),
+            Some(generation) = rt.speech_rx.recv() => app.on_speech_started(generation),
+            Some(percent) = rt.volume_results.recv() => {
+                let _ = app.ui.send(UiEvent::Volume(percent));
+                app.play_volume_chime(percent);
             }
         }
     }
 
+    app.stop_live_session();
     app.abort_turn();
     app.stop_announcement();
     app.playback.stop();

@@ -36,7 +36,7 @@ pub use manager::{AgentManager, BackgroundTaskInfo, BackgroundTaskStatus, VoiceR
 pub use types::{
     pcm16le_to_samples, resample_mono_i16, samples_to_pcm16le, try_local_command_fallback, Agent,
     AgentAudio, AgentCapabilities, AgentConnectionState, AgentMessage, AgentNotification,
-    AgentResponse, AgentRuntimeStatus, AgentTurnContext,
+    AgentResponse, AgentRuntimeStatus, AgentTurnContext, LiveEvent,
 };
 
 /// Создаёт карту включённых агентов из конфигурации.
@@ -105,7 +105,10 @@ fn instantiate_agent(
             secrets,
         )?)),
         AgentType::GeminiLive => Ok(Arc::new(gemini_live::GeminiLiveAgent::new(
-            id, cfg, secrets,
+            id,
+            cfg,
+            default_proxy,
+            secrets,
         ))),
         AgentType::Hermes => Ok(Arc::new(hermes::HermesAgent::new(
             id,

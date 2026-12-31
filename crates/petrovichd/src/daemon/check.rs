@@ -151,13 +151,12 @@ pub fn check(loaded: &LoadedConfig) -> Result<()> {
         agent_summary.join(", ")
     );
     if cfg.mcp.server.enabled {
-        let addr: std::net::SocketAddr = cfg
-            .mcp
-            .server
-            .bind
-            .trim()
-            .parse()
-            .map_err(|e| anyhow::anyhow!("mcp.server.bind='{}': неверный адрес ({e})", cfg.mcp.server.bind))?;
+        let addr: std::net::SocketAddr = cfg.mcp.server.bind.trim().parse().map_err(|e| {
+            anyhow::anyhow!(
+                "mcp.server.bind='{}': неверный адрес ({e})",
+                cfg.mcp.server.bind
+            )
+        })?;
         if !addr.ip().is_loopback() {
             let env_name = cfg.mcp.server.token_env.trim();
             if env_name.is_empty() {

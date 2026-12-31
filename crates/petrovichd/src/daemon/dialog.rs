@@ -11,18 +11,17 @@ use petrovich_core::chat::ChatMessage;
 use petrovich_core::config::{AgentType, SttAudioFormat};
 use petrovich_core::events::{UiEvent, UiNotice, VoiceState};
 use petrovich_core::memory::inject_shared;
-use petrovich_core::ports::ChimeSound;
 use petrovich_tools::ControlAction;
 
 use crate::ipc::ControlResponse;
 use crate::turn::{
-    play_pcm_audio, run_text_turn, run_turn, speak_text, strip_wake_word, NoRequest, TurnContext,
-    TurnOrigin, TurnOutcome, TurnTimings,
+    play_pcm_audio, play_pcm_stream, run_text_turn, run_turn, speak_text, strip_wake_word,
+    NoRequest, TurnContext, TurnOrigin, TurnOutcome, TurnTimings,
 };
 use crate::wake_guard::FalseWake;
 
 use super::state::{IdleReason, ListenReason, Mode};
-use super::{AfterAnnouncement, App};
+use super::{ActiveLive, AfterAnnouncement, App};
 
 pub(super) enum RequestInput {
     Voice(Vec<i16>),
@@ -90,19 +89,20 @@ impl App {
         if let Some(memory) = &self.memory {
             inject_shared(memory, &mut snapshot);
         }
-        tracing::info!("ход диалога: STT → LLM → TTS");
+        let native_voice_active = matches!(input, RequestInput::Voice(_))
+            && self
+                .agents
+                .active_agent()
+                .is_some_and(|a| a.capabilities().native_voice);
+        if !native_voice_active {
+            tracing::info!("ход диалога: STT → LLM → TTS");
+        }
         let origin = match input {
             RequestInput::Voice(_) if self.wake_guard.is_pending() => TurnOrigin::Wake,
             RequestInput::Voice(_) if self.follow_up => TurnOrigin::FollowUp,
             _ => TurnOrigin::Direct,
         };
         self.enter_processing();
-        if matches!(input, RequestInput::Voice(_)) {
-            self.feedback(ChimeSound::Heard, UiNotice::Heard);
-            if self.dialog.state_chimes && !self.chimes_muted() {
-                self.progress_at = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
-            }
-        }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.turn.cancelled = Arc::default();
@@ -110,10 +110,6 @@ impl App {
         ctx.tools = ctx.tools.for_turn();
         ctx.origin = origin;
         ctx.playback = self.playback.for_current_generation();
-        ctx.tools = ctx
-            .tools
-            .with_volume_chimes(self.dialog.state_chimes && !self.chimes_muted())
-            .with_chime(Arc::new(self.chime.for_current_generation()));
         ctx.speech_started = Some((generation, self.speech_tx.clone()));
         let tx = self.task_tx.clone();
         let timeout = Duration::from_millis(self.dialog.response_timeout_ms);
@@ -144,24 +140,278 @@ impl App {
         }));
     }
 
-    pub(super) fn on_progress(&mut self) {
-        self.progress_at = None;
-        if self.mode != Mode::Thinking
-            || !self.dialog.state_chimes
-            || self.chimes_muted()
-            || self.task.as_ref().is_none_or(|task| task.is_finished())
+    pub(super) fn start_live_session(&mut self, use_pre_roll: bool) {
+        let Some(agent) = self.agents.active_agent() else {
+            return;
+        };
+        self.stop_live_session();
+        if self.task.is_some() {
+            let wake_pending = self.wake_guard.is_pending();
+            self.abort_turn();
+            if wake_pending {
+                self.wake_guard.begin();
+            }
+        }
+        tracing::info!(
+            "активация (Live-сессия): агент «{}» ({})",
+            agent.display_name(),
+            agent.id()
+        );
+        self.retry_available = false;
+        let pre_roll_clean: Vec<i16> = if use_pre_roll {
+            let mut raw: Vec<i16> = self.live_pre_roll.drain(..).flatten().collect();
+            // Берём только последние ~250 мс чистого VQE_OMNI (без ×50 шума и слова активации).
+            let keep = 4_000usize;
+            if raw.len() > keep {
+                raw.drain(..raw.len() - keep);
+            }
+            raw
+        } else {
+            self.live_pre_roll.clear();
+            Vec::new()
+        };
+        self.pre_roll.clear();
+        // Управление репликами и VAD принадлежит Live. У локального
+        // конвейера остаются только активация, кнопки и оповещения.
+        self.duck_for_listening();
+        self.mode = Mode::Listening;
+        self.follow_up = false;
+        self.pending_listen_stop = None;
+        self.vad.reset_utterance();
+        self.wake_feedback();
+        let _ = self.ui.send(UiEvent::Live(true));
+        let _ = self.ui.send(UiEvent::State(VoiceState::Listening));
+
+        let (mic_tx, mic_rx) = tokio::sync::mpsc::channel(50);
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let speaker_playing = Arc::new(std::sync::atomic::AtomicBool::new(
+            self.playback.is_playing(),
+        ));
+        let agent_name = agent.display_name().to_owned();
+        let agent_id = agent.id().to_owned();
+        let agent_ctx = AgentTurnContext {
+            executor: self.executor.clone(),
+            caller: CallerIdentity::Agent(agent_id),
+            cancelled: cancel.clone(),
+            notifications: self.agents.notifications_sender(),
+            speak: true,
+            audio_tx: None,
+        };
+
+        if !pre_roll_clean.is_empty() {
+            let _ = mic_tx.try_send(pre_roll_clean);
+        }
+
+        let sp_flag = speaker_playing.clone();
+        let worker = tokio::spawn(async move {
+            agent
+                .run_live_duplex(agent_ctx, mic_rx, sp_flag, events_tx)
+                .await;
+        });
+
+        self.live = Some(ActiveLive {
+            mic_tx,
+            events_rx,
+            cancel,
+            speaker_playing,
+            agent_name,
+            started_at: Instant::now(),
+            worker,
+            speaking: false,
+            first_audio_logged: false,
+        });
+        // 45 секунд тишины без реплик завершают живую сессию.
+        self.follow_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(45));
+    }
+
+    pub(super) fn stop_live_session(&mut self) {
+        if let Some(live) = self.live.take() {
+            live.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            live.worker.abort();
+            let _ = self.ui.send(UiEvent::Live(false));
+            let speaking = live.speaking;
+            drop(live);
+            if speaking {
+                self.playback.stop();
+            }
+        }
+    }
+
+    pub(super) fn on_audio_live(&mut self, samples: Vec<i16>) {
+        let playing = self.playback.is_playing();
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        live.speaker_playing
+            .store(playing, std::sync::atomic::Ordering::Release);
+        // turnComplete приходит до конца аппаратного буфера.
+        if live.speaking && !playing {
+            live.speaking = false;
+            let _ = self.ui.send(UiEvent::State(VoiceState::Listening));
+        }
+        // Сигнал вызова не является ответом. При рабочем AEC не теряем
+        // начало вопроса даже у пользователей с выключенным перебиванием.
+        if samples.is_empty()
+            || (playing && (!self.echo_cancelled || (live.speaking && !self.dialog.barge_in)))
         {
             return;
         }
-        if !self.playback.is_playing() {
-            let _ = self.play_chime(ChimeSound::Thinking);
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = live.mic_tx.try_send(samples)
+        {
+            tracing::debug!("Live: очередь входного аудио заполнена");
         }
-        self.progress_at = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+    }
+
+    pub(super) fn on_live_event(&mut self, ev: petrovich_agents::LiveEvent) {
+        use petrovich_agents::LiveEvent;
+        let idle_timeout = Duration::from_secs(45);
+        match ev {
+            LiveEvent::Connected => {
+                if let Some(live) = self.live.as_ref() {
+                    tracing::info!(
+                        "Live-сессия «{}» подключена за {} мс (полный дуплекс)",
+                        live.agent_name,
+                        live.started_at.elapsed().as_millis()
+                    );
+                }
+                self.follow_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+            }
+            LiveEvent::Audio(chunk) => {
+                if chunk.pcm.is_empty() || chunk.sample_rate == 0 {
+                    return;
+                }
+                let gain = if self.turn.night.active() {
+                    self.turn.night.speech_percent
+                } else {
+                    100
+                };
+                let mut samples = chunk.pcm;
+                if gain < 100 {
+                    for s in &mut samples {
+                        *s = (i32::from(*s) * i32::from(gain) / 100) as i16;
+                    }
+                }
+                self.playback.play_pcm(samples, chunk.sample_rate);
+                if let Some(live) = self.live.as_mut() {
+                    if !live.first_audio_logged {
+                        live.first_audio_logged = true;
+                        tracing::info!(
+                            "Live «{}»: первый звук через {} мс",
+                            live.agent_name,
+                            live.started_at.elapsed().as_millis()
+                        );
+                    }
+                    if !live.speaking {
+                        live.speaking = true;
+                        let _ = self
+                            .ui
+                            .send(UiEvent::State(petrovich_core::events::VoiceState::Speaking));
+                    }
+                }
+                self.follow_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+            }
+            LiveEvent::Interrupted => {
+                tracing::info!("Live: сервер сообщил о перебивании, сбрасываю воспроизведение");
+                self.playback.stop();
+                if let Some(live) = self.live.as_mut() {
+                    live.speaking = false;
+                }
+                let _ = self.ui.send(UiEvent::State(
+                    petrovich_core::events::VoiceState::Listening,
+                ));
+                self.follow_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+            }
+            LiveEvent::InputActivity => {
+                self.follow_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+            }
+            LiveEvent::UserTranscript(tr) => {
+                tracing::info!("Live услышал: «{tr}»");
+                self.wake_confirmed();
+                if let Some((agent_id, agent_name)) = self.agents.explicit_switch(&tr) {
+                    if self.agents.switch_active(&agent_id).is_ok() {
+                        let _ = self
+                            .ui
+                            .send(UiEvent::AgentColor(self.agents.active_color_rgb()));
+                        self.enter_idle(IdleReason::Silent);
+                        self.announce(
+                            format!("Переключил на {agent_name}."),
+                            None,
+                            AfterAnnouncement::Idle,
+                        );
+                        return;
+                    }
+                }
+                self.follow_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+            }
+            LiveEvent::Control(action) => match action {
+                ControlAction::ResetDialog => {
+                    self.history.reset();
+                    self.turn.recent.clear();
+                    self.last_answer.clear();
+                    let _ = self.ui.send(UiEvent::Notice(UiNotice::Cleared));
+                    self.follow_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+                }
+                ControlAction::EndDialog => {
+                    self.playback.stop();
+                    self.enter_idle(IdleReason::Silent);
+                }
+                ControlAction::StopSpeaking => {
+                    self.playback.stop();
+                    self.dismiss_ringing_alarm();
+                    self.enter_idle(IdleReason::Stopped);
+                }
+                ControlAction::RepeatLast => {
+                    let text = if self.last_answer.is_empty() {
+                        "Пока нечего повторять.".to_owned()
+                    } else {
+                        self.last_answer.clone()
+                    };
+                    self.enter_idle(IdleReason::Silent);
+                    self.announce(text, None, AfterAnnouncement::Idle);
+                }
+            },
+            LiveEvent::TurnComplete { text } => {
+                if !text.is_empty() {
+                    tracing::info!("Live ответ: «{text}»");
+                    self.last_answer = text;
+                }
+                if !self.playback.is_playing() {
+                    if let Some(live) = self.live.as_mut() {
+                        live.speaking = false;
+                    }
+                    let _ = self.ui.send(UiEvent::State(VoiceState::Listening));
+                }
+                self.follow_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+            }
+            LiveEvent::Closed { reason, is_error } => {
+                if let Some(ref r) = reason {
+                    if is_error {
+                        tracing::warn!("Live-сессия завершилась с ошибкой: {r}");
+                    } else {
+                        tracing::info!("Live-сессия завершена: {r}");
+                    }
+                } else {
+                    tracing::info!("Live-сессия завершена");
+                }
+                // После штатного окончания дать последнему ответу доиграть.
+                if !is_error {
+                    if let Some(live) = self.live.as_mut() {
+                        live.speaking = false;
+                    }
+                }
+                self.enter_idle(if is_error {
+                    IdleReason::Error
+                } else {
+                    IdleReason::Silent
+                });
+            }
+        }
     }
 
     pub(super) fn on_speech_started(&mut self, generation: u64) {
         if self.mode == Mode::Thinking && generation == self.generation {
-            self.progress_at = None;
             let _ = self.ui.send(UiEvent::State(VoiceState::Speaking));
         }
     }
@@ -171,7 +421,6 @@ impl App {
             return;
         }
         self.task = None;
-        self.progress_at = None;
         if let Some(new_id) = ev.switched_agent {
             if self.agents.switch_active(&new_id).is_ok() {
                 let _ = self
@@ -270,6 +519,13 @@ impl App {
                 self.history.reset();
                 self.turn.recent.clear();
                 self.last_answer.clear();
+                if !self.agents.active_is_builtin() {
+                    let agents = self.agents.clone();
+                    let active_id = self.agents.active_id();
+                    tokio::spawn(async move {
+                        let _ = agents.clear_agent_history(Some(&active_id)).await;
+                    });
+                }
                 self.enter_idle(IdleReason::Cleared);
             }
             Some(ControlAction::RepeatLast) => {
@@ -313,11 +569,7 @@ impl App {
         match error_reason(error) {
             Some(reason) if !self.follow_up && !self.chimes_muted() => {
                 let _ = self.ui.send(UiEvent::Notice(UiNotice::Error));
-                self.announce(
-                    reason,
-                    self.dialog.state_chimes.then_some(ChimeSound::Error),
-                    AfterAnnouncement::Idle,
-                );
+                self.announce(reason, None, AfterAnnouncement::Idle);
             }
             _ => self.enter_idle(IdleReason::Error),
         }
@@ -335,7 +587,6 @@ impl App {
     }
 
     pub(super) fn abort_turn(&mut self) {
-        self.progress_at = None;
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(ControlResponse::err("запрос отменён"));
         }
@@ -371,18 +622,38 @@ async fn run_multi_agent_request(
             let active = agents.active_agent();
             if let Some(agent) = active.as_ref() {
                 if agent.capabilities().native_voice {
+                    let normalized = petrovich_audio::rnnoise::normalize_speech(&pcm);
                     tracing::info!(
-                        "ход диалога (нативный голос): агент «{}» ({})",
+                        "ход диалога (нативный голос): агент «{}» ({}), аудио {} мс",
                         agent.display_name(),
-                        agent.id()
+                        agent.id(),
+                        normalized.len() * 1000 / 16_000,
                     );
-                    let agent_ctx = make_agent_ctx(ctx, agents, executor, agent.id(), true);
-                    let resp = agent.send_audio(&agent_ctx, &pcm).await?;
-                    return finish_external_response(ctx, turn_start, 0, true, resp).await;
+                    let (audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let mut agent_ctx = make_agent_ctx(ctx, agents, executor, agent.id(), true);
+                    agent_ctx.audio_tx = Some(audio_tx);
+                    let (resp_res, play_res) = tokio::join!(
+                        async {
+                            let r = agent.send_audio(&agent_ctx, &normalized).await;
+                            drop(agent_ctx);
+                            r
+                        },
+                        play_pcm_stream(ctx, audio_rx, turn_start),
+                    );
+                    let resp = resp_res?;
+                    let stream_ttfa = match play_res {
+                        Ok(ms) => ms,
+                        Err(e) => {
+                            tracing::warn!("ошибка потокового воспроизведения агента: {e:#}");
+                            None
+                        }
+                    };
+                    return finish_external_response(ctx, turn_start, 0, true, resp, stream_ttfa)
+                        .await;
                 }
             }
 
-            let has_multiple_agents = agents.list_statuses().await.len() > 1;
+            let has_multiple_agents = agents.len() > 1;
             let active_builtin = agents.active_is_builtin();
             if active_builtin && !has_multiple_agents {
                 return run_turn(ctx, snapshot, pcm).await;
@@ -530,7 +801,7 @@ async fn dispatch_text_with_routing(
     );
     let agent_ctx = make_agent_ctx(ctx, agents, executor, target_agent.id(), speak);
     let resp = target_agent.send_text(&agent_ctx, &prompt).await?;
-    finish_external_response(ctx, turn_start, stt_ms, speak, resp).await
+    finish_external_response(ctx, turn_start, stt_ms, speak, resp, None).await
 }
 
 fn make_agent_ctx(
@@ -546,6 +817,7 @@ fn make_agent_ctx(
         cancelled: ctx.cancelled.clone(),
         notifications: agents.notifications_sender(),
         speak,
+        audio_tx: None,
     }
 }
 
@@ -555,16 +827,38 @@ async fn finish_external_response(
     stt_ms: u64,
     speak: bool,
     resp: petrovich_agents::AgentResponse,
+    stream_ttfa_ms: Option<u64>,
 ) -> anyhow::Result<TurnOutcome> {
+    if let Some(tr) = resp
+        .user_transcript
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tracing::info!("агент услышал: «{tr}»");
+    }
+    let total_ms = turn_start.elapsed().as_millis() as u64;
+    if !resp.text.trim().is_empty() {
+        tracing::info!(
+            "ответ агента ({} мс, ttfa={:?} мс): «{}»",
+            total_ms,
+            stream_ttfa_ms,
+            resp.text.trim()
+        );
+    } else if stream_ttfa_ms.is_none() && resp.audio.is_none() {
+        tracing::warn!("агент вернул пустой ответ за {total_ms} мс");
+    }
+
     let mut timings = TurnTimings {
         stt_ms,
+        total_to_voice_ms: stream_ttfa_ms,
         ..TurnTimings::default()
     };
     if speak {
         if let Some(audio) = resp.audio {
             timings.total_to_voice_ms = Some(turn_start.elapsed().as_millis() as u64);
             play_pcm_audio(ctx, audio.pcm, audio.sample_rate).await?;
-        } else if !resp.text.trim().is_empty() {
+        } else if stream_ttfa_ms.is_none() && !resp.text.trim().is_empty() {
             let tts_start = Instant::now();
             speak_text(ctx, &resp.text).await?;
             timings.tts_ttfa_ms = Some(tts_start.elapsed().as_millis() as u64);

@@ -108,7 +108,7 @@ prompt_chars = 3000
 
 [alarms]
 max_ring_s = 300
-repeat_s = 10
+repeat_s = 3
 snooze_min = 5
 
 # Внешние плагины (docs/plugins.md). Перечисляйте только доверенные.

@@ -11,7 +11,7 @@ pub const WIN_LEN: usize = 400;
 pub const CTX_SAMP: usize = 3 * HOP;
 
 pub struct MelFront {
-    filters: Vec<f32>, // 257 x 32
+    filters: [Vec<(usize, f64)>; MEL_BINS],
     window: [f64; FFT_SIZE],
     tw_re: [f64; FFT_SIZE / 2],
     tw_im: [f64; FFT_SIZE / 2],
@@ -30,7 +30,14 @@ impl MelFront {
             bins * MEL_BINS
         );
         let mut m = Self {
-            filters: filters.to_vec(),
+            filters: std::array::from_fn(|b| {
+                filters
+                    .chunks_exact(MEL_BINS)
+                    .enumerate()
+                    .filter(|(_, row)| row[b] != 0.0)
+                    .map(|(k, row)| (k, f64::from(row[b])))
+                    .collect()
+            }),
             window: [0.0; FFT_SIZE],
             tw_re: [0.0; FFT_SIZE / 2],
             tw_im: [0.0; FFT_SIZE / 2],
@@ -104,8 +111,8 @@ impl MelFront {
             let out = &mut dst[count * MEL_BINS..(count + 1) * MEL_BINS];
             for (b, slot) in out.iter_mut().enumerate() {
                 let mut s = 0.0f64;
-                for k in 0..=FFT_SIZE / 2 {
-                    s += self.power[k] * f64::from(self.filters[k * MEL_BINS + b]);
+                for &(k, weight) in &self.filters[b] {
+                    s += self.power[k] * weight;
                 }
                 *slot = (10.0 * s.max(1e-10).log10()) as f32;
             }

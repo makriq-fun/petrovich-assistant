@@ -49,8 +49,7 @@ pub(super) fn stop_target(mode: Mode, media_playing: bool) -> StopTarget {
 
 /// Причина входа в режим прослушивания.
 ///
-/// Каждая причина всегда даёт единый сигнал активации (`ChimeSound::Listening`),
-/// но по-разному настраивает приглушение, порог VAD и защитную паузу после звука.
+/// Звук нужен только при явном вызове по имени или кнопкой.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ListenReason {
     /// Голосовая активация «Петрович» (или повторный вызов в окне follow-up).
@@ -96,12 +95,8 @@ impl ListenReason {
             | Self::BargeIn {
                 preserve_utterance: true,
             } => Duration::ZERO,
-            // В follow-up после ответа гарантируем защиту и от эха ответа, и от чима.
-            Self::FollowUp => {
-                let base = chime_dur.unwrap_or(Duration::from_millis(120));
-                base + Duration::from_millis(170)
-            }
-            // Кнопка, повтор, WakeOnly, бардж-ин по слову: пользователь ждёт сигнал.
+            // После ответа даём затихнуть эху последней реплики.
+            Self::FollowUp => Duration::from_millis(290),
             Self::Button
             | Self::Retry
             | Self::WakeOnly
@@ -139,6 +134,7 @@ impl App {
     pub(super) fn sync_detector_state(&self) {
         let stage = match self.mode {
             Mode::Idle => DetectStage::Idle,
+            Mode::Listening if self.live.is_some() => DetectStage::Live,
             Mode::Listening if self.follow_up => DetectStage::ListeningFollowUp,
             Mode::Listening => DetectStage::Listening,
             Mode::Thinking => DetectStage::Thinking,
@@ -157,8 +153,8 @@ impl App {
 
     /// Единый переход в покой (`Mode::Idle`).
     pub(super) fn enter_idle(&mut self, reason: IdleReason) {
+        self.stop_live_session();
         self.mode = Mode::Idle;
-        self.progress_at = None;
         self.pending_listen_stop = None;
         #[cfg(feature = "youtube")]
         if let Some(yt) = &self.youtube {
@@ -166,6 +162,7 @@ impl App {
         }
         self.release_music_duck();
         self.pre_roll.clear();
+        self.live_pre_roll.clear();
         self.wake_levels.clear();
         // Итог активации, если он не учтён раньше, уже не узнать.
         self.wake_guard.abandon();
@@ -175,40 +172,37 @@ impl App {
         let _ = self.ui.send(UiEvent::State(VoiceState::Idle));
 
         match reason {
-            IdleReason::Silent => {}
-            IdleReason::ListeningEnded => {
-                if self.dialog.state_chimes {
-                    let _ = self.play_chime(ChimeSound::ListeningEnd);
-                }
+            IdleReason::Silent | IdleReason::ListeningEnded => {}
+            IdleReason::Stopped => {
+                let _ = self.ui.send(UiEvent::Notice(UiNotice::Stopped));
             }
-            IdleReason::Stopped => self.feedback(ChimeSound::Stopped, UiNotice::Stopped),
-            IdleReason::Cleared => self.feedback(ChimeSound::Cleared, UiNotice::Cleared),
-            IdleReason::Error => self.feedback(ChimeSound::Error, UiNotice::Error),
+            IdleReason::Cleared => {
+                let _ = self.ui.send(UiEvent::Notice(UiNotice::Cleared));
+            }
+            IdleReason::Error => self.error_feedback(),
         }
     }
 
-    /// Единый переход в обработку запроса (`Mode::Thinking`).
+    /// Начинаем обработку запроса или объявления.
     pub(super) fn enter_processing(&mut self) {
         self.mode = Mode::Thinking;
-        self.progress_at = None;
         self.pending_listen_stop = None;
         self.follow_deadline = None;
         self.pre_roll.clear();
+        self.live_pre_roll.clear();
         self.vad.reset_utterance();
         let _ = self.ui.send(UiEvent::State(VoiceState::Thinking));
     }
 
     /// Единый переход в режим прослушивания (`Mode::Listening`).
     ///
-    /// Всегда уведомляет UI, при включённом `wake_chime` играет единый короткий
-    /// сигнал активации и выставляет точную защиту VAD от самозапуска.
+    /// Повторное слушание в рамках разговора начинается бесшумно.
     pub(super) fn enter_listening(&mut self, reason: ListenReason) {
         let follow_up = reason.is_follow_up();
         if reason.needs_duck() {
             self.duck_for_listening();
         }
         self.mode = Mode::Listening;
-        self.progress_at = None;
         self.pending_listen_stop = None;
         self.follow_up = follow_up;
         self.listening_samples_before_speech = 0;
@@ -237,11 +231,9 @@ impl App {
         );
 
         let _ = self.ui.send(UiEvent::State(VoiceState::Listening));
-        let _ = self.ui.send(UiEvent::Notice(UiNotice::Listening));
-        let chime_dur = if self.dialog.wake_chime {
-            self.play_chime(ChimeSound::Listening)
-        } else {
-            None
+        let chime_dur = match reason {
+            ListenReason::VoiceWake | ListenReason::Button => self.wake_feedback(),
+            _ => None,
         };
 
         let now = tokio::time::Instant::now();
@@ -257,11 +249,18 @@ impl App {
         self.follow_deadline = Some(self.vad_ignore_until + Duration::from_millis(listen_ms));
     }
 
-    /// Световое + звуковое уведомление (учитывает `state_chimes` и ночной режим).
-    pub(super) fn feedback(&mut self, sound: ChimeSound, notice: UiNotice) {
-        let _ = self.ui.send(UiEvent::Notice(notice));
+    pub(super) fn wake_feedback(&mut self) -> Option<Duration> {
+        if self.dialog.wake_chime {
+            self.play_chime(ChimeSound::Listening)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn error_feedback(&mut self) {
+        let _ = self.ui.send(UiEvent::Notice(UiNotice::Error));
         if self.dialog.state_chimes {
-            let _ = self.play_chime(sound);
+            let _ = self.play_chime(ChimeSound::Error);
         }
     }
 
@@ -282,6 +281,24 @@ impl App {
             Err(e) => {
                 tracing::warn!("сигнал {sound:?}: {e}");
                 None
+            }
+        }
+    }
+
+    /// Короткий тональный отклик при изменении громкости (высота зависит от уровня).
+    pub(super) fn play_volume_chime(&mut self, percent: i32) {
+        if self.chimes_muted() || self.announcement.is_some() || self.playback.is_playing() {
+            return;
+        }
+        match self.chime.play_volume(percent) {
+            Ok(duration) => {
+                let ignore = duration + Duration::from_millis(120);
+                let now = tokio::time::Instant::now();
+                self.command_ignore_until = now + ignore;
+                self.detect_ctrl.ignore_commands_for(ignore);
+            }
+            Err(e) => {
+                tracing::warn!("сигнал громкости: {e}");
             }
         }
     }

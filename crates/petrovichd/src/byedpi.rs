@@ -202,13 +202,16 @@ impl ByeDpi {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<String>>,
     {
+        const MAX_PASSTHROUGH_WAIT_S: u64 = 600;
+        let mut passthrough_wait_s = self.refresh_s.min(30);
         loop {
             // Passthrough после неудачного старта (сеть ещё не поднялась)
-            // перепроверяем чаще, чтобы YouTube заработал без перезапуска.
+            // перепроверяем сначала часто, затем с экспоненциальным backoff до 10 мин.
             let passthrough = self.current_mode() == Mode::Passthrough;
             let wait = if passthrough {
-                self.refresh_s.min(30)
+                passthrough_wait_s
             } else {
+                passthrough_wait_s = self.refresh_s.min(30);
                 self.refresh_s
             };
             tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -216,8 +219,13 @@ impl ByeDpi {
                 continue;
             }
             if passthrough {
-                tracing::info!("ByeDPI: повторная проверка после passthrough");
+                tracing::info!("ByeDPI: повторная проверка после passthrough (интервал {wait} с)");
                 let _ = self.probe(&probe).await;
+                if self.current_mode() == Mode::Passthrough {
+                    passthrough_wait_s = (passthrough_wait_s * 2).min(MAX_PASSTHROUGH_WAIT_S);
+                } else {
+                    passthrough_wait_s = self.refresh_s.min(30);
+                }
                 continue;
             }
             let selected = self.active.load(Ordering::Acquire);

@@ -9,14 +9,17 @@
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use petrovich_control::UntrustedGuard;
 use petrovich_core::config::{AgentConfig, AgentType};
+use petrovich_core::keys::is_key_rotation_status;
 use petrovich_core::{ApiKeys, Secrets};
+use petrovich_tools::ControlAction;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::types::{
-    build_http_client, Agent, AgentCapabilities, AgentConnectionState, AgentMessage, AgentResponse,
-    AgentRuntimeStatus, AgentTurnContext,
+    build_http_client, execute_guarded_tool, parse_tool_args, Agent, AgentCapabilities,
+    AgentConnectionState, AgentMessage, AgentResponse, AgentRuntimeStatus, AgentTurnContext,
 };
 
 pub const DEFAULT_HERMES_BASE: &str = "http://127.0.0.1:8000/v1";
@@ -28,7 +31,7 @@ pub struct HermesAgent {
     base_url: String,
     keys: ApiKeys,
     http: reqwest::Client,
-    session_id: String,
+    session_id: RwLock<String>,
     history: RwLock<Vec<AgentMessage>>,
 }
 
@@ -57,7 +60,7 @@ impl HermesAgent {
             base_url,
             keys,
             http,
-            session_id: uuid::Uuid::new_v4().to_string(),
+            session_id: RwLock::new(uuid::Uuid::new_v4().to_string()),
             history: RwLock::new(Vec::new()),
         })
     }
@@ -109,6 +112,7 @@ impl Agent for HermesAgent {
         AgentCapabilities {
             text_dialog: true,
             native_voice: false,
+            full_duplex: false,
             own_memory: true,
             background_tasks: true,
             proactive_notifications: true,
@@ -154,7 +158,10 @@ impl Agent for HermesAgent {
             .collect();
 
         let endpoint = self.endpoint();
+        let session_id = self.session_id.read().await.clone();
         let mut final_text = String::new();
+        let mut control: Option<ControlAction> = None;
+        let mut guard = UntrustedGuard::new();
 
         for _ in 0..MAX_TOOL_ROUNDS {
             if ctx.is_cancelled() {
@@ -169,21 +176,35 @@ impl Agent for HermesAgent {
                 body["tools"] = Value::Array(tools.clone());
             }
 
-            let mut req = self
-                .http
-                .post(&endpoint)
-                .header("X-Hermes-Session-Id", &self.session_id)
-                .json(&body);
-            if let Some(key) = self.keys.attempt_iter().next_key() {
-                req = req.bearer_auth(key);
-            }
-
-            let resp = req
-                .send()
-                .await
-                .with_context(|| format!("запрос к Hermes ({endpoint})"))?;
-            let status = resp.status();
-            let raw = resp.text().await.unwrap_or_default();
+            let mut keys = self.keys.attempt_iter();
+            let (status, raw) = loop {
+                let mut req = self
+                    .http
+                    .post(&endpoint)
+                    .header("X-Hermes-Session-Id", &session_id)
+                    .json(&body);
+                if let Some(key) = keys.next_key() {
+                    req = req.bearer_auth(key);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .with_context(|| format!("запрос к Hermes ({endpoint})"))?;
+                let status = resp.status();
+                let raw = resp.text().await.unwrap_or_default();
+                if !status.is_success()
+                    && is_key_rotation_status(status.as_u16())
+                    && keys.has_untried()
+                {
+                    tracing::warn!(
+                        "Hermes '{}': HTTP {}, пробую следующий ключ",
+                        self.display_name(),
+                        status.as_u16()
+                    );
+                    continue;
+                }
+                break (status, raw);
+            };
             if !status.is_success() {
                 bail!("Hermes HTTP {}: {}", status.as_u16(), raw.trim());
             }
@@ -206,14 +227,12 @@ impl Agent for HermesAgent {
                         .pointer("/function/name")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let args = call
-                        .pointer("/function/arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}");
-                    let output = match ctx.executor.execute(&ctx.caller, name, args, false).await {
-                        Ok(res) => res.content,
-                        Err(e) => format!("Ошибка инструмента {name}: {e:#}"),
-                    };
+                    let args = parse_tool_args(call.pointer("/function/arguments"));
+                    let (output, ctrl, _) =
+                        execute_guarded_tool(ctx, &mut guard, name, &args).await;
+                    if control.is_none() {
+                        control = ctrl;
+                    }
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": call_id,
@@ -233,17 +252,20 @@ impl Agent for HermesAgent {
             break;
         }
 
-        let mut h = self.history.write().await;
-        h.push(AgentMessage::now("user", text));
-        h.push(AgentMessage::now("assistant", &final_text));
-        let limit = self.cfg.history_turns.max(1) * 2;
-        if h.len() > limit {
-            let drain = h.len() - limit;
-            h.drain(..drain);
+        if !final_text.is_empty() {
+            let mut h = self.history.write().await;
+            h.push(AgentMessage::now("user", text));
+            h.push(AgentMessage::now("assistant", &final_text));
+            let limit = self.cfg.history_turns.max(1) * 2;
+            if h.len() > limit {
+                let drain = h.len() - limit;
+                h.drain(..drain);
+            }
         }
 
         Ok(AgentResponse {
             text: final_text,
+            control,
             keep_listening: true,
             ..AgentResponse::default()
         })
@@ -255,6 +277,7 @@ impl Agent for HermesAgent {
 
     async fn clear_history(&self) -> Result<()> {
         self.history.write().await.clear();
+        *self.session_id.write().await = uuid::Uuid::new_v4().to_string();
         Ok(())
     }
 }
@@ -266,7 +289,7 @@ mod tests {
 
     use petrovich_control::{AuthorizedToolExecutor, CallerIdentity, PermissionEngine};
     use petrovich_core::config::{ControlConfig, PermissionTier, ToolsConfig};
-    use petrovich_core::ports::{Chime, ChimeSound, VolumeControl, VolumeStatus};
+    use petrovich_core::ports::{VolumeControl, VolumeStatus};
     use petrovich_tools::{AlarmManager, TimerManager, ToolContext, Web};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -290,12 +313,6 @@ mod tests {
         }
         fn step(&self, delta: i32) -> petrovich_core::Result<VolumeStatus> {
             self.set_percent(50 + delta)
-        }
-    }
-    struct DummyChime;
-    impl Chime for DummyChime {
-        fn play(&self, _name: ChimeSound) -> petrovich_core::Result<()> {
-            Ok(())
         }
     }
 
@@ -331,7 +348,6 @@ mod tests {
             TimerManager::new(ui_tx.clone(), a_tx),
             AlarmManager::new(ui_tx.clone(), al_tx),
             Web::new(5_000, 65_536, false).unwrap(),
-            Arc::new(DummyChime),
             ui_tx,
             ToolsConfig::default(),
             5,
@@ -363,6 +379,7 @@ mod tests {
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             notifications: notify_tx,
             speak: true,
+            audio_tx: None,
         };
         let resp = agent.send_text(&ctx, "Сделай громкость 25").await.unwrap();
         assert_eq!(resp.text, "Установил громкость на 25%.");

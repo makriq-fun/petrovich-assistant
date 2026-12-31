@@ -2,7 +2,6 @@
 //! `petrovich-audio`/`petrovich-hw`, поэтому `petrovich-tools` тестируется без колонки.
 
 use crate::errors::Result;
-use crate::events::Emotion;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeStatus {
@@ -235,38 +234,14 @@ pub trait YouTubeControl: Send + Sync {
     }
 }
 
-/// Устройство вывода для коротких служебных звуков (сигнал активации,
-/// таймер). Полноценное воспроизведение TTS идёт через аудиопоток демона.
-pub trait Chime: Send + Sync {
-    fn play(&self, name: ChimeSound) -> Result<()>;
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChimeSound {
     /// Активация: помощник начал слушать.
     Listening,
-    /// Помощник перестал слушать и вернулся в ожидание.
-    ListeningEnd,
-    /// Конец фразы: помощник услышал и думает.
-    Heard,
-    /// Долгое ожидание первого звука ответа.
-    Thinking,
-    /// Ответ закончен.
-    Done,
-    /// Диалог остановлен.
-    Stopped,
-    /// Кнопка громкости: короткий тик вверх.
-    VolumeUp,
-    /// Кнопка громкости: короткий тик вниз.
-    VolumeDown,
-    /// История диалога очищена.
-    Cleared,
     /// Сработал таймер.
     Timer,
     /// Сработал будильник.
     Alarm,
-    /// Короткая музыкальная фраза эмоции.
-    Emotion(Emotion),
     /// Ошибка.
     Error,
 }
